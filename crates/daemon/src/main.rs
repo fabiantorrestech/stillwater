@@ -5,6 +5,7 @@ mod daemon;
 mod device;
 mod guard;
 mod lists;
+mod netstore;
 mod nuclear;
 mod protect;
 mod secrets;
@@ -122,6 +123,8 @@ fn backends(args: &Args) -> Backends {
         },
         sysconf: (!args.no_system_config)
             .then(|| crate::sysconfig::SystemConfig::new("/".into(), Box::new(SystemRunner))),
+        // Only reads which network is up (a sandbox may too).
+        net: Box::new(stillwater_sys::netid::NmProbe::default()),
     }
 }
 

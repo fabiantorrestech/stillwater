@@ -26,6 +26,9 @@ use crate::secrets::{FriendSecret, SecretError};
 use crate::session::{self, Display};
 use crate::store::{Runtime, Store};
 
+/// "Where": items that depend on the network.
+mod places;
+
 /// Seconds between SIGTERM and SIGKILL for a blocked app.
 const KILL_GRACE_SECS: i64 = 3;
 /// How long an issued unlock code stays valid.
@@ -74,6 +77,8 @@ pub struct Backends {
     /// Browser policies, firewall table, resolver; `None` in tests and
     /// unprivileged runs.
     pub sysconf: Option<crate::sysconfig::SystemConfig>,
+    /// Which network the computer is on.
+    pub net: Box<dyn stillwater_sys::netid::NetworkProbe>,
 }
 
 impl std::fmt::Debug for Backends {
@@ -151,6 +156,8 @@ pub struct Daemon {
     poweroff_at: Option<Timestamp>,
     /// Apps paused behind a gentle prompt, by item.
     held: BTreeMap<ItemId, HeldApps>,
+    /// Saved networks and where the computer is.
+    places: places::PlaceState,
 }
 
 /// Daemon-side state of the watcher link.
@@ -312,7 +319,8 @@ impl Daemon {
         let runtime = store.load_runtime();
         let friend = FriendSecret::load(&store.dir.join("secrets"));
         let clock = TrustedClock::new(runtime.clock_high_water);
-        Ok(Self {
+        let places = places::PlaceState::load(&store.dir);
+        let mut d = Self {
             state,
             runtime,
             store,
@@ -352,7 +360,10 @@ impl Daemon {
                 .ok()
                 .map(|s| s.trim().to_owned()),
             held: BTreeMap::new(),
-        })
+            places,
+        };
+        d.reconcile_places();
+        Ok(d)
     }
 
     /// Turn on list downloads; `dirs` are reloaded when a list changes.
@@ -404,7 +415,12 @@ impl Daemon {
     }
 
     fn evaluation(&self, now: Timestamp) -> Evaluation {
-        engine::evaluate(&self.state, &self.runtime.usage, &self.zoned(now))
+        stillwater_core::place::evaluate_here(
+            &self.state,
+            &self.runtime.usage,
+            &self.zoned(now),
+            &self.places.here,
+        )
     }
 
     fn persist(&mut self) -> Result<(), (ErrorCode, String)> {
@@ -554,10 +570,30 @@ impl Daemon {
                     reason,
                 })
             }
-            Request::Export => Ok(Reply::Backup {
-                backup: self.export(now),
+            Request::Export { password } => Ok(Reply::Backup {
+                backup: self.export(now, password.as_deref())?,
             }),
-            Request::Import { backup, replace } => self.import(backup, replace, now),
+            Request::Import {
+                mut backup,
+                replace,
+                password,
+                skip_networks,
+            } => {
+                // Networks first: a wrong password must change nothing.
+                let notes =
+                    self.import_networks(&mut backup, password.as_deref(), skip_networks)?;
+                let mut reply = self.import(backup, replace, now)?;
+                if let Reply::Imported { skipped, .. } = &mut reply {
+                    skipped.extend(notes);
+                }
+                Ok(reply)
+            }
+            Request::ListNetworks { rescan } => Ok(self.list_networks(rescan, now)),
+            Request::SaveNetwork { key, label, add_to } => {
+                self.save_network(&key, &label, add_to.as_ref(), now)
+            }
+            Request::RenameNetwork { id, label } => self.rename_network(&id, &label),
+            Request::ForgetNetwork { id } => self.forget_network(&id, now),
             Request::OpenPrompt { id } => {
                 if self
                     .state
@@ -684,6 +720,7 @@ impl Daemon {
                 }
                 _ => None,
             },
+            places: self.item_places_view(item, now),
         }
     }
 
@@ -768,7 +805,11 @@ impl Daemon {
         Ok(Reply::Done)
     }
 
-    fn export(&self, now: Timestamp) -> Backup {
+    fn export(
+        &self,
+        now: Timestamp,
+        password: Option<&str>,
+    ) -> Result<Backup, (ErrorCode, String)> {
         let strip = |l: &mut Option<Lock>| {
             if let Some(l) = l {
                 l.state = stillwater_core::lock::LockState::default();
@@ -777,7 +818,7 @@ impl Daemon {
         let mut settings = self.state.settings.clone();
         strip(&mut settings.protection_lock);
         hide_phc(&mut settings.protection_lock);
-        let items = self
+        let mut items: Vec<BlockItem> = self
             .state
             .items
             .iter()
@@ -793,13 +834,15 @@ impl Daemon {
                 i
             })
             .collect();
-        Backup {
+        let networks = self.export_networks(password, &mut items)?;
+        Ok(Backup {
             format: BACKUP_FORMAT.into(),
             version: BACKUP_VERSION,
             exported_at: now,
             settings,
             items,
-        }
+            networks,
+        })
     }
 
     fn import(&mut self, backup: Backup, replace: bool, now: Timestamp) -> Res {
@@ -931,6 +974,7 @@ impl Daemon {
                     until: d.until,
                 }),
             device_trial_done: self.runtime.device_trial_done,
+            network: self.network_status(),
         }
     }
 
@@ -1189,6 +1233,7 @@ impl Daemon {
 
     fn create_item(&mut self, mut item: BlockItem, now: Timestamp) -> Res {
         item.validate().map_err(|e| bad(e.to_string()))?;
+        self.check_places(&mut item)?;
         if item.ends_at.is_some_and(|e| e <= now) {
             return Err(bad("the end time is in the past"));
         }
@@ -1223,6 +1268,7 @@ impl Daemon {
 
     fn update_item(&mut self, mut new: BlockItem, now: Timestamp) -> Res {
         new.validate().map_err(|e| bad(e.to_string()))?;
+        self.check_places(&mut new)?;
         self.check_presets(&new)?;
         let old = self
             .state
@@ -1931,8 +1977,8 @@ impl Daemon {
         self.note_boot();
         self.autostart(now);
         self.extend_waiting_cycles(now);
-        let zoned = self.zoned(now);
-        let eval = engine::evaluate(&self.state, &self.runtime.usage, &zoned);
+        self.observe_network(now);
+        let eval = self.evaluation(now);
 
         // Website lists: start due downloads every 10 minutes (or at once
         // after a change), pick up finished ones every second.
@@ -2938,6 +2984,7 @@ mod tests {
                 clock: Box::new(clock.clone()),
                 notifier: Box::new(stillwater_sys::notify::LogNotifier::default()),
                 sysconf: None,
+                net: Box::new(stillwater_sys::netid::FakeNetwork::default()),
             };
             let mut d = Daemon::new(
                 Store {
@@ -4328,7 +4375,7 @@ mod tests {
         });
         let lid = r.create(locked);
         r.create(item("free", &["x.com"]));
-        let Reply::Backup { backup } = r.ok(R::Export) else {
+        let Reply::Backup { backup } = r.ok(R::Export { password: None }) else {
             unreachable!()
         };
         assert_eq!(backup.items.len(), 2);
@@ -4341,6 +4388,8 @@ mod tests {
         } = r.ok(R::Import {
             backup: backup.clone(),
             replace: true,
+            password: None,
+            skip_networks: false,
         })
         else {
             unreachable!()
@@ -4367,6 +4416,8 @@ mod tests {
         } = r.ok(R::Import {
             backup: b,
             replace: false,
+            password: None,
+            skip_networks: false,
         })
         else {
             unreachable!()

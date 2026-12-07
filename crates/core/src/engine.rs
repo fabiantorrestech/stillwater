@@ -148,6 +148,9 @@ pub enum ItemStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_started: Option<Timestamp>,
     },
+    /// Not in force on the network the computer is on (see
+    /// [`crate::place`]).
+    Elsewhere,
 }
 
 impl ItemStatus {

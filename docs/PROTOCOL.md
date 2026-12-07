@@ -27,6 +27,12 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
 | `set_vision_api_key` | `key?` |
 | `nuclear` | `minutes`, `harden_boot` |
 | `nuclear_release` | `password` |
+| `export` | `password?` (includes saved networks, encrypted) |
+| `import` | `backup`, `replace?`, `password?`, `skip_networks?` |
+| `list_networks` | `rescan?` |
+| `save_network` | `key`, `label`, `add_to?` |
+| `rename_network` | `id`, `label` |
+| `forget_network` | `id` |
 
 - `target` is `{"type":"item","id":3}` or `{"type":"protection"}`.
 - `proof` is `{"type":"code","code":"…"}` or `{"type":"friend","password":"…"}`.
@@ -46,7 +52,8 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
  "allowance":{"type":"none"} | {"type":"unlimited"} | {"type":"daily","minutes":30,"period":"day"|"week"|"month"} | {"type":"rolling","minutes":30,"hours":3} | {"type":"rotate","allowed_minutes":10,"blocked_minutes":50},
  "ends_at":"2026-12-07T11:30:00Z",
  "lock":{"kind":{"type":"code","length":32}} | until{at} | cooldown{wait_secs,relock_secs} | friend,
- "reminders":["Go for a walk"]}
+ "reminders":["Go for a walk"],
+ "places":{"mode":"only","networks":["net-ba45f97d26849cfe"]}}
 ```
 
 Allowances:
@@ -54,10 +61,120 @@ Allowances:
 - `daily`: `minutes` is 1 to the length of the `period` (1440 a day, 10080 a week, 44640 a month); anything else is refused with `bad_request` ("an allowance can't be more than 24 hours a day").
 - `unlimited`: allowed with no time budget while the block is in force. With a `prompt`, every visit goes through the prompt and ends after its `max_minutes`, with `per_day` and `cooldown_secs` honoured; it is never used up. Without a prompt the block blocks nothing. It is the loosest allowance: changing a locked block to it is a loosening.
 
-**Item status** (`status` in item views, tagged by `type`): `disabled`, `finished`, `paused {until}`, `scheduled {starts_in_minutes}`, `allowed {remaining_secs}`, `unlimited`, `blocking {until}`, `gated {remaining_secs, sessions_left, wait_started?}`.
+**Item status** (`status` in item views, tagged by `type`): `disabled`, `finished`, `paused {until}`, `scheduled {starts_in_minutes}`, `allowed {remaining_secs}`, `unlimited`, `elsewhere`, `blocking {until}`, `gated {remaining_secs, sessions_left, wait_started?}`.
 
 - `unlimited`: in force with an unlimited allowance and no prompt; nothing is blocked or counted.
 - With an unlimited allowance and a prompt, the status is `gated` with `remaining_secs: null` until a visit starts, then `allowed` with `remaining_secs` = seconds left in the visit.
+
+### Where: items that depend on the network
+
+`places` is optional; without it (or with `{"mode":"anywhere"}`) the item is in force everywhere, as before. It comes on top of the schedule and allowance.
+
+```json
+"places":{"mode":"only","networks":["net-ba45f97d26849cfe","net-03c1e8a77f2d9b40"]}
+"places":{"mode":"except","networks":["net-ba45f97d26849cfe"]}
+"places":{"mode":"only","needs_networks":true}
+```
+
+- `only`: in force only on a listed network. `except`: in force everywhere except on the listed networks.
+- `networks` are ids of saved networks (`save_network`). Unknown ids are refused. `only`/`except` need at least one network.
+- `needs_networks` is set by the daemon when an item lost its networks (a backup restored without its password, or a network forgotten). Such an item is in force **everywhere** until networks are picked again; sending `networks` clears it. On a locked item, picking networks again is a loosening and waits for the lock.
+- On a locked item, only changes that put it in force in more places are allowed: `only` gaining networks, `except` losing networks, anything to `anywhere`. Switching between `only` and `except`, `only` losing networks and `except` gaining networks are refused.
+
+An item not in force because of where the computer is has the status `{"type":"elsewhere"}`. Item views (`get_item`, `status`) carry `places` with labels and the reason:
+
+```json
+{"result":"ok","reply":{"reply":"item",
+ "item":{"id":1,"name":"work","kind":"blocker","enabled":true,…,"places":{"mode":"except","networks":["net-ba45f97d26849cfe"]}},
+ "status":{"type":"elsewhere"},"locked":true,"used_secs":0,
+ "places":{"mode":"except",
+   "networks":[{"id":"net-ba45f97d26849cfe","label":"Home","kind":"wifi","name":"Home"}],
+   "needs_networks":false,"in_force_here":false,"reason":"on_excepted"}}}
+```
+
+- `networks[].kind` is `wifi` or `wired`; `name` is the SSID, or the subnet (`10.0.0.0/24`) for wired.
+- `reason`: `anywhere`, `needs_networks`, `on_listed`, `not_on_listed`, `held_last_network` (`only`, locked, network unknown, last confirmed network was listed), `unknown` (`only`, network unknown), `on_excepted`, `not_on_excepted`. `in_force_here` is false for `not_on_listed`, `unknown` and `on_excepted`.
+
+`status` has a `network` field (also in `list_networks`):
+
+```json
+"network":{"checked":true,"confirmed":true,
+ "connections":[
+   {"kind":"wifi","device":"wlan0","name":"Home","saved":{"id":"net-ba45f97d26849cfe","label":"Home","kind":"wifi","name":"Home"}},
+   {"kind":"wired","device":"eth0","name":"10.0.0.0/24"}],
+ "here":[{"id":"net-ba45f97d26849cfe","label":"Home","kind":"wifi","name":"Home"}],
+ "last_confirmed":[{"id":"net-ba45f97d26849cfe","label":"Home","kind":"wifi","name":"Home"}],
+ "checked_at":"2027-01-15T08:00:01Z"}
+```
+
+- `checked` is false while no item uses places (the network is then not looked at).
+- `confirmed`: every connection was identified. False when disconnected, when detection failed (`error` says why), or when a connection could not be identified.
+- A connection's `kind` is `null` when it could not be identified (e.g. Wi-Fi up but NetworkManager not saying which access point). `unknown_access_point_of` (a `NetworkRef`) appears when a saved Wi-Fi name is seen through an access point that is not saved (or a saved wired gateway on another subnet): not a match; offer `save_network` with `add_to`.
+- `last_confirmed`: the saved networks at the last confirmed moment.
+
+**Listing networks:** `{"op":"list_networks","rescan":false}` (with `"rescan":true` NetworkManager starts a scan; list again a few seconds later):
+
+```json
+{"result":"ok","reply":{"reply":"networks",
+ "status":{…as above…},
+ "current":[
+   {"key":"wifi:486f6d65","kind":"wifi","name":"Home","connected":true,"ssid":"Home",
+    "bssids":["aa:aa:aa:aa:aa:01","aa:aa:aa:aa:aa:02"],"signal":60,"device":"wlan0",
+    "saved_as":"net-ba45f97d26849cfe","can_save":true},
+   {"key":"wired:eth0","kind":"wired","name":"Wired (eth0)","connected":true,"device":"eth0",
+    "gateway_ip":"10.0.0.1","subnet":"10.0.0.0/24","can_save":true}],
+ "nearby":[
+   {"key":"wifi:43616665","kind":"wifi","name":"Cafe","connected":false,"ssid":"Cafe",
+    "bssids":["cc:cc:cc:cc:cc:01"],"signal":60,"device":"wlan0","can_save":true}],
+ "saved":[
+   {"id":"net-ba45f97d26849cfe","label":"Home","kind":"wifi","ssid":"Home",
+    "bssids":["aa:aa:aa:aa:aa:01","aa:aa:aa:aa:aa:02"],"saved_at":"2027-01-15T08:00:00Z",
+    "here":true,"used_by":[1]},
+   {"id":"net-03c1e8a77f2d9b40","label":"Office","kind":"wired","gateway_ip":"10.0.0.1",
+    "subnet":"10.0.0.0/24","saved_at":"2027-01-15T08:00:00Z","here":false,"used_by":[]}]}}
+```
+
+- `key` is `wifi:` + the SSID's bytes in hex, or `wired:` + the device. A Wi-Fi candidate lists every access point seen with that name; `signal` is the strongest (0–100).
+- `saved_as`: already saved (all its access points). `partly_saved_as`: a saved network with this name lacks some of these access points.
+- `can_save` is false for a wired connection whose gateway MAC is not known yet.
+- Saved networks never include the gateway MAC, and nothing anywhere includes Wi-Fi passwords.
+
+**Saving:** `{"op":"save_network","key":"wifi:486f6d65","label":"Home"}`. The daemon looks again and saves what it sees now: for Wi-Fi the SSID and all access points (BSSIDs) seen with it; for wired the default gateway's MAC, its IP and the subnet. Saving an already saved network returns it unchanged.
+
+```json
+{"result":"ok","reply":{"reply":"network_saved","network":{"id":"net-ba45f97d26849cfe","label":"Home","kind":"wifi","ssid":"Home","bssids":["aa:aa:aa:aa:aa:01","aa:aa:aa:aa:aa:02"],"saved_at":"2027-01-15T08:00:00Z","here":true,"used_by":[]}}}
+```
+
+- Add another access point of the same Wi-Fi (another room's router): `{"op":"save_network","key":"wifi:486f6d65","label":"","add_to":"net-ba45f97d26849cfe"}`. Refused with `locked` if a locked `except` item lists that network (it would match in more places).
+- Labels are 1–60 characters. Errors: `bad_request` (not in range any more, cannot be identified yet, bad label, at most 64 networks).
+
+**Renaming:** `{"op":"rename_network","id":"net-ba45f97d26849cfe","label":"Flat"}` → `{"reply":"done"}`.
+
+**Forgetting:** `{"op":"forget_network","id":"net-ba45f97d26849cfe"}` → `{"reply":"done"}`. The network is removed from every item; an item left without networks gets `needs_networks` (in force everywhere). Refused with `locked` if a locked item lists it under `only` (removing it would loosen that item); `not_found` for an unknown id.
+
+### Backups
+
+`{"op":"export"}` → `{"reply":"backup","backup":{"format":"stillwater-backup","version":1,"exported_at":"…","settings":{…},"items":[…]}}`. Without a password, saved networks are left out and items that used them come back as `"places":{"mode":"except","needs_networks":true}`.
+
+`{"op":"export","password":"at least 8 chars"}` adds the saved networks, encrypted:
+
+```json
+"networks":{"kdf":"argon2id","m_cost":65536,"t_cost":3,"p_cost":1,
+ "salt":"7632a98b8874d5f107902a8a3aa9c03f",
+ "cipher":"xchacha20poly1305",
+ "nonce":"c197be51e8ef2d042a674f27f3122da7706239ea2e3e3b67",
+ "data":"53598b5a…"}
+```
+
+- key = Argon2id(password as UTF-8, salt, m_cost KiB, t_cost, p_cost) → 32 bytes; `data` = XChaCha20-Poly1305(key, nonce, plaintext, associated data `stillwater backup networks v1`), all hex.
+- The plaintext is the saved networks as JSON: `[{"id":"net-…","label":"Home","kind":"wifi","ssid":"Home","bssids":["aa:…"],"saved_at":"…"},{"id":"net-…","label":"Office","kind":"wired","gateway_mac":"02:00:00:00:00:01","gateway_ip":"10.0.0.1","subnet":"10.0.0.0/24","saved_at":"…"}]`. Items keep their `places` with these ids.
+
+`{"op":"import","backup":{…},"replace":false,"password":"…"}`:
+
+- A backup with `networks` needs `password`. Without it: `bad_request`; with a wrong one: `wrong_proof` ("wrong backup password; nothing was imported"). Either way nothing is imported.
+- `"skip_networks":true` restores without them: items keep their mode and other settings and get `needs_networks`.
+- Networks are added before the items; one already saved (same identifiers) is reused, existing ones are never changed. `skipped` in the `imported` reply gets a line such as `saved networks: 2 added, 0 already saved`.
+- Everything else follows the usual rules: items are added as new; `replace` only deletes unlocked items; locked settings are not loosened.
 
 ## Watcher socket: `/run/stillwater/watch.sock`
 

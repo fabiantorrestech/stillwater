@@ -166,6 +166,9 @@ pub struct BlockItem {
     /// Short breaks you may take while it is in force, even when locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks: Option<BreakRule>,
+    /// Where (on which networks) it is in force; anywhere by default.
+    #[serde(default, skip_serializing_if = "crate::place::Places::is_anywhere")]
+    pub places: crate::place::Places,
 }
 
 /// Breaks from a block in force: `minutes` long, `per_day` of them, each
@@ -383,6 +386,7 @@ impl BlockItem {
             monk_apps: false,
             writer: false,
             breaks: None,
+            places: crate::place::Places::default(),
         }
     }
 
