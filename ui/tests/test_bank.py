@@ -229,3 +229,22 @@ def test_week_view_edits_the_rule(monkeypatch):
     assert out["allowance_during"]["tue"] == ["09:00-13:00"]
     e.destroy()
     host.destroy()
+
+
+def test_copy_another_rules_times(monkeypatch):
+    Gtk = _gtk()
+    from datetime import date
+
+    from stillwater_ui import dialogs, model
+
+    monkeypatch.setattr(Gtk.Dialog, "show_all", lambda self: None)
+    rule = dict(RULES[0], id=3, schedule={"type": "weekly", **{d: [] for d in model.DAYS}, "mon": ["09:00-10:00"]})
+    e = dialogs.ItemEditor(None, rule, [])
+    other = {"type": "weekly", **{d: [] for d in model.DAYS}, "tue": ["20:00-22:00"], "dates": {"2030-01-07": ["13:00-14:00"]}}
+    e.week_copy("tue", "20:00-22:00", date(2030, 1, 1))  # a Tuesday
+    assert e.week.get_slots()["tue"] == [(1200, 1320)]
+    e.week_copy_all(other)
+    assert e.week.get_slots()["tue"] == [(1200, 1320)]  # not twice
+    out = e.result()["schedule"]
+    assert out["dates"]["2030-01-07"] == ["09:00-10:00", "13:00-14:00"]  # a Monday: its usual slot plus the copied one
+    e.destroy()

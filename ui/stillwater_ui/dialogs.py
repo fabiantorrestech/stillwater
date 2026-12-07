@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2207,6 +2207,43 @@ class ItemEditor(Gtk.Dialog):
             except ValueError as e:
                 message(d, "Please check", str(e))
         d.destroy()
+
+    def week_copy(self, key: str, rng: str, day: Any) -> None:
+        """Copy another rule's time slot into this one (same weekday, or
+        the same date if it came from a date exception)."""
+        a, b = model.range_minutes(rng)
+        if len(key) > 3:
+            self._copy_to_date(key, a, b)
+        else:
+            self.week_add(day, a, b)
+
+    def _copy_to_date(self, iso: str, a: int, b: int) -> None:
+        """A slot that belongs to one date: this rule gets a date exception
+        for it (its usual slots that day, plus this one)."""
+        from datetime import date as _date
+
+        if self.dates.row_for(iso) is None and self.weekly.get_active():
+            self.week_make_date(_date.fromisoformat(iso))
+        self.week_add(_date.fromisoformat(iso), a, b)
+
+    def week_copy_all(self, schedule: dict[str, Any]) -> None:
+        """Copy all of another rule's times (routine and dates) into this one."""
+        from datetime import date as _date
+
+        if schedule.get("type") == "always":
+            schedule = {"type": "weekly", **{d: ["00:00-24:00"] for d in model.DAYS}}
+        have = self.week.get_slots() if self.weekly.get_active() else {d: [] for d in model.DAYS}
+        ref = model.week_start(datetime.now().astimezone()).date()
+        for n, d in enumerate(model.DAYS):
+            day = ref + timedelta(days=(n - ref.weekday()) % 7)
+            for r in schedule.get(d) or []:
+                a, b = model.range_minutes(r)
+                if (a, b % 1440) not in have.get(d, []):
+                    self.week_add(day, a, b)
+        for iso, ranges in (schedule.get("dates") or {}).items():
+            for r in ranges:
+                a, b = model.range_minutes(r)
+                self._copy_to_date(iso, a, b)
 
     def week_make_date(self, day: Any) -> None:
         iso = day.isoformat()

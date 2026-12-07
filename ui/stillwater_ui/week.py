@@ -260,6 +260,24 @@ class WeekView(Gtk.Box):
             mi.connect("activate", lambda _m: cb())
             menu.append(mi)
 
+        # Another rule's interval: copy its times into the rule being edited.
+        hit = self._hit(ev.x, ev.y)
+        if hit is not None and self.editable is not None and hit[4] is not self.items[self.editable]:
+            other = hit[4]
+            os_ = other.get("schedule") or {"type": "always"}
+            if os_.get("type") == "weekly":
+                osrc = model.source_at(os_, day, minute)
+            elif os_.get("type") == "always":
+                osrc = (model.DAYS[day.weekday()], "00:00-24:00")
+            else:
+                osrc = None
+            if osrc:
+                okey, orng = osrc
+                item(f"Copy {model.fmt_range(orng)} from “{other['name']}” into this rule",
+                     lambda: self.editor.week_copy(okey, orng, day))
+            if os_.get("type") in ("weekly", "always"):
+                item(f"Copy all of “{other['name']}”'s times into this rule", lambda: self.editor.week_copy_all(os_))
+            menu.append(Gtk.SeparatorMenuItem())
         src = model.source_at(s, day, minute) if self._schedule() else None
         if src:
             key, r = src
@@ -388,6 +406,9 @@ class WeekView(Gtk.Box):
         # Intervals: coloured by what happens in them, one lane per rule.
         self._hits = []
         for lane, item in enumerate(self.items):
+            # While editing, the rule being edited is solid and the others
+            # are faded behind it.
+            alpha = 0.92 if self.editable is None or lane == self.editable else 0.32
             for d, a, b, kind in model.week_pieces(item, start):
                 colour = _rgb(model.WEEK_COLOURS[kind])
                 x0 = LABEL_W + d * col_w + DAY_PAD + lane * lane_w + 1
@@ -396,13 +417,13 @@ class WeekView(Gtk.Box):
                 hgt = max(2.0, y1 - y0)
                 self._hits.append((x0, y0, lw, hgt, item, d, a, b, kind))
                 if kind == "open":
-                    cr.set_source_rgba(*colour, 0.9)
+                    cr.set_source_rgba(*colour, min(0.9, alpha + 0.2))
                     cr.set_line_width(1)
                     cr.rectangle(x0 + 0.5, y0 + 0.5, lw - 1, hgt - 1)
                     cr.stroke()
                     continue
                 cr.rectangle(x0, y0, lw, hgt)
-                cr.set_source_rgba(*colour, 0.92)
+                cr.set_source_rgba(*colour, alpha)
                 cr.fill()
         # The edited rule's own slots, with their boundaries marked.
         s = self._schedule()
