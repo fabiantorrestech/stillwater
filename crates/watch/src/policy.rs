@@ -17,6 +17,9 @@ pub struct Policy {
     pub presets_rev: u64,
     /// Doom-scroll packs by id (`data/packs/*.json`).
     pub packs: std::collections::BTreeMap<String, Value>,
+    /// Version of the extension Stillwater installed; older copies in a
+    /// browser ask the browser to update.
+    pub extension_version: Option<String>,
 }
 
 /// Rule priorities: a blocker's redirect beats a focus item's allow, which
@@ -146,7 +149,7 @@ impl Policy {
     pub fn features(&self) -> Value {
         let s = &self.state.settings;
         let packs: Vec<&Value> = s.packs.iter().filter_map(|id| self.packs.get(id)).collect();
-        json!({ "safe_search": s.safe_search, "block_file_urls": s.block_file_urls, "packs": packs, "image_filter": s.image_filter.enabled, "clock_24h": s.clock_24h, "private_windows": s.private_windows })
+        json!({ "safe_search": s.safe_search, "block_file_urls": s.block_file_urls, "packs": packs, "image_filter": s.image_filter.enabled, "clock_24h": s.clock_24h, "private_windows": s.private_windows, "extension_version": self.extension_version })
     }
 
     pub fn fail_closed(&self) -> bool {

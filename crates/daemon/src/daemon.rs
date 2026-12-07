@@ -124,6 +124,8 @@ pub struct Daemon {
     preset_dirs: Vec<std::path::PathBuf>,
     /// Bumped whenever presets are reloaded; sent to the watcher.
     presets_rev: u64,
+    /// Apps paused behind a gentle prompt, by item.
+    held: BTreeMap<ItemId, HeldApps>,
 }
 
 /// Daemon-side state of the watcher link.
@@ -192,6 +194,22 @@ fn from_secret(e: &SecretError) -> (ErrorCode, String) {
 
 /// After a prompt's wait, how long it stays usable before starting over.
 const PROMPT_GRACE_SECS: i64 = 30 * 60;
+/// An app is held (paused) behind a prompt only if the wait is this short;
+/// longer waits close it with a notice instead.
+const HOLD_MAX_WAIT_SECS: i64 = 5 * 60;
+/// Held apps are closed if no Stillwater window picks up the question in
+/// this time (the tray is not running).
+const HOLD_ACK_SECS: i64 = 15;
+
+/// Apps paused behind one item's prompt.
+#[derive(Debug, Clone)]
+struct HeldApps {
+    pids: BTreeSet<i32>,
+    app: String,
+    since: Timestamp,
+    /// A Stillwater window opened the question.
+    acked: bool,
+}
 
 fn internal(e: impl std::fmt::Display) -> (ErrorCode, String) {
     (ErrorCode::Internal, e.to_string())
@@ -233,6 +251,7 @@ impl Daemon {
             lists: crate::lists::Lists::disabled(),
             preset_dirs: Vec::new(),
             presets_rev: 0,
+            held: BTreeMap::new(),
         })
     }
 
@@ -410,6 +429,9 @@ impl Daemon {
                 {
                     return Err(bad("this block has no gentle prompt"));
                 }
+                if let Some(h) = self.held.get_mut(&id) {
+                    h.acked = true;
+                }
                 Ok(Reply::Prompt {
                     wait_left_secs: self.open_prompt(id, now),
                 })
@@ -419,6 +441,10 @@ impl Daemon {
                 minutes,
                 intent,
             } => self.start_session(id, minutes, &intent, now),
+            Request::DismissAppPrompt { id } => {
+                self.close_held(id, now);
+                Ok(Reply::Done)
+            }
             Request::EndSession { id } => {
                 self.runtime.usage.end_session(id, now);
                 self.save_runtime(now);
@@ -648,6 +674,15 @@ impl Daemon {
                 .items
                 .iter()
                 .map(|i| self.view(i, &eval, now))
+                .collect(),
+            app_prompts: self
+                .held
+                .iter()
+                .map(|(id, h)| stillwater_proto::AppPromptView {
+                    item: *id,
+                    app: h.app.clone(),
+                    since: h.since,
+                })
                 .collect(),
             hosts_entries: self.hosts_entries,
             friend_password_set: self.friend.is_set(),
@@ -1116,6 +1151,7 @@ impl Daemon {
 
         // Apps.
         self.enforce_processes(&eval, now);
+        self.settle_held(&eval, now);
 
         // Watcher: policy snapshot and display.
         self.push_watch(&eval);
@@ -1231,13 +1267,117 @@ impl Daemon {
             if self.terminating.contains_key(&p.pid) || !self.may_kill(&p) {
                 continue;
             }
+            if self.held.values().any(|h| h.pids.contains(&p.pid)) {
+                continue;
+            }
             if let Some(item) = engine::process_verdict(&self.state, eval, &p) {
-                info!(pid = p.pid, comm = %p.comm, flatpak = ?p.flatpak_id, %item, "closing blocked app");
-                if self.backends.procs.signal(p.pid, Signal::SIGTERM) {
-                    let at = now
-                        .checked_add(SignedDuration::from_secs(KILL_GRACE_SECS))
-                        .unwrap_or(now);
-                    self.terminating.insert(p.pid, at);
+                self.hold_or_close(&p, item, eval, now);
+            }
+        }
+    }
+
+    /// A blocked app was found. Behind a gentle prompt with a short wait it
+    /// is paused while Stillwater asks; otherwise it is closed.
+    fn hold_or_close(&mut self, p: &ProcInfo, item: ItemId, eval: &Evaluation, now: Timestamp) {
+        let gated = matches!(
+            eval.status.get(&item),
+            Some(stillwater_core::ItemStatus::Gated { .. })
+        );
+        if gated {
+            let wait_left = i64::try_from(self.open_prompt(item, now)).unwrap_or(i64::MAX);
+            let name = p
+                .flatpak_id
+                .as_deref()
+                .and_then(|f| f.rsplit('.').next())
+                .unwrap_or(&p.comm)
+                .to_owned();
+            if wait_left <= HOLD_MAX_WAIT_SECS {
+                if self.backends.procs.signal(p.pid, Signal::SIGSTOP) {
+                    info!(pid = p.pid, comm = %p.comm, %item, "holding app behind a gentle prompt");
+                    let h = self.held.entry(item).or_insert_with(|| HeldApps {
+                        pids: BTreeSet::new(),
+                        app: name,
+                        since: now,
+                        acked: false,
+                    });
+                    h.pids.insert(p.pid);
+                }
+                return;
+            }
+            let item_name = self
+                .state
+                .item(item)
+                .map_or_else(String::new, |i| i.name.clone());
+            self.backends.notifier.notify_replacing(
+                &format!("prompt-wait-{item}"),
+                &format!("{name} is behind a prompt"),
+                &format!(
+                    "“{item_name}” makes you wait {} more before you can open it. The wait keeps running.",
+                    fmt_wait(wait_left)
+                ),
+                false,
+            );
+        }
+        info!(pid = p.pid, comm = %p.comm, flatpak = ?p.flatpak_id, %item, "closing blocked app");
+        self.terminate(p.pid, now);
+    }
+
+    fn terminate(&mut self, pid: i32, now: Timestamp) {
+        if self.backends.procs.signal(pid, Signal::SIGTERM) {
+            let at = now
+                .checked_add(SignedDuration::from_secs(KILL_GRACE_SECS))
+                .unwrap_or(now);
+            self.terminating.insert(pid, at);
+        }
+    }
+
+    /// Resume held apps once their session starts; close them when the
+    /// question goes unanswered or the item no longer lets anyone in.
+    fn settle_held(&mut self, eval: &Evaluation, now: Timestamp) {
+        let ids: Vec<ItemId> = self.held.keys().copied().collect();
+        for id in ids {
+            let Some(h) = self.held.get(&id).cloned() else {
+                continue;
+            };
+            let age = now.duration_since(h.since).as_secs();
+            let wait = self
+                .state
+                .item(id)
+                .and_then(|i| i.prompt.as_ref())
+                .map_or(0, |p| i64::from(p.wait_secs));
+            let status = eval.status.get(&id);
+            let resume = matches!(status, Some(stillwater_core::ItemStatus::Allowed { .. }))
+                || !status.is_some_and(stillwater_core::ItemStatus::blocks_apps);
+            if resume {
+                for pid in &h.pids {
+                    self.backends.procs.signal(*pid, Signal::SIGCONT);
+                }
+                info!(item = %id, "resumed held apps");
+                self.held.remove(&id);
+                continue;
+            }
+            let still_gated = matches!(status, Some(stillwater_core::ItemStatus::Gated { .. }));
+            let unanswered = (!h.acked && age > HOLD_ACK_SECS) || age > wait + PROMPT_GRACE_SECS;
+            if !still_gated || unanswered {
+                if !h.acked && still_gated {
+                    self.backends.notifier.notify(
+                        &format!("{} was closed", h.app),
+                        "It is behind a gentle prompt, but no Stillwater window answered. Is the Stillwater tray running?",
+                        false,
+                    );
+                }
+                self.close_held(id, now);
+            }
+        }
+    }
+
+    fn close_held(&mut self, id: ItemId, now: Timestamp) {
+        if let Some(h) = self.held.remove(&id) {
+            for pid in h.pids {
+                if self.backends.procs.alive(pid) {
+                    self.terminate(pid, now);
+                    // A paused process only acts on SIGTERM once it runs again.
+                    self.backends.procs.signal(pid, Signal::SIGCONT);
                 }
             }
         }
@@ -1550,14 +1690,10 @@ impl Daemon {
                 if let (true, Some(p)) = (legit, self.backends.procs.get(pid))
                     && self.may_kill(&p)
                     && !self.terminating.contains_key(&pid)
+                    && !self.held.values().any(|h| h.pids.contains(&pid))
                 {
-                    info!(pid, comm = %p.comm, %item, %reason, "closing blocked window's app");
-                    if self.backends.procs.signal(pid, Signal::SIGTERM) {
-                        let at = now
-                            .checked_add(SignedDuration::from_secs(KILL_GRACE_SECS))
-                            .unwrap_or(now);
-                        self.terminating.insert(pid, at);
-                    }
+                    info!(pid, comm = %p.comm, %item, %reason, "blocked window's app");
+                    self.hold_or_close(&p, item, &eval, now);
                 }
                 None
             }
@@ -1593,6 +1729,17 @@ impl Daemon {
                 Some(ToWatch::PortOwner { port, pid, browser })
             }
         }
+    }
+}
+
+fn fmt_wait(secs: i64) -> String {
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    if d > 0 {
+        format!("{d} d {h} h")
+    } else if h > 0 {
+        format!("{h} h {m} min")
+    } else {
+        format!("{} min", m.max(1))
     }
 }
 
@@ -2004,6 +2151,76 @@ mod tests {
             proof: Proof::Friend { password },
         });
         r.ok(R::DeleteItem { id: jd });
+    }
+
+    #[test]
+    fn apps_behind_a_prompt_are_held_then_resumed_or_closed() {
+        let mut r = Rig::new();
+        let discord = |pid| ProcInfo {
+            pid,
+            uid: 1000,
+            comm: "Discord".into(),
+            exe: Some("/app/discord/Discord".into()),
+            argv0: None,
+            flatpak_id: Some("com.discordapp.Discord".into()),
+        };
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.push(discord(500));
+        }
+        let mut i = item("chat", &[]);
+        i.apps.insert(
+            AppPattern::parse("flatpak:com.discordapp.Discord").unwrap_or(AppPattern::Steam),
+        );
+        i.allowance = stillwater_core::allowance::Allowance::Daily {
+            minutes: 60,
+            period: stillwater_core::allowance::Period::Day,
+        };
+        i.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 5,
+            ask_intent: false,
+            max_minutes: 10,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        let id = r.create(i);
+        r.advance(1);
+        let signals = |r: &Rig| {
+            r.procs
+                .0
+                .lock()
+                .map(|p| p.signals.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(signals(&r), vec![(500, Signal::SIGSTOP)]);
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        assert_eq!(st.app_prompts.len(), 1);
+        assert_eq!(st.app_prompts[0].app, "Discord");
+        // The tray picks it up, waits, answers: the app runs again.
+        r.ok(R::OpenPrompt { id });
+        r.advance(6);
+        r.ok(R::StartSession {
+            id,
+            minutes: 5,
+            intent: String::new(),
+        });
+        r.advance(1);
+        assert_eq!(signals(&r).last(), Some(&(500, Signal::SIGCONT)));
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        assert_eq!(st.app_prompts, vec![]);
+
+        // Nobody answers: closed after a few seconds.
+        r.ok(R::EndSession { id });
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.signals.clear();
+        }
+        r.advance(1);
+        assert_eq!(signals(&r), vec![(500, Signal::SIGSTOP)]);
+        r.advance(HOLD_ACK_SECS + 2);
+        assert!(signals(&r).contains(&(500, Signal::SIGTERM)));
     }
 
     #[test]

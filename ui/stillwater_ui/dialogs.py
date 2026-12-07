@@ -92,19 +92,34 @@ def ask_list(parent: Gtk.Window | None) -> tuple[str, str] | None:
     return out
 
 
-def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any]) -> None:
-    """Let yourself in through a block's gentle prompt (for apps, or any time)."""
+def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any], app: str | None = None) -> bool:
+    """Let yourself in through a block's gentle prompt. With `app`, the
+    question is about an app Stillwater is holding paused. True if a
+    session started."""
     item = view["item"]
     prompt = item.get("prompt") or {}
     try:
         wait = client.open_prompt(item["id"])
     except DaemonError as e:
         error(parent, e)
-        return
-    d = Gtk.Dialog(title=f"“{item['name']}”: are you sure?", transient_for=parent, modal=True)
+        return False
+    title = f"{app} is paused by Stillwater" if app else f"“{item['name']}”: are you sure?"
+    d = Gtk.Dialog(title=title, transient_for=parent, modal=parent is not None)
+    if app:
+        d.set_keep_above(True)
+        d.set_position(Gtk.WindowPosition.CENTER)
+        d.set_urgency_hint(True)
+        d.set_icon_name("stillwater")
     d.add_buttons("Never mind", Gtk.ResponseType.CANCEL, "Go in", Gtk.ResponseType.OK)
     go = d.get_widget_for_response(Gtk.ResponseType.OK)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=14)
+    if app:
+        intro = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
+        intro.set_markup(
+            f"<b>{GLib.markup_escape_text(app)}</b> is part of “{GLib.markup_escape_text(item['name'])}”, which asks first. "
+            "Answer to let it carry on, or choose Never mind to close it."
+        )
+        box.add(intro)
     head = Gtk.Label(xalign=0)
     box.add(head)
     min_chars = int(client.settings().get("min_intent_chars", 40)) if prompt.get("ask_intent", True) else 0
@@ -147,16 +162,37 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
 
     tick()
     timer = GLib.timeout_add(250, tick)
+    watch = [0]
+    if app:
+        # Close the question if the app was let in or closed some other way.
+        def still_held() -> bool:
+            try:
+                held = any(p["item"] == item["id"] for p in client.status().get("app_prompts", []))
+            except DaemonError:
+                return True
+            if not held:
+                watch[0] = 0
+                d.response(Gtk.ResponseType.CLOSE)
+                return False
+            return True
+
+        watch[0] = GLib.timeout_add(2000, still_held)
     d.show_all()
+    d.present()
+    started = False
     while d.run() == Gtk.ResponseType.OK:
         try:
             client.start_session(item["id"], int(minutes.get_value()), intent.get_text().strip())
+            started = True
             break
         except DaemonError as e:
             error(d, e)
     if tick():
         GLib.source_remove(timer)
+    if watch[0]:
+        GLib.source_remove(watch[0])
     d.destroy()
+    return started
 
 
 class DurationPicker(Gtk.Box):

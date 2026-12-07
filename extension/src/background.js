@@ -109,6 +109,28 @@ function scheduleReconnect() {
   retryMs = Math.min(retryMs * 2, 5000);
 }
 
+// Stillwater installed a newer copy of this extension: ask the browser to
+// fetch it now instead of at its next periodic check (hours away).
+function newer(a, b) {
+  const pa = String(a).split(".").map(Number), pb = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  }
+  return false;
+}
+async function maybeUpdate(latest) {
+  if (!latest || !newer(latest, api.runtime.getManifest().version) || !api.runtime.requestUpdateCheck) return;
+  const { lastUpdateCheck = 0 } = await api.storage.local.get("lastUpdateCheck");
+  if (Date.now() - lastUpdateCheck < 10 * 60 * 1000) return;
+  await api.storage.local.set({ lastUpdateCheck: Date.now() });
+  try {
+    await api.runtime.requestUpdateCheck();
+  } catch {
+    /* throttled or unsupported */
+  }
+}
+api.runtime.onUpdateAvailable?.addListener(() => api.runtime.reload());
+
 async function onMessage(m) {
   switch (m.type) {
     case "verdict": {
@@ -128,6 +150,7 @@ async function onMessage(m) {
       break;
     case "features":
       features = m.features ?? {};
+      maybeUpdate(features.extension_version);
       await api.storage.local.set({ features });
       await syncEarlyBlur();
       broadcastFeatures();

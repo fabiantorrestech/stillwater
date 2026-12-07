@@ -148,6 +148,10 @@ async fn run(args: Args) -> Result<()> {
     let policy: SharedPolicy = Arc::new(Mutex::new(Policy {
         presets: load_presets(&args.data_dir, &args.lists_dir),
         packs: load_packs(&args.data_dir),
+        extension_version: std::fs::read(args.data_dir.join("extension-unpacked/manifest.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["version"].as_str().map(str::to_owned)),
         ..Policy::default()
     }));
     let hub: SharedHub = Arc::new(Mutex::new(Hub::default()));

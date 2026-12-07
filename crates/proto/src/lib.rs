@@ -162,6 +162,10 @@ pub enum Request {
     EndSession {
         id: ItemId,
     },
+    /// "Never mind": close the apps held behind an item's prompt.
+    DismissAppPrompt {
+        id: ItemId,
+    },
     /// Downloaded blocklists and their state.
     Lists,
     /// Download every list again now.
@@ -181,10 +185,23 @@ pub struct ItemView {
     pub session: Option<stillwater_core::allowance::Session>,
 }
 
+/// An app paused behind a gentle prompt: the UI asks, then the daemon
+/// resumes it (session started) or closes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPromptView {
+    pub item: ItemId,
+    /// The app's name, for the question.
+    pub app: String,
+    pub since: Timestamp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusView {
     pub now: Timestamp,
     pub items: Vec<ItemView>,
+    /// Apps held (paused) behind a gentle prompt, waiting for an answer.
+    #[serde(default)]
+    pub app_prompts: Vec<AppPromptView>,
     pub hosts_entries: usize,
     pub friend_password_set: bool,
     pub version: String,

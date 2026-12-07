@@ -1165,6 +1165,8 @@ class StillwaterApp(Gtk.Application):
             menu.show_all()
             self.tray.set_secondary_menu(menu)
             self.hold()
+        self.asking: set[int] = set()
+        GLib.timeout_add(1000, self._check_app_prompts)
         try:
             from .hud import Hud
 
@@ -1194,6 +1196,31 @@ class StillwaterApp(Gtk.Application):
             self.window.hide()
         else:
             self.show_window()
+
+    def _check_app_prompts(self) -> bool:
+        """Ask about apps Stillwater paused behind a gentle prompt."""
+        if self.asking:
+            return True
+        try:
+            st = self.client.status()
+        except DaemonError:
+            return True
+        views = {v["item"]["id"]: v for v in st.get("items", [])}
+        for p in st.get("app_prompts", []):
+            view = views.get(p["item"])
+            if view is None or p["item"] in self.asking:
+                continue
+            self.asking.add(p["item"])
+            try:
+                if not dialogs.gentle_prompt(None, self.client, view, app=p["app"]):
+                    try:
+                        self.client.call({"op": "dismiss_app_prompt", "id": p["item"]})
+                    except DaemonError:
+                        pass
+            finally:
+                self.asking.discard(p["item"])
+            break
+        return True
 
     def update_tray(self, blocking: int) -> None:
         if self.tray is not None:
