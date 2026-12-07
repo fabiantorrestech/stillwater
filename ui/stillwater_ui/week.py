@@ -45,8 +45,12 @@ class WeekView(Gtk.Box):
         self.add(nav)
         self.area = Gtk.DrawingArea(hexpand=True)
         self.area.connect("draw", self._draw)
-        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-        self.area.connect("button-press-event", self._clicked)
+        self.area.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.area.connect("button-press-event", self._pressed)
+        self.area.connect("button-release-event", self._released)
+        self.area.connect("motion-notify-event", self._moved)
         self.area.set_has_tooltip(True)
         self.area.connect("query-tooltip", self._tooltip)
         self.add(self.area)
@@ -76,9 +80,25 @@ class WeekView(Gtk.Box):
         )
         note.get_style_context().add_class("dim-label")
         self.add(note)
+        self.note = note
         self.offset = 0
         self.items: list[dict[str, Any]] = []
+        # Editing (the rule editor's preview): the lane of the rule being
+        # edited and an object with the edit callbacks (see ItemEditor).
+        self.editable: int | None = None
+        self.editor: Any = None
+        self._geo: tuple[float, float, float] | None = None  # col_w, lane_w, grid_h
+        self._drag: dict[str, Any] | None = None
         self._hits: list[tuple[float, float, float, float, dict[str, Any], int, int, int, str]] = []
+
+    def set_editable(self, editor: Any) -> None:
+        """Let the first item (the rule being edited) be changed here."""
+        self.editor = editor
+        self.editable = 0
+        self.note.set_text(
+            "Lane 1 is this rule. Drag on empty space to add a time slot, drag a slot's top or bottom edge to change it, "
+            "right-click a slot or a gap for more (remove, allowance applies here, fill the gap). Point at an interval to see its rule."
+        )
 
     def set_items(self, items: list[dict[str, Any]]) -> None:
         # Turned-off rules only show their autostart times.
@@ -120,6 +140,141 @@ class WeekView(Gtk.Box):
         tip.set_text(self._describe(h))
         return True
 
+    # -- editing in the rule editor ----------------------------------------
+
+    SNAP = 15  # minutes
+
+    def _at(self, x: float, y: float) -> tuple[int, int, int] | None:
+        """(day column, minute, lane) under a point, or None."""
+        if self._geo is None:
+            return None
+        col_w, lane_w, grid_h = self._geo
+        if x < LABEL_W or y < HEADER_H:
+            return None
+        col = int((x - LABEL_W) // col_w)
+        if not 0 <= col < 7:
+            return None
+        minute = int(max(0, min(1440, (y - HEADER_H) / grid_h * 1440)))
+        lane = int((x - LABEL_W - col * col_w - DAY_PAD) // lane_w)
+        return col, minute, lane
+
+    def _snap(self, m: int) -> int:
+        return int(max(0, min(1440, round(m / self.SNAP) * self.SNAP)))
+
+    def _day(self, col: int) -> Any:
+        return (model.week_start(datetime.now().astimezone()) + timedelta(weeks=self.offset, days=col)).date()
+
+    def _schedule(self) -> dict[str, Any] | None:
+        if self.editable is None or not self.items:
+            return None
+        s = self.items[self.editable].get("schedule") or {}
+        return s if s.get("type") == "weekly" else None
+
+    def _edge(self, col: int, minute: int, y: float) -> tuple[str, str, str] | None:
+        """(source key, range, "start"|"end") if the point is on the top or
+        bottom edge of one of the edited rule's slots."""
+        s = self._schedule()
+        if s is None or self._geo is None:
+            return None
+        px = 1440 / self._geo[2]  # minutes per pixel
+        for a, b, key, r in model.day_coverage(s, self._day(col)):
+            ra, rb = model.range_minutes(r)
+            if abs(minute - a) <= 5 * px and a == ra:
+                return key, r, "start"
+            if abs(minute - b) <= 5 * px and (b == rb or (rb < ra and b == rb)):
+                return key, r, "end"
+        return None
+
+    def _pressed(self, w: Gtk.Widget, ev: Any) -> bool:
+        if self.editor is None:
+            return self._clicked(w, ev)
+        at = self._at(ev.x, ev.y)
+        if ev.triggers_context_menu():
+            if at:
+                self._menu(ev, *at)
+            return True
+        if ev.button != 1 or at is None:
+            return False
+        col, minute, _lane = at
+        edge = self._edge(col, minute, ev.y)
+        if edge:
+            key, r, which = edge
+            a, b = model.range_minutes(r)
+            self._drag = {"mode": "resize", "col": col, "key": key, "range": r, "which": which,
+                          "m0": a if which == "end" else b, "m1": minute, "moved": False}
+        else:
+            self._drag = {"mode": "new", "col": col, "m0": self._snap(minute), "m1": self._snap(minute), "moved": False,
+                          "ev": ev.copy()}
+        return True
+
+    def _moved(self, w: Gtk.Widget, ev: Any) -> bool:
+        at = self._at(ev.x, ev.y)
+        if self._drag is None:
+            # A resize cursor over the edges of the rule's own slots.
+            win = w.get_window()
+            if win is not None and self.editor is not None:
+                name = "ns-resize" if at and self._edge(at[0], at[1], ev.y) else None
+                win.set_cursor(Gdk.Cursor.new_from_name(w.get_display(), name) if name else None)
+            return False
+        if at is not None:
+            m = self._snap(at[1])
+            if m != self._drag["m1"]:
+                self._drag["m1"] = m
+                self._drag["moved"] = abs(m - self._drag["m0"]) >= self.SNAP or self._drag["mode"] == "resize"
+                self.area.queue_draw()
+        return True
+
+    def _released(self, w: Gtk.Widget, ev: Any) -> bool:
+        d, self._drag = self._drag, None
+        if d is None:
+            return False
+        self.area.queue_draw()
+        if not d["moved"]:
+            if d["mode"] == "new":
+                return self._clicked(w, d["ev"])
+            return True
+        day = self._day(d["col"])
+        if d["mode"] == "new":
+            a, b = sorted((d["m0"], d["m1"]))
+            if b > a:
+                self.editor.week_add(day, a, b)
+        else:
+            self.editor.week_resize(d["key"], d["range"], d["which"], d["m1"])
+        return True
+
+    def _menu(self, ev: Any, col: int, minute: int, _lane: int) -> None:
+        day = self._day(col)
+        s = self._schedule() or {"type": "weekly"}
+        menu = Gtk.Menu()
+
+        def item(label: str, cb: Any, sensitive: bool = True, check: bool | None = None) -> None:
+            mi = Gtk.CheckMenuItem(label=label, active=bool(check)) if check is not None else Gtk.MenuItem(label=label)
+            mi.set_sensitive(sensitive)
+            mi.connect("activate", lambda _m: cb())
+            menu.append(mi)
+
+        src = model.source_at(s, day, minute) if self._schedule() else None
+        if src:
+            key, r = src
+            when = model.fmt_range(r)
+            item(f"Remove {when}", lambda: self.editor.week_remove(key, r))
+            applies = self.editor.allowance_applies(key, r)
+            item("Allowance applies here", lambda: self.editor.week_toggle_allowance(key, r),
+                 sensitive=applies is not None, check=bool(applies))
+            item("Edit times…", lambda: self.editor.week_edit_times(key, r))
+            if len(key) == 3:
+                item(f"Make {day:%a %d %b} different…", lambda: self.editor.week_make_date(day))
+        else:
+            gap = model.gap_at(s, day, minute) if self._schedule() else (0, 1440)
+            if gap:
+                a, b = gap
+                item(f"Fill this gap ({model.fmt_hm(a)}–{model.fmt_hm(b % 1440)})", lambda: self.editor.week_add(day, a, b))
+            start = self._snap(minute)
+            item(f"Add an interval here ({model.fmt_hm(start)}, 1 hour)", lambda: self.editor.week_add(day, start, min(1440, start + 60)))
+        menu.show_all()
+        menu.attach_to_widget(self.area, None)
+        menu.popup_at_pointer(ev)
+
     def _clicked(self, _w: Gtk.Widget, ev: Any) -> bool:
         h = self._hit(ev.x, ev.y)
         if h is None:
@@ -157,6 +312,7 @@ class WeekView(Gtk.Box):
         col_w = (width - LABEL_W - 4) / 7
         grid_h = 24 * HOUR_H
         lane_w = max(3.0, (col_w - DAY_PAD * 2) / self._lanes())
+        self._geo = (col_w, lane_w, grid_h)
         now = datetime.now().astimezone()
         start = model.week_start(now) + timedelta(weeks=self.offset)
         end = start + timedelta(days=6)
@@ -241,6 +397,27 @@ class WeekView(Gtk.Box):
                 cr.rectangle(x0, y0, lw, hgt)
                 cr.set_source_rgba(*colour, 0.92)
                 cr.fill()
+        # The edited rule's own slots, with their boundaries marked.
+        s = self._schedule()
+        if s is not None and self.editable is not None:
+            for d in range(7):
+                for a, b, _k, _r in model.day_coverage(s, (start + timedelta(days=d)).date()):
+                    x0 = LABEL_W + d * col_w + DAY_PAD + self.editable * lane_w + 1
+                    cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.85)
+                    cr.set_line_width(1)
+                    cr.rectangle(x0 + 0.5, ymin(a) + 0.5, lane_w - 3, max(1.0, ymin(b) - ymin(a) - 1))
+                    cr.stroke()
+        # A time slot being drawn or resized.
+        if self._drag and self._drag.get("moved"):
+            dcol, a, b = self._drag["col"], *sorted((self._drag["m0"], self._drag["m1"]))
+            x = LABEL_W + dcol * col_w + DAY_PAD
+            cr.set_source_rgba(*_rgb(model.WEEK_COLOURS["blocked"]), 0.35)
+            cr.rectangle(x, ymin(a), col_w - 2 * DAY_PAD, max(2.0, ymin(b) - ymin(a)))
+            cr.fill_preserve()
+            cr.set_source_rgba(*_rgb(model.WEEK_COLOURS["blocked"]), 1)
+            cr.set_line_width(1.5)
+            cr.stroke()
+            text(x + 3, ymin(a) + 2, f"{model.fmt_hm(a)}–{model.fmt_hm(b % 1440)}", 1.0)
         # Now.
         if self.offset == 0:
             mins = (now - start).total_seconds() / 60

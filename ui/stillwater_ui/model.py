@@ -7,6 +7,7 @@ import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -775,12 +776,26 @@ def check_allowance(a: dict[str, Any]) -> None:
             raise ValueError("rotating: allowed and blocked together can be at most 24 hours")
 
 
+def fold_cooldown(item: dict[str, Any]) -> dict[str, Any]:
+    """The prompt's old "after a visit, wait" (cooldown_secs) is now part
+    of the re-entry wait: the same wait, or a stricter one. Returns a copy."""
+    p = item.get("prompt") or {}
+    cool = int(p.get("cooldown_secs") or 0)
+    if not cool:
+        return item
+    out = dict(item)
+    out["prompt"] = dict(p, cooldown_secs=0)
+    if (item.get("allowance") or {"type": "none"})["type"] != "none":
+        r = dict(item.get("reentry") or {"wait_secs": 0, "add_secs": 0, "reset": "day"})
+        r["wait_secs"] = max(int(r.get("wait_secs", 0)), cool)
+        out["reentry"] = r
+    return out
+
+
 def check_prompt(p: dict[str, Any]) -> None:
     """Raise ValueError (in plain words) if a gentle prompt can't work."""
     if p["wait_secs"] > MAX_PROMPT_WAIT_SECS:
         raise ValueError("the prompt's wait can be at most 7 days")
-    if p["cooldown_secs"] > MAX_PROMPT_WAIT_SECS:
-        raise ValueError("the wait between visits can be at most 7 days")
     if not 1 <= p["max_minutes"] <= 1440:
         raise ValueError("a visit can last from 1 minute to 24 hours")
 
@@ -796,32 +811,121 @@ def join_minutes(amount: int, unit: str) -> int:
     return amount * 60 if unit == "hours" else amount
 
 
-def hud_rows(view: dict[str, Any], now: datetime) -> list[str]:
-    """What the on-screen readout shows for one block (empty: nothing)."""
-    item, status = view["item"], view["status"]
-    a = item.get("allowance", {"type": "none"})
-    lines: list[str] = []
-    session = view.get("session")
-    if session:
-        left = max(0, int((parse_time(session["until"]) - now).total_seconds()))
-        lines.append(f"{item['name']}: {left // 60}:{left % 60:02d} left in this visit")
-        if session.get("intent"):
-            lines.append(f"→ {session['intent']}")
-    if a["type"] == "daily" and status.get("type") in ("allowed", "gated", "blocking"):
-        used = int(view.get("used_secs", 0)) // 60
-        limit = int(a["minutes"])
-        left = max(0, limit - used)
-        lines.append(f"{item['name']}: {fmt_minutes(used)} used · {fmt_minutes(left)} left this {a.get('period', 'day')}")
-    elif a["type"] == "rolling" and status.get("type") in ("allowed", "gated", "blocking"):
-        used = int(view.get("used_secs", 0)) // 60
-        left = max(0, int(a["minutes"]) - used)
-        lines.append(f"{item['name']}: {fmt_minutes(used)} used · {fmt_minutes(left)} left in the last {a['hours']} h")
-    return lines
+# What the readout says, one rule at a time. Placeholders are filled from
+# the rule; a line whose placeholders (other than {rule}) are all empty is
+# left out. Lines with {intent} are drawn in the intent style.
+READOUT_PLACEHOLDERS: dict[str, str] = {
+    "rule": "the rule's name",
+    "intent": "what you said you came to do",
+    "visit_left": "time left in this visit (m:ss)",
+    "used": "time used this period",
+    "left": "time left this period (or this turn of Rotate)",
+    "period": "today / this week / this month / in the last N hours",
+    "interval_left": "time left in this allowed interval",
+    "visits_left": "visits left today",
+    "entries_today": "entries so far today (re-entry)",
+    "next_wait": "the wait after this entry (re-entry)",
+    "back_at": "when you can come back in (re-entry)",
+}
+DEFAULT_READOUT = (
+    "{rule}: {visit_left} left in this visit\n"
+    "→ {intent}\n"
+    "{used} used · {left} left {period}\n"
+    "{interval_left} left in this interval · {visits_left} visits left"
+)
+_INTENT_MARK = "\x01"
+
+
+def _timed(item: dict[str, Any]) -> bool:
+    a = (item.get("allowance") or {"type": "none"})["type"]
+    return a in ("daily", "rolling", "rotate") or (a == "unlimited" and bool(item.get("reentry")))
+
+
+def readout_shows(view: dict[str, Any], now: datetime) -> bool:
+    """Only while a prompt visit is open, or while a site or app with a
+    time limit is in front (the daemon's `in_use`)."""
+    s = view.get("session")
+    if s and parse_time(s["until"]) > now:
+        return True
+    return bool(view.get("in_use")) and _timed(view["item"])
+
+
+def _left(secs: float) -> str:
+    secs = max(0, int(secs))
+    return fmt_minutes(secs // 60) if secs >= 60 else f"{secs}s"
+
+
+def readout_values(view: dict[str, Any], now: datetime) -> dict[str, str]:
+    item, st = view["item"], view.get("status") or {}
+    a = item.get("allowance") or {"type": "none"}
+    v = {k: "" for k in READOUT_PLACEHOLDERS}
+    v["rule"] = item.get("name", "")
+    s = view.get("session")
+    if s and parse_time(s["until"]) > now:
+        left = int((parse_time(s["until"]) - now).total_seconds())
+        v["visit_left"] = f"{left // 60}:{left % 60:02d}"
+        v["intent"] = s.get("intent") or ""
+    used = int(view.get("used_secs") or 0)
+    if a["type"] in ("daily", "rolling"):
+        v["used"] = _left(used)
+        v["left"] = _left(int(a["minutes"]) * 60 - used)
+        v["period"] = (
+            f"in the last {a['hours']} h" if a["type"] == "rolling"
+            else {"day": "today", "week": "this week", "month": "this month"}.get(a.get("period", "day"), "")
+        )
+    elif a["type"] == "rotate":
+        v["used"] = _left(used)
+        if st.get("type") == "allowed" and st.get("remaining_secs") is not None:
+            v["left"] = _left(int(st["remaining_secs"]))
+        v["period"] = "this turn"
+    if view.get("interval_ends"):
+        v["interval_left"] = _left((parse_time(view["interval_ends"]) - now).total_seconds())
+    visits = view.get("sessions_left", st.get("sessions_left"))
+    if visits is not None:
+        v["visits_left"] = str(visits)
+    r = view.get("reentry") or {}
+    if r:
+        v["entries_today"] = str(r.get("entries_today", 0))
+        if r.get("next_wait_secs") is not None:
+            v["next_wait"] = _left(int(r["next_wait_secs"]))
+        if r.get("blocked_until"):
+            v["back_at"] = fmt_clock(parse_time(r["blocked_until"]), now)
+    return v
+
+
+def render_readout(view: dict[str, Any], template: str, now: datetime) -> list[str]:
+    """The readout's lines for one rule (intent lines are marked)."""
+    import string
+
+    vals = readout_values(view, now)
+    out: list[str] = []
+    for line in (template or DEFAULT_READOUT).split("\n"):
+        names = [f for _t, f, _s, _c in string.Formatter().parse(line) if f]
+        # {rule} alone doesn't keep a line: the others are the news.
+        data = [n for n in names if n in vals and n != "rule"]
+        if data and not any(vals[n] for n in data):
+            continue
+        try:
+            text = line.format_map({**{n: "{" + n + "}" for n in names}, **vals})
+        except (ValueError, IndexError, KeyError):
+            text = line
+        if not text.strip():
+            continue
+        out.append((_INTENT_MARK if "intent" in names else "") + text)
+    return out
+
+
+def hud_rows(view: dict[str, Any], now: datetime, template: str | None = None) -> list[str]:
+    """What the on-screen readout shows for one rule (empty: nothing)."""
+    if not readout_shows(view, now):
+        return []
+    return render_readout(view, template or DEFAULT_READOUT, now)
 
 
 def countdown_rows(views: list[dict[str, Any]], now: datetime, lead_minutes: int = 15) -> list[str]:
-    """Countdowns for the readout: Pomodoro phases, timed blocks, and
-    blocks starting within `lead_minutes`."""
+    """Countdowns for the readout while a Pomodoro or a timed focus
+    session runs (they get their own overlay later). `lead_minutes` is
+    unused now: rules about to start no longer show here."""
     lines: list[str] = []
     for v in views:
         item, st = v["item"], v["status"]
@@ -833,11 +937,10 @@ def countdown_rows(views: list[dict[str, Any]], now: datetime, lead_minutes: int
             else:
                 what = "focus" if c["phase"] == "work" else "break"
                 lines.append(f"{item['name']}: {what} {left // 60}:{left % 60:02d} (round {c['round']}/{c['rounds']})")
-        elif st.get("type") == "blocking" and st.get("until"):
-            left = max(0, int((parse_time(st["until"]) - now).total_seconds()))
+        elif st.get("type") == "blocking" and item.get("ends_at") and not item.get("autostart"):
+            # A timed focus session (quick block): until it ends.
+            left = max(0, int((parse_time(item["ends_at"]) - now).total_seconds()))
             lines.append(f"{item['name']}: {left // 3600}:{left % 3600 // 60:02d}:{left % 60:02d} to go")
-        elif st.get("type") == "scheduled" and st.get("starts_in_minutes") is not None and 0 < int(st["starts_in_minutes"]) <= lead_minutes:
-            lines.append(f"{item['name']} starts in {fmt_minutes(int(st['starts_in_minutes']))}")
     return lines
 
 
@@ -890,6 +993,7 @@ HUD_DEFAULTS: dict[str, Any] = {
     "padding": 10,
     "show_usage": True,
     "show_intent": True,
+    "template": DEFAULT_READOUT,
 }
 
 
@@ -935,7 +1039,8 @@ def hud_markup(rows: list[str], cfg: dict[str, Any]) -> str:
     font = escape(str(cfg.get("font") or "Sans"), quote=True)
     out = []
     for r in rows:
-        intent = r.startswith("→ ")
+        intent = r.startswith(_INTENT_MARK) or r.startswith("→ ")
+        r = r.lstrip(_INTENT_MARK)
         if intent and not cfg.get("show_intent", True):
             continue
         if not intent and not cfg.get("show_usage", True):
@@ -1067,20 +1172,20 @@ WEEK_COLOURS = {
 }
 WEEK_KIND_TEXT = {
     "blocked": "Blocked",
-    "allowance": "Allowance (blocked once it's used up)",
-    "prompt": "Allowed behind a gentle prompt",
+    "allowance": "Time limit (blocked once it's used up)",
+    "prompt": "Allowed behind a prompt (no time limit)",
     "open": "Allowed, nothing blocked",
 }
 
 
 def _piece_kind(item: dict[str, Any]) -> str:
+    # The strictest part decides: any time limit (with or without a
+    # prompt) is a time limit; a prompt alone is yellow.
     a = item.get("allowance", {"type": "none"})
     if item.get("kind") == "focus" or a["type"] == "none":
         return "blocked"
-    if item.get("prompt"):
-        return "prompt"
     if a["type"] == "unlimited":
-        return "open"
+        return "prompt" if item.get("prompt") else "open"
     return "allowance"
 
 
@@ -1106,6 +1211,61 @@ def week_pieces(item: dict[str, Any], start: datetime) -> list[tuple[int, int, i
         if t < b:
             out.append((d, t, b, "blocked"))
     return out
+
+
+def _day_ranges(schedule: dict[str, Any], day: date_type) -> tuple[str, list[str]]:
+    """The source key (ISO date if listed, else weekday) and ranges that
+    start on `day` in a weekly schedule."""
+    iso = day.isoformat()
+    dates = schedule.get("dates") or {}
+    if iso in dates:
+        return iso, list(dates[iso])
+    key = DAYS[day.weekday()]
+    return key, list(schedule.get(key) or [])
+
+
+def day_coverage(schedule: dict[str, Any], day: date_type) -> list[tuple[int, int, str, str]]:
+    """What a weekly schedule covers on one date: (start, end, source key,
+    range) in minutes of that date, including the part of an overnight
+    range that started the day before."""
+    out: list[tuple[int, int, str, str]] = []
+    key, ranges = _day_ranges(schedule, day)
+    for r in ranges:
+        try:
+            a, b = range_minutes(r)
+        except ValueError:
+            continue
+        out.append((a, b if b > a else 1440, key, r))
+    pkey, pranges = _day_ranges(schedule, day - timedelta(days=1))
+    for r in pranges:
+        try:
+            a, b = range_minutes(r)
+        except ValueError:
+            continue
+        if b < a and b > 0:
+            out.append((0, b, pkey, r))
+    return sorted(out)
+
+
+def source_at(schedule: dict[str, Any], day: date_type, minute: int) -> tuple[str, str] | None:
+    """The (source key, range) of the time slot covering `minute` of `day`."""
+    for a, b, key, r in day_coverage(schedule, day):
+        if a <= minute < b:
+            return key, r
+    return None
+
+
+def gap_at(schedule: dict[str, Any], day: date_type, minute: int) -> tuple[int, int] | None:
+    """The free stretch around `minute` of `day` (None if it is covered)."""
+    if source_at(schedule, day, minute) is not None:
+        return None
+    lo, hi = 0, 1440
+    for a, b, _k, _r in day_coverage(schedule, day):
+        if b <= minute:
+            lo = max(lo, b)
+        elif a > minute:
+            hi = min(hi, a)
+    return lo, hi
 
 
 def week_kind(item: dict[str, Any]) -> str:

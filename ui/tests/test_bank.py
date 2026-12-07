@@ -16,7 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -148,3 +150,77 @@ def test_editor_keeps_odd_values_it_cannot_show(monkeypatch):
         e.destroy()
     assert out["allowance_during"]["dates"] == {"2030-12-30": []}
     assert out["lock"]["kinds"] == [{"type": "cooldown", "wait_secs": 90, "relock_secs": 3600}]  # the passed until is dropped
+
+
+def test_week_view_edits_the_rule(monkeypatch):
+    """Drag to add, drag an edge to resize, and the right-click actions,
+    on the rule editor's live week view."""
+    Gtk = _gtk()
+    import gi
+
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk
+
+    from stillwater_ui import dialogs, model, week
+
+    monkeypatch.setattr(Gtk.Dialog, "show_all", lambda self: None)
+    monkeypatch.setattr(model, "WEEK_START", 0)
+    rule = dict(RULES[0], id=3, schedule={"type": "weekly", **{d: [] for d in model.DAYS}, "tue": ["09:00-12:00"]},
+                allowance={"type": "daily", "minutes": 30, "period": "day"})
+    e = dialogs.ItemEditor(None, rule, [])
+    e.preview_btn.set_active(True)
+    v = e.preview
+    host = Gtk.OffscreenWindow()
+    v.get_parent().remove(v) if v.get_parent() else None
+    host.add(v)
+    host.set_size_request(900, 700)
+    host.show_all()
+    e._edited()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    col_w, lane_w, grid_h = v._geo
+
+    def xy(col: int, minute: int) -> tuple[float, float]:
+        return week.LABEL_W + col * col_w + week.DAY_PAD + 2, week.HEADER_H + grid_h * minute / 1440
+
+    keep: list[Any] = []  # the events own the structs handed to the handlers
+
+    def ev(kind: Any, x: float, y: float, button: int = 1) -> Any:
+        g = Gdk.Event.new(kind)
+        keep.append(g)
+        g.button.x, g.button.y, g.button.button = x, y, button
+        g.button.window = v.area.get_window()
+        return g.button  # what a real handler gets
+
+    def motion(x: float, y: float) -> Any:
+        g = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+        keep.append(g)
+        g.motion.x, g.motion.y = x, y
+        g.motion.window = v.area.get_window()
+        return g.motion
+
+    # The week shown starts on Monday: column 0 is Monday.
+    v._pressed(v.area, ev(Gdk.EventType.BUTTON_PRESS, *xy(0, 600)))
+    v._moved(v.area, motion(*xy(0, 690)))
+    v._released(v.area, ev(Gdk.EventType.BUTTON_RELEASE, *xy(0, 690)))
+    assert e.week.get_slots()["mon"] == [(600, 690)]
+    # Resize Tuesday's end from 12:00 to 13:00 by its bottom edge.
+    v._pressed(v.area, ev(Gdk.EventType.BUTTON_PRESS, *xy(1, 720)))
+    v._moved(v.area, motion(*xy(1, 780)))
+    v._released(v.area, ev(Gdk.EventType.BUTTON_RELEASE, *xy(1, 780)))
+    assert e.week.get_slots()["tue"] == [(540, 780)]
+    # Allowance only in Tuesday's slot, then remove Monday's.
+    e.week_toggle_allowance("mon", "10:00-11:30")
+    assert e.a_times.some.get_active()
+    assert e.allowance_applies("tue", "09:00-13:00") is True
+    assert e.allowance_applies("mon", "10:00-11:30") is False
+    e.week_remove("mon", "10:00-11:30")
+    assert e.week.get_slots()["mon"] == []
+    # Fill the gap after Tuesday's slot, and make a date different.
+    a, b = model.gap_at(e.week.schedule(), model.week_start(datetime.now().astimezone()).date().replace() + timedelta(days=1), 900)
+    assert (a, b) == (780, 1440)
+    out = e.result()
+    assert out["schedule"]["tue"] == ["09:00-13:00"]
+    assert out["allowance_during"]["tue"] == ["09:00-13:00"]
+    e.destroy()
+    host.destroy()

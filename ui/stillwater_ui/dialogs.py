@@ -1161,17 +1161,7 @@ class DatesEditor(Gtk.Box):
         row.mode, row.box = mode, box  # type: ignore[attr-defined]
 
         def add_slot(a: int, b: int) -> None:
-            r = Gtk.Box(spacing=6)
-            p1, p2 = TimePicker(a), TimePicker(b)
-            r.pickers = (p1, p2)  # type: ignore[attr-defined]
-            for w in (p1, Gtk.Label(label="to"), p2):
-                r.add(w)
-            x = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
-            x.set_relief(Gtk.ReliefStyle.NONE)
-            x.connect("clicked", lambda _b: r.destroy())
-            r.add(x)
-            box.add(r)
-            r.show_all()
+            self.add_date_slot(row, a, b)
 
         def changed(_w: Any = None) -> None:
             times = mode.get_active_id() == "times"
@@ -1190,6 +1180,22 @@ class DatesEditor(Gtk.Box):
         add.set_no_show_all(True)
         box.set_no_show_all(True)
         changed()
+
+    def add_date_slot(self, row: Any, a: int, b: int) -> None:
+        r = Gtk.Box(spacing=6)
+        p1, p2 = TimePicker(a), TimePicker(b)
+        r.pickers = (p1, p2)  # type: ignore[attr-defined]
+        for w in (p1, Gtk.Label(label="to"), p2):
+            r.add(w)
+        x = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        x.set_relief(Gtk.ReliefStyle.NONE)
+        x.connect("clicked", lambda _b: r.destroy())
+        r.add(x)
+        row.box.add(r)  # type: ignore[attr-defined]
+        r.show_all()
+
+    def row_for(self, day: str) -> Any:
+        return next((r for r in self.rows.get_children() if r.day == day), None)  # type: ignore[attr-defined]
 
     def dates(self) -> dict[str, list[tuple[int, int]]]:
         out: dict[str, list[tuple[int, int]]] = {}
@@ -1223,6 +1229,7 @@ class AllowanceTimes(Gtk.Box):
         self._slot_key: tuple[Any, ...] = ()
         self._wanted = during
         self._loaded = False
+        self._renamed: dict[tuple[str, str], tuple[str, str]] = {}
         for w in (self.all, self.some, self.other):
             w.connect("toggled", lambda _w: self._sync())
         if during:
@@ -1235,7 +1242,8 @@ class AllowanceTimes(Gtk.Box):
         if key == self._slot_key:
             return
         self._slot_key = key
-        ticked = {k for k, cb in self.boxes.items() if cb.get_active()}
+        ticked = {self._renamed.get(k, k) for k, cb in self.boxes.items() if cb.get_active()}
+        self._renamed = {}
         for c in self.checks.get_children():
             c.destroy()
         self.boxes = {}
@@ -1253,6 +1261,10 @@ class AllowanceTimes(Gtk.Box):
                 self.checks.add(cb)
         self.checks.show_all()
         self._sync()
+
+    def renamed(self, old: tuple[str, str], new: tuple[str, str]) -> None:
+        """A time slot's times changed: keep its tick."""
+        self._renamed[old] = new
 
     @staticmethod
     def _ticks_for(during: dict[str, Any], slots: dict[str, list[str]]) -> tuple[set[tuple[str, str]], bool]:
@@ -1346,8 +1358,9 @@ class ReentryBox(Gtk.Box):
         self.add(row2)
         self.row2 = row2
         hint = Gtk.Label(
-            label="An entry is a visit through the prompt, a stretch of use (it ends after a minute without using it), "
-            "or an allowed round of Rotate. With +Y, the waits grow: X, X+Y, X+2Y…",
+            label="The wait between entries. An entry is: with a gentle prompt, each visit (the wait starts when it ends); "
+            "without one, a stretch of use (it ends after a minute without using it); with Rotate, each allowed turn. "
+            "With +Y, the waits grow: X, X+Y, X+2Y…",
             xalign=0, wrap=True, max_width_chars=60, margin_start=24,
         )
         hint.get_style_context().add_class("dim-label")
@@ -1448,6 +1461,8 @@ class ItemEditor(Gtk.Dialog):
         others: list[dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(title="Edit rule" if item else "New rule", transient_for=parent, modal=True)
+        if item:
+            item = model.fold_cooldown(item)  # its old "wait after a visit" is a re-entry wait now
         self.set_default_size(560, 640)
         self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
         self.item = item
@@ -1470,6 +1485,7 @@ class ItemEditor(Gtk.Dialog):
         from .week import WeekView
 
         self.preview = WeekView()
+        self.preview.set_editable(self)
         pscroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_width=600)
         pscroll.add(self.preview)
         self.preview.set_margin_start(12)
@@ -1703,7 +1719,6 @@ class ItemEditor(Gtk.Dialog):
         self.p_wait, self.p_wait_unit = amount(pr.get("wait_secs", 15), ("sec", "min", "hours", "days"))
         self.p_max, self.p_max_unit = amount(int(pr.get("max_minutes", 15)) * 60, ("min", "hours"), 1440)
         self.p_max.set_range(1, 1440)
-        self.p_cool, self.p_cool_unit = amount(pr.get("cooldown_secs", 0), ("sec", "min", "hours", "days"))
         self.p_day = Gtk.SpinButton.new_with_range(0, 100, 1)
         self.p_day.set_value(pr.get("per_day", 0))
         self.p_intent = Gtk.CheckButton(label="Ask what I'm there to do (shown on screen while I'm in)")
@@ -1713,7 +1728,6 @@ class ItemEditor(Gtk.Dialog):
         self.p_details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=24)
         for widgets in (
             (Gtk.Label(label="Wait"), self.p_wait, self.p_wait_unit, Gtk.Label(label="then up to"), self.p_max, self.p_max_unit, Gtk.Label(label="per visit")),
-            (Gtk.Label(label="After a visit, wait"), self.p_cool, self.p_cool_unit, Gtk.Label(label="before the next one")),
             (Gtk.Label(label="At most"), self.p_day, Gtk.Label(label="visits a day (0 = no limit)")),
         ):
             r = Gtk.Box(spacing=6)
@@ -1980,6 +1994,14 @@ class ItemEditor(Gtk.Dialog):
             d["prompt"] = d.get("prompt") or {"wait_secs": 0}
         else:
             d.pop("prompt", None)
+        try:
+            during = None if self.a_none.get_active() else self.a_times.result()
+        except ValueError:
+            during = d.get("allowance_during")
+        if during is None:
+            d.pop("allowance_during", None)
+        else:
+            d["allowance_during"] = during
         rules = list(self._other_autostart)
         if self.as_signin.get_active():
             rules.append({"type": "sign_in", "minutes": int(self.as_signin_min.get_value())})
@@ -2001,6 +2023,134 @@ class ItemEditor(Gtk.Dialog):
         self.reenable.set_sensitive(not auto)
         if auto:
             self.reenable.on.set_active(False)
+
+    # -- edits made in the week view ----------------------------------------
+
+    def _rows_of(self, key: str) -> list[Any]:
+        if len(key) > 3:
+            row = self.dates.row_for(key)
+            return list(row.box.get_children()) if row is not None else []
+        return self.week._rows(key)
+
+    def _find_row(self, key: str, rng: str) -> Any:
+        a, b = model.range_minutes(rng)
+        b %= 1440
+        for r in self._rows_of(key):
+            try:
+                if r.pickers[0].get_minutes() == a and r.pickers[1].get_minutes() % 1440 == b:
+                    return r
+            except ValueError:
+                continue
+        return None
+
+    def _edited(self) -> None:
+        self._preview_key = ""
+        self._refresh_preview()
+
+    def week_add(self, day: Any, a: int, b: int) -> None:
+        if self._cycle:
+            message(self, "This is a Pomodoro", "Its times come from the Pomodoro; they can't be changed here.")
+            return
+        if not self.weekly.get_active():
+            # From "Always" to "Only at these times", starting from this slot.
+            for d in model.DAYS:
+                for r in self.week._rows(d):
+                    r.destroy()
+                self.week._update_empty(d)
+            self.weekly.set_active(True)
+        iso = day.isoformat()
+        row = self.dates.row_for(iso)
+        if row is not None:
+            row.mode.set_active_id("times")
+            self.dates.add_date_slot(row, a, b % 1440)
+        else:
+            key = model.DAYS[day.weekday()]
+            self.week.add_slot(key, a, b % 1440)
+            self.week._update_empty(key)
+        self._edited()
+
+    def week_resize(self, key: str, rng: str, which: str, minute: int) -> None:
+        row = self._find_row(key, rng)
+        if row is None:
+            return
+        a, b = model.range_minutes(rng)
+        new_a, new_b = (minute, b) if which == "start" else (a, minute)
+        if new_a % 1440 == new_b % 1440:
+            return
+        row.pickers[0].set_minutes(new_a)
+        row.pickers[1].set_minutes(new_b % 1440)
+        try:
+            self.a_times.renamed((key, rng), (key, model.make_range(new_a % 1440, new_b % 1440)))
+        except ValueError:
+            pass
+        self._edited()
+
+    def week_remove(self, key: str, rng: str) -> None:
+        row = self._find_row(key, rng)
+        if row is not None:
+            row.destroy()
+            if len(key) == 3:
+                self.week._update_empty(key)
+            self._edited()
+
+    def allowance_applies(self, key: str, rng: str) -> bool | None:
+        """Whether the allowance applies in a slot (None: no allowance)."""
+        if self.a_none.get_active():
+            return None
+        if self.a_times.all.get_active():
+            return True
+        if self.a_times.some.get_active():
+            cb = self.a_times.boxes.get((key, rng))
+            return bool(cb and cb.get_active())
+        return None  # "only at these times": set below
+
+    def week_toggle_allowance(self, key: str, rng: str) -> None:
+        self._refresh_slots()
+        if self.a_times.other.get_active():
+            message(self, "Set below", "The allowance is set to “only at these times”: change those times under Allowance.")
+            return
+        if self.a_times.all.get_active():
+            self.a_times.some.set_active(True)
+            for k, cb in self.a_times.boxes.items():
+                cb.set_active(k != (key, rng))
+        else:
+            cb = self.a_times.boxes.get((key, rng))
+            if cb is not None:
+                cb.set_active(not cb.get_active())
+        self._edited()
+
+    def week_edit_times(self, key: str, rng: str) -> None:
+        row = self._find_row(key, rng)
+        if row is None:
+            return
+        d = Gtk.Dialog(title="Edit times", transient_for=self, modal=True)
+        d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
+        a, b = model.range_minutes(rng)
+        p1, p2 = TimePicker(a), TimePicker(b % 1440)
+        box = Gtk.Box(spacing=6, margin=12)
+        for w in (p1, Gtk.Label(label="to"), p2):
+            box.add(w)
+        d.get_content_area().add(box)
+        d.show_all()
+        if d.run() == Gtk.ResponseType.OK:
+            try:
+                na, nb = p1.get_minutes(), p2.get_minutes()
+                row.pickers[0].set_minutes(na)
+                row.pickers[1].set_minutes(nb)
+                self.a_times.renamed((key, rng), (key, model.make_range(na, nb)))
+                self._edited()
+            except ValueError as e:
+                message(d, "Please check", str(e))
+        d.destroy()
+
+    def week_make_date(self, day: Any) -> None:
+        iso = day.isoformat()
+        if self.dates.row_for(iso) is not None:
+            return
+        key = model.DAYS[day.weekday()]
+        slots = [(r.pickers[0].get_minutes(), r.pickers[1].get_minutes()) for r in self.week._rows(key)]
+        self.dates.add_date(iso, slots)
+        self._edited()
 
     def _allowance_times_visible(self) -> None:
         """The "in…" choice and the re-entry lines sit under the selected
@@ -2166,7 +2316,6 @@ class ItemEditor(Gtk.Dialog):
                 "ask_intent": self.p_intent.get_active(),
                 "max_minutes": max(1, model.join_secs(int(self.p_max.get_value()), self.p_max_unit.get_active_id() or "min") // 60),
                 "per_day": int(self.p_day.get_value()),
-                "cooldown_secs": model.join_secs(int(self.p_cool.get_value()), self.p_cool_unit.get_active_id() or "min"),
             }
             model.check_prompt(new["prompt"])
         else:

@@ -706,8 +706,9 @@ class MainWindow(Gtk.ApplicationWindow):
         sw.connect("toggled", self._setting_toggled, "usage_hud")
         self.s_widgets["usage_hud"] = sw
         box.add(sw)
-        box.add(dim("A small see-through panel that clicks through to what is under it. It sits in the top-right corner of the "
-                    "window you are using and follows it. Hold Ctrl+Shift and drag it to keep it somewhere else instead."))
+        box.add(dim("A small see-through panel that clicks through to what is under it. It shows only during a visit you "
+                    "let yourself in for, or while a site or app with a time limit is in front, in the top-right corner of "
+                    "the window you are using. Hold Ctrl+Shift and drag it to keep it somewhere else instead."))
         exp = Gtk.Expander(label="Readout appearance")
         exp.add(self._hud_style_box())
         box.add(exp)
@@ -1306,6 +1307,42 @@ class MainWindow(Gtk.ApplicationWindow):
             cb.connect("toggled", lambda w, k=key: model.save_hud_config(**{k: w.get_active()}))
             show.add(cb)
         put("Show", show)
+        # The readout's text: a template with placeholders, several lines.
+        tv = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True, top_margin=6, bottom_margin=6, left_margin=6)
+        tv.get_buffer().set_text(str(cfg.get("template") or model.DEFAULT_READOUT))
+        tsw = Gtk.ScrolledWindow(min_content_height=110, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        tsw.add(tv)
+        tframe = Gtk.Frame()
+        tframe.add(tsw)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        tbox.add(tframe)
+        tbtns = Gtk.Box(spacing=6)
+        tsave = Gtk.Button(label="Save text")
+        tdef = Gtk.Button(label="Default text")
+
+        def save_template(_b: Gtk.Button) -> None:
+            b = tv.get_buffer()
+            model.save_hud_config(template=b.get_text(b.get_start_iter(), b.get_end_iter(), False))
+
+        def default_template(_b: Gtk.Button) -> None:
+            tv.get_buffer().set_text(model.DEFAULT_READOUT)
+            model.save_hud_config(template=model.DEFAULT_READOUT)
+
+        tsave.connect("clicked", save_template)
+        tdef.connect("clicked", default_template)
+        tbtns.add(tsave)
+        tbtns.add(tdef)
+        tbox.add(tbtns)
+        help_ = Gtk.Expander(label="Placeholders")
+        hl = Gtk.Label(
+            label="\n".join(f"{{{k}}} — {v}" for k, v in model.READOUT_PLACEHOLDERS.items())
+            + "\n\nA line is left out when its placeholders (other than {rule}) are all empty. Lines with {intent} use the intent style.",
+            xalign=0, wrap=True, max_width_chars=60, selectable=True,
+        )
+        hl.set_margin_start(12)
+        help_.add(hl)
+        tbox.add(help_)
+        put("Readout text", tbox)
         reset = Gtk.Button(label="Reset look and position", halign=Gtk.Align.START)
 
         def do_reset(_b: Gtk.Button) -> None:

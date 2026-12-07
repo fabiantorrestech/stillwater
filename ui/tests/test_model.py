@@ -93,7 +93,8 @@ class Display(unittest.TestCase):
             {"item": {"name": "Later"}, "status": {"type": "scheduled", "starts_in_minutes": 50}},
         ]
         rows = model.countdown_rows(views, t0, 15)
-        self.assertEqual(rows, ["P: focus 1:01 (round 1/4)", "Soon starts in 5m"])
+        # Rules about to start no longer show in the readout.
+        self.assertEqual(rows, ["P: focus 1:01 (round 1/4)"])
         from stillwater_ui.helper import wants_dnd
 
         self.assertTrue(wants_dnd([{"item": {"dnd": True}, "status": {"type": "blocking"}}]))
@@ -155,10 +156,16 @@ class Display(unittest.TestCase):
         }
         rows = model.hud_rows(view, now)
         self.assertEqual(rows[0], "YouTube: 5:00 left in this visit")
-        self.assertEqual(rows[1], "→ lecture")
+        self.assertEqual(rows[1], "\x01→ lecture")
         self.assertIn("30m used", rows[2])
         self.assertIn("this week", rows[2])
         self.assertEqual(model.hud_rows({"item": {"name": "x"}, "status": {"type": "blocking"}}, now), [])
+        # Without a visit: only while in use and only for a time limit.
+        idle = dict(view, session=None)
+        self.assertEqual(model.hud_rows(idle, now), [])
+        self.assertIn("1h 30m left this week", " ".join(model.hud_rows(dict(idle, in_use=True), now)))
+        free = {"item": {"name": "f", "allowance": {"type": "unlimited"}}, "status": {"type": "unlimited"}, "in_use": True}
+        self.assertEqual(model.hud_rows(free, now), [])
 
     def test_hud_markup(self):
         cfg = dict(model.HUD_DEFAULTS, font_size=14, intent_size=20, intent_style="italic", text_color="#ffffff", intent_color="bad")
@@ -439,6 +446,39 @@ def test_week_pieces_are_coloured_by_what_happens():
                    allowance_during={**{d: [] for d in model.DAYS}, "mon": ["13:00-15:00"]})
     assert model.week_pieces(limited, start) == [(0, 540, 780, "blocked"), (0, 780, 900, "allowance"), (0, 900, 1020, "blocked")]
     prompted = dict(limited, prompt={"wait_secs": 30})
-    assert (0, 780, 900, "prompt") in model.week_pieces(prompted, start)
+    # A time limit with a prompt is still a time limit (the stricter part).
+    assert (0, 780, 900, "allowance") in model.week_pieces(prompted, start)
+    only_prompt = dict(blocked, allowance={"type": "unlimited"}, prompt={"wait_secs": 30})
+    assert model.week_pieces(only_prompt, start) == [(0, 540, 1020, "prompt")]
     open_ = dict(blocked, allowance={"type": "unlimited"})
     assert model.week_pieces(open_, start) == [(0, 540, 1020, "open")]
+
+
+
+def test_readout_template_drops_empty_lines():
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+    view = {
+        "item": {"name": "Socials", "allowance": {"type": "daily", "minutes": 60, "period": "day"}, "prompt": {"per_day": 6}},
+        "status": {"type": "allowed", "remaining_secs": 900}, "used_secs": 600, "in_use": True,
+        "interval_ends": "2026-12-07T10:45:00Z", "sessions_left": 4,
+        "reentry": {"entries_today": 2, "next_wait_secs": 180},
+    }
+    rows = model.render_readout(view, model.DEFAULT_READOUT, now)
+    assert rows == ["10m used · 50m left today", "45m left in this interval · 4 visits left"]
+    custom = "{rule}\n\n[{entries_today} in, next wait {next_wait}]\nIntent: {intent}\nunknown {nope} stays"
+    rows = model.render_readout(view, custom, now)
+    assert rows == ["Socials", "[2 in, next wait 3m]", "unknown {nope} stays"]
+
+
+def test_clicks_map_to_slots_and_gaps():
+    from datetime import date
+    s = {"type": "weekly", **{d: [] for d in model.DAYS}, "mon": ["00:00-04:30", "21:00-24:00"], "sun": ["22:00-02:00"],
+         "dates": {"2027-12-21": ["10:00-11:00"]}}
+    mon = date(2027, 12, 20)
+    assert model.source_at(s, mon, 60) == ("sun", "22:00-02:00")  # Sunday night spills over
+    assert model.source_at(s, mon, 200) == ("mon", "00:00-04:30")
+    assert model.gap_at(s, mon, 600) == (270, 1260)
+    assert model.gap_at(s, mon, 100) is None
+    tue = date(2027, 12, 21)
+    assert model.source_at(s, tue, 630) == ("2027-12-21", "10:00-11:00")
+    assert model.gap_at(s, tue, 0) == (0, 600)
