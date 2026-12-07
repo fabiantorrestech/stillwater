@@ -15,7 +15,7 @@
 
   // ---------------------------------------------------------------- overlay
 
-  // A block shown on top of the page (blocks set to "overlay"): the page
+  // A block page shown on top of the page (rules set to "overlay"): the page
   // keeps its state underneath but cannot be seen, scrolled or heard.
   let overlayHost = null;
   let overlaySrc = null;
@@ -238,7 +238,9 @@
       nsfwChecked.set(sub, over18);
     }
     if (over18) {
-      const q = new URLSearchParams({ url: location.href, name: packName });
+      // `reason` marks a block the extension made itself: the block page
+      // re-checks it here, not with the Stillwater service.
+      const q = new URLSearchParams({ url: location.href, name: packName, reason: "reddit_nsfw" });
       location.replace(api.runtime.getURL(`pages/block.html?${q}`));
     }
   }
@@ -297,11 +299,14 @@
     return id || null;
   }
 
+  // The channel is sent with the address it was found on: it only counts
+  // for that page.
   function report() {
     const c = currentChannel();
-    if (c && c !== last) {
-      last = c;
-      api.runtime.sendMessage({ type: "channel", channel: c }).catch(() => {});
+    const key = `${location.href}|${c}`;
+    if (c && key !== last) {
+      last = key;
+      api.runtime.sendMessage({ type: "channel", channel: c, href: location.href }).catch(() => {});
     }
   }
 
