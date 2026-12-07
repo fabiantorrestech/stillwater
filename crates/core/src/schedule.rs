@@ -102,9 +102,21 @@ impl DayMask {
         m
     }
 
+    /// Mark minutes `[a, b)`, a word at a time.
     fn set(&mut self, a: u16, b: u16) {
-        for i in a..b.min(MINUTES_PER_DAY) {
-            self.0[usize::from(i / 64)] |= 1 << (i % 64);
+        let b = b.min(MINUTES_PER_DAY);
+        let mut i = a;
+        while i < b {
+            let word = i / 64;
+            let end = ((word + 1) * 64).min(b);
+            let n = end - i;
+            let bits = if n == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << n) - 1) << (i % 64)
+            };
+            self.0[usize::from(word)] |= bits;
+            i = end;
         }
     }
 
@@ -131,9 +143,51 @@ impl DayMask {
         (from..MINUTES_PER_DAY).all(|i| !other.get(i) || self.get(i))
     }
 
+    /// The first marked minute from `from` on, a word at a time (bits past
+    /// the end of the day are ignored).
     fn first_from(&self, from: u16) -> Option<u16> {
-        (from..MINUTES_PER_DAY).find(|&i| self.get(i))
+        let mut i = from;
+        while i < MINUTES_PER_DAY {
+            let rest = self.0[usize::from(i / 64)] >> (i % 64);
+            if rest != 0 {
+                let m = i + u16::try_from(rest.trailing_zeros()).unwrap_or(64);
+                return (m < MINUTES_PER_DAY).then_some(m);
+            }
+            i = (i / 64 + 1) * 64;
+        }
+        None
     }
+
+    /// Combine two masks word by word (bits past the end of the day are
+    /// never looked at).
+    fn zip(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        let mut out = Self::EMPTY;
+        for (o, (a, b)) in out.0.iter_mut().zip(self.0.iter().zip(other.0)) {
+            *o = f(*a, b);
+        }
+        out
+    }
+}
+
+/// The first wall-clock moment from `now` on (within a week) at a minute
+/// that `mask` marks on its date.
+fn first_moment(now: &Zoned, mask: impl Fn(Date) -> DayMask) -> Option<jiff::Timestamp> {
+    let m0 = minute_of_day(now);
+    let mut date = now.date();
+    for k in 0..=7 {
+        let from = if k == 0 { m0 } else { 0 };
+        if let Some(m) = mask(date).first_from(from) {
+            let h = i8::try_from(m / 60).ok()?;
+            let min = i8::try_from(m % 60).ok()?;
+            return date
+                .at(h, min, 0, 0)
+                .to_zoned(now.time_zone().clone())
+                .ok()
+                .map(|z| z.timestamp());
+        }
+        date = date.tomorrow().ok()?;
+    }
+    None
 }
 
 /// Day index 0 = Monday … 6 = Sunday.
@@ -320,6 +374,47 @@ impl WeekSchedule {
         let before = self.dates.len();
         self.dates.retain(|d, _| *d >= keep_from);
         self.dates.len() != before
+    }
+
+    /// Whether `now` (wall clock, listed dates included) is covered.
+    pub fn is_active(&self, now: &Zoned) -> bool {
+        self.covers_at(now.date(), minute_of_day(now))
+    }
+
+    /// Covers no time at all: no ranges in the routine or on any date.
+    pub fn is_empty(&self) -> bool {
+        (0..7).all(|d| self.day(d).is_empty()) && self.dates.values().all(Vec::is_empty)
+    }
+
+    /// The coverage of `schedule` on `date`; a cycle counts as covering
+    /// everything (it has no calendar pattern).
+    fn in_force_mask(schedule: &Schedule, date: Date) -> DayMask {
+        match schedule {
+            Schedule::Cycle(_) => DayMask::full(),
+            s => s.date_mask(date),
+        }
+    }
+
+    /// For an allowance limited to `self` on an item with `schedule`, at a
+    /// moment `self` doesn't cover: the next moment, within a week, at
+    /// which `self` covers the minute (the allowance applies again) or
+    /// `schedule` doesn't (the item is no longer in force).
+    pub fn next_covered_or_off(&self, schedule: &Schedule, now: &Zoned) -> Option<jiff::Timestamp> {
+        first_moment(now, |d| {
+            self.date_mask(d)
+                .zip(Self::in_force_mask(schedule, d), |a, s| a | !s)
+        })
+    }
+
+    /// For an allowance limited to `self` on an item with `schedule`, at a
+    /// moment `self` covers: the next moment, within a week, at which
+    /// `schedule` is in force but `self` doesn't cover it (the allowance
+    /// stops applying while the item still is).
+    pub fn next_uncovered_in(&self, schedule: &Schedule, now: &Zoned) -> Option<jiff::Timestamp> {
+        first_moment(now, |d| {
+            self.date_mask(d)
+                .zip(Self::in_force_mask(schedule, d), |a, s| !a & s)
+        })
     }
 
     pub fn validate(&self) -> Result<(), PolicyError> {
@@ -1108,6 +1203,46 @@ mod tests {
             if covered_before {
                 prop_assert!(!new.is_superset_of(&old, &now));
             }
+        }
+
+        /// The word-at-a-time mask matches minute by minute.
+        #[test]
+        fn mask_words_match_minutes(a in 0u16..1440, len in 1u16..1440, from in 0u16..1440) {
+            let b = (a + len).min(MINUTES_PER_DAY);
+            let mut m = DayMask::EMPTY;
+            m.set(a, b);
+            for i in 0..MINUTES_PER_DAY {
+                prop_assert_eq!(m.get(i), (a..b).contains(&i));
+            }
+            prop_assert_eq!(m.first_from(from), (from..MINUTES_PER_DAY).find(|i| (a..b).contains(i)));
+            let inv = m.zip(DayMask::EMPTY, |x, _| !x);
+            prop_assert_eq!(inv.first_from(from), (from..MINUTES_PER_DAY).find(|i| !(a..b).contains(i)));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(150))]
+        /// The ends of the allowed times are the first minutes, found one
+        /// by one, at which the coverage changes that way.
+        #[test]
+        fn allowance_boundaries_match_minutes(during in arb_weekly(), sched in arb_schedule(), now_min in 0i64..(3 * 1440)) {
+            let Schedule::Weekly(during) = during else { unreachable!() };
+            let start = date(2026, 12, 5).at(0, 0, 0, 0).to_zoned(TimeZone::UTC).unwrap_or_else(|e| unreachable!("{e}"));
+            let now = start.checked_add(jiff::SignedDuration::from_mins(now_min)).unwrap_or_else(|e| unreachable!("{e}"));
+            let brute = |want: &dyn Fn(&Zoned) -> bool| {
+                (0..=8 * 1440).map(|k| now.checked_add(jiff::SignedDuration::from_mins(k)).unwrap_or_else(|e| unreachable!("{e}")))
+                    .take_while(|t| t.date() <= now.date().checked_add(jiff::Span::new().days(7)).unwrap_or(now.date()))
+                    .find(|t| want(t))
+                    .map(|t| t.timestamp())
+            };
+            prop_assert_eq!(
+                during.next_covered_or_off(&sched, &now),
+                brute(&|t| during.is_active(t) || !sched.is_active(t))
+            );
+            prop_assert_eq!(
+                during.next_uncovered_in(&sched, &now),
+                brute(&|t| !during.is_active(t) && sched.is_active(t))
+            );
         }
     }
 }

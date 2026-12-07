@@ -1084,6 +1084,144 @@
      "type": "outside_schedule"
     }
    }
+  },
+  {
+   "name": "Test: 20 minutes a day, only in the afternoons, behind a prompt",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "tue": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "wed": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "thu": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "fri": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "sat": [],
+    "sun": []
+   },
+   "allowance": {
+    "type": "daily",
+    "minutes": 20,
+    "period": "day"
+   },
+   "allowance_during": {
+    "mon": [
+     "13:00-17:00"
+    ],
+    "tue": [
+     "13:00-17:00"
+    ],
+    "wed": [
+     "13:00-17:00"
+    ],
+    "thu": [
+     "13:00-17:00"
+    ],
+    "fri": [
+     "13:00-17:00"
+    ],
+    "sat": [],
+    "sun": []
+   },
+   "reminders": [],
+   "prompt": {
+    "wait_secs": 30,
+    "ask_intent": true,
+    "max_minutes": 10,
+    "per_day": 3,
+    "cooldown_secs": 600
+   }
+  },
+  {
+   "name": "Test: allowed behind a prompt, only at lunch and in the evening",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-video.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [
+    "exe:gnome-mines"
+   ],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "unlimited"
+   },
+   "allowance_during": {
+    "mon": [
+     "12:00-13:00",
+     "19:00-23:00"
+    ],
+    "tue": [
+     "12:00-13:00",
+     "19:00-23:00"
+    ],
+    "wed": [
+     "12:00-13:00",
+     "19:00-23:00"
+    ],
+    "thu": [
+     "12:00-13:00",
+     "19:00-23:00"
+    ],
+    "fri": [
+     "12:00-13:00",
+     "19:00-23:00"
+    ],
+    "sat": [
+     "10:00-23:00"
+    ],
+    "sun": [
+     "10:00-23:00"
+    ],
+    "dates": {
+     "2027-12-31": [
+      "10:00-02:00"
+     ]
+    }
+   },
+   "reminders": [],
+   "prompt": {
+    "wait_secs": 60,
+    "ask_intent": true,
+    "max_minutes": 30,
+    "per_day": 0,
+    "cooldown_secs": 0
+   }
   }
  ]
 }

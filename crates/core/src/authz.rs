@@ -115,6 +115,30 @@ fn breaks_change(old: Option<&BreakRule>, new: Option<&BreakRule>) -> Change {
     }
 }
 
+/// The times an allowance is limited to (`allowance_during`): fewer times
+/// tighten (`None` = all of the item's times, the most). Only judged when
+/// both sides have an allowance; a change to or from no allowance is
+/// judged by the allowance itself.
+fn allowance_during_change(old: &BlockItem, new: &BlockItem, now: &jiff::Zoned) -> Change {
+    use crate::allowance::Allowance;
+    use crate::schedule::Schedule;
+    if old.allowance == Allowance::None || new.allowance == Allowance::None {
+        return Change::Neutral;
+    }
+    match (&old.allowance_during, &new.allowance_during) {
+        (a, b) if a == b => Change::Neutral,
+        (_, None) => Change::Loosen,
+        (None, Some(_)) => Change::Tighten,
+        (Some(a), Some(b)) => {
+            if Schedule::Weekly(a.clone()).is_superset_of(&Schedule::Weekly(b.clone()), now) {
+                Change::Tighten
+            } else {
+                Change::Loosen
+            }
+        }
+    }
+}
+
 /// Apps: a blocklist, except on a Monk-mode focus item where they are an
 /// allowlist.
 fn apps_change(old: &BlockItem, new: &BlockItem) -> Change {
@@ -233,6 +257,7 @@ pub fn classify_item_update(
         .join(flag(new.writer, old.writer))
         .join(schedule)
         .join(allowance)
+        .join(allowance_during_change(old, new, &now.to_zoned(tz.clone())))
         .join(opt_time_later_is_tighter(old.ends_at, new.ends_at))
         .join(paused)
         .join(lock_change(old.lock.as_ref(), new.lock.as_ref()))
@@ -1143,6 +1168,235 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    // ---- Allowances limited to some times (`allowance_during`).
+
+    fn during(days: &[usize], ranges: &[&str], dates: &[(i64, &[&str])]) -> WeekSchedule {
+        let Schedule::Weekly(w) = with_dates(days, ranges, dates).schedule else {
+            unreachable!()
+        };
+        w
+    }
+
+    #[test]
+    fn allowance_during_strictness() {
+        let now = dates_now();
+        let (ts, tz) = (now.timestamp(), now.time_zone());
+        let mut base = with_dates(&[0, 1, 2, 3, 4], &["09:00-12:00", "13:00-17:00"], &[]);
+        base.allowance = Allowance::Daily {
+            minutes: 20,
+            period: crate::allowance::Period::Day,
+        };
+        let with = |w: Option<WeekSchedule>| {
+            let mut i = base.clone();
+            i.allowance_during = w;
+            i
+        };
+        let all = with(None);
+        let afternoons = with(Some(during(&[0, 1, 2, 3, 4], &["13:00-17:00"], &[])));
+        let late = with(Some(during(&[0, 1, 2, 3, 4], &["15:00-17:00"], &[])));
+        let mon_only = with(Some(during(&[0], &["13:00-17:00"], &[])));
+        // Limiting the allowance to some times tightens; back to all times
+        // loosens.
+        assert_eq!(
+            classify_item_update(&all, &afternoons, ts, tz),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&afternoons, &all, ts, tz),
+            Change::Loosen
+        );
+        // Fewer times tighten, more loosen.
+        assert_eq!(
+            classify_item_update(&afternoons, &late, ts, tz),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&late, &afternoons, ts, tz),
+            Change::Loosen
+        );
+        assert_eq!(
+            classify_item_update(&afternoons, &mon_only, ts, tz),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&afternoons, &afternoons.clone(), ts, tz),
+            Change::Neutral
+        );
+        // Dates the other way round from a schedule: a day off from the
+        // allowance (blocked all that day) tightens; extra allowed time on
+        // a date loosens.
+        let off = with(Some(during(
+            &[0, 1, 2, 3, 4],
+            &["13:00-17:00"],
+            &[(3, &[])],
+        )));
+        assert_eq!(
+            classify_item_update(&afternoons, &off, ts, tz),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&off, &afternoons, ts, tz),
+            Change::Loosen
+        );
+        let extra = with(Some(during(
+            &[0, 1, 2, 3, 4],
+            &["13:00-17:00"],
+            &[(5, &["10:00-12:00"])],
+        )));
+        assert_eq!(
+            classify_item_update(&afternoons, &extra, ts, tz),
+            Change::Loosen
+        );
+        // Combined with the allowance: both must not loosen.
+        let mut more_minutes = late.clone();
+        more_minutes.allowance = Allowance::Daily {
+            minutes: 30,
+            period: crate::allowance::Period::Day,
+        };
+        assert_eq!(
+            classify_item_update(&afternoons, &more_minutes, ts, tz),
+            Change::Loosen
+        );
+        let mut fewer_minutes = late.clone();
+        fewer_minutes.allowance = Allowance::Daily {
+            minutes: 10,
+            period: crate::allowance::Period::Day,
+        };
+        assert_eq!(
+            classify_item_update(&afternoons, &fewer_minutes, ts, tz),
+            Change::Tighten
+        );
+        // Unlimited all the time to unlimited in the afternoons tightens.
+        let mut u_all = all.clone();
+        u_all.allowance = Allowance::Unlimited;
+        let mut u_aft = afternoons.clone();
+        u_aft.allowance = Allowance::Unlimited;
+        assert_eq!(
+            classify_item_update(&u_all, &u_aft, ts, tz),
+            Change::Tighten
+        );
+        assert_eq!(classify_item_update(&u_aft, &u_all, ts, tz), Change::Loosen);
+        // Dropping the allowance altogether tightens, whatever its times.
+        let mut none = base.clone();
+        none.allowance = Allowance::None;
+        assert_eq!(
+            classify_item_update(&afternoons, &none, ts, tz),
+            Change::Tighten
+        );
+    }
+
+    const DURING: [&[&str]; 4] = [
+        &["13:00-17:00"],
+        &["09:00-12:00"],
+        &["22:00-02:00"],
+        &["00:00-24:00"],
+    ];
+
+    fn arb_during_item() -> impl Strategy<Value = BlockItem> {
+        (
+            0u8..3,
+            0u8..5,
+            any::<bool>(),
+            prop::option::of((
+                prop::sample::subsequence(vec![0usize, 1, 2, 3, 4, 5, 6], 1..=7),
+                0usize..DURING.len(),
+                prop::collection::vec((-2i64..18, 0usize..DATE_RANGES.len()), 0..3),
+            )),
+        )
+            .prop_map(|(sched, allowance, prompt, w)| {
+                let mut i = match sched {
+                    0 => with_dates(&[0, 1, 2, 3, 4], &["09:00-12:00", "13:00-17:00"], &[]),
+                    1 => with_dates(&[0, 1, 2, 3, 4], &["09:00-17:00"], &[]),
+                    _ => {
+                        let mut i = with_dates(&[], &[], &[]);
+                        i.schedule = Schedule::Always;
+                        i
+                    }
+                };
+                i.allowance = match allowance {
+                    0 => Allowance::None,
+                    1 => Allowance::Daily {
+                        minutes: 5,
+                        period: crate::allowance::Period::Day,
+                    },
+                    2 => Allowance::Daily {
+                        minutes: 30,
+                        period: crate::allowance::Period::Day,
+                    },
+                    3 => Allowance::Rotate {
+                        allowed_minutes: 10,
+                        blocked_minutes: 50,
+                    },
+                    _ => Allowance::Unlimited,
+                };
+                if prompt {
+                    i.prompt = Some(crate::item::Prompt {
+                        wait_secs: 30,
+                        ask_intent: true,
+                        max_minutes: 15,
+                        per_day: 3,
+                        cooldown_secs: 0,
+                    });
+                }
+                i.allowance_during = w.map(|(days, ri, dates)| {
+                    let dates: Vec<(i64, &[&str])> = dates
+                        .into_iter()
+                        .map(|(o, d)| (o, DATE_RANGES[d]))
+                        .collect();
+                    during(&days, DURING[ri], &dates)
+                });
+                i
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+        /// Narrowing the times an allowance applies (together with any
+        /// other change classed as not loosening) never unblocks reddit at
+        /// an instant over the next three weeks. `mix` makes most cases
+        /// change little, so that many of them are not loosenings.
+        #[test]
+        fn tightening_allowance_during_never_unblocks(old in arb_during_item(), other in arb_during_item(), mix in 0u8..4, edit in 0u8..6, days in any::<u8>(), off in -1i64..10, used in prop_oneof![Just(0u64), Just(400u64), Just(4000u64)]) {
+            let mut new = old.clone();
+            // The new times: the old ones with a few days or a date taken
+            // away or added, none (all times), or unrelated ones.
+            let whole = || vec![TimeRange::WHOLE_DAY];
+            let date = dates_now().date().checked_add(jiff::Span::new().days(off)).unwrap_or(dates_now().date());
+            new.allowance_during = match (old.allowance_during.clone(), edit) {
+                (_, 4) => None,
+                (Some(mut w), 0..=3) => {
+                    for d in (0..7).filter(|d| days & (1 << d) != 0) {
+                        match edit {
+                            0 => w.day_mut(d).clear(),
+                            1 => *w.day_mut(d) = whole(),
+                            _ => {}
+                        }
+                    }
+                    match edit {
+                        2 => { w.dates.insert(date, Vec::new()); }
+                        3 => { w.dates.insert(date, whole()); }
+                        _ => {}
+                    }
+                    Some(w)
+                }
+                _ => other.allowance_during.clone(),
+            };
+            match mix {
+                0 => new = other,
+                1 => new.allowance = other.allowance,
+                2 => new.prompt = other.prompt,
+                _ => {}
+            }
+            let now = dates_now();
+            let c = classify_item_update(&old, &new, now.timestamp(), now.time_zone());
+            if c != Change::Loosen {
+                let before = blocked_instants(&old, used);
+                let after = blocked_instants(&new, used);
+                prop_assert!(before.is_subset(&after), "classified {:?} but unblocked at {:?}", c, before.difference(&after).take(3).collect::<Vec<_>>());
+            }
+        }
     }
 
     proptest! {
