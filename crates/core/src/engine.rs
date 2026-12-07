@@ -239,7 +239,10 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
         };
     }
     // Cooling down after the last session, or waiting before re-entry
-    // (the later of the two holds).
+    // (the later of the two holds). The daemon folds every prompt's
+    // cooldown into the re-entry wait (`BlockItem::fold_prompt_cooldown`),
+    // so `cooldown_secs` is always 0 on stored items and only the re-entry
+    // wait holds; this branch is kept for items evaluated unfolded.
     let cooldown = if session.is_none()
         && let Some(p) = &item.prompt
         && p.cooldown_secs > 0

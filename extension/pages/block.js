@@ -30,7 +30,11 @@ if (q.get("offline")) {
   api.runtime.sendMessage({ type: "get-features" }).then((r) => {
     clock24 = !!r?.features?.clock_24h;
   }).catch(() => {});
-  if (until) {
+  // The service's reason for the block (`why`; not `reason`, which marks a
+  // block the extension made itself). "reentry": a re-entry wait, and
+  // `until` is when you may come back.
+  const reentry = q.get("why") === "reentry";
+  if (until && !Number.isNaN(Date.parse(until))) {
     const end = new Date(until);
     const el = $("until");
     el.hidden = false;
@@ -38,7 +42,9 @@ if (q.get("offline")) {
       const s = Math.max(0, Math.round((end - Date.now()) / 1000));
       const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
       const left = h ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m ${String(sec).padStart(2, "0")}s`;
-      el.replaceChildren("Ends at ", Object.assign(document.createElement("strong"), { textContent: end.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: !clock24 }) }), ` — ${left} left`);
+      const at = Object.assign(document.createElement("strong"), { textContent: end.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: !clock24 }) });
+      if (reentry) el.replaceChildren("You can come back at ", at, ` (re-entry wait) — ${left} left`);
+      else el.replaceChildren("Ends at ", at, ` — ${left} left`);
     };
     render();
     setInterval(render, 1000);

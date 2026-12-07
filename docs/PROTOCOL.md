@@ -54,6 +54,7 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
  "ends_at":"2026-12-07T11:30:00Z",
  "lock":{"kinds":[{"type":"code","length":32}],"kind":{"type":"code","length":32}},
  "reminders":["Go for a walk"],
+ "prompt":{"wait_secs":30,"ask_intent":true,"max_minutes":15,"per_day":3,"cooldown_secs":0},
  "places":{"mode":"only","networks":["net-ba45f97d26849cfe"]},
  "reentry":{"wait_secs":1800,"add_secs":900,"reset":"day"},
  "reenable":{"days":[0,1,2,3,4,5,6],"times":[0]}}
@@ -62,7 +63,13 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
 Allowances:
 
 - `daily`: `minutes` is 1 to the length of the `period` (1440 a day, 10080 a week, 44640 a month); anything else is refused with `bad_request` ("an allowance can't be more than 24 hours a day"). A `week` starts on the settings' `week_starts_on` (below; Monday by default), a `month` on the 1st, a `day` at local midnight.
-- `unlimited`: allowed with no time budget while the block is in force. With a `prompt`, every visit goes through the prompt and ends after its `max_minutes`, with `per_day` and `cooldown_secs` honoured; it is never used up. Without a prompt the block blocks nothing. It is the loosest allowance: changing a locked block to it is a loosening.
+- `unlimited`: allowed with no time budget while the block is in force. With a `prompt`, every visit goes through the prompt and ends after its `max_minutes`, with `per_day` honoured and the re-entry wait (if any) between visits; it is never used up. Without a prompt the block blocks nothing. It is the loosest allowance: changing a locked block to it is a loosening.
+
+Gentle prompt (`prompt`, optional; only does something with an allowance other than `none`):
+
+- `wait_secs`: seconds to wait before continuing (at most 7 days); `ask_intent` (default true): ask what you are here to do; `max_minutes`: the longest visit one pass opens (1 to 1440); `per_day`: visits a day (0 = no limit).
+- `cooldown_secs` (the wait after a visit before the next) is accepted for compatibility but is no longer a setting of its own: the daemon folds it into the rule's re-entry wait (below) when a rule is created, updated or imported, and when it loads an older `state.json` (saved back at once). The fold: `reentry.wait_secs` becomes the longer of the existing wait and the cooldown (a rule without a wait gets `{"wait_secs":cooldown,"add_secs":0,"reset":"day"}`); with an allowance of `none` the cooldown did nothing and is just dropped. It is never looser than before: with a prompt every visit is an entry, the last one included. Read back, `cooldown_secs` is always 0.
+- On a locked rule the update is judged after folding both sides, so an older client re-sending the same cooldown is no change, a shorter one is a loosening (`locked`) and a longer one tightens.
 
 Allowance at some times only ("Allow 20 minutes a day, only 13:00–17:00"):
 
@@ -90,7 +97,7 @@ Re-entry wait ("Prevent re-entry for 30 min from the last entry window; until th
 - **An entry** is, with a `prompt`: one prompt session (from start to its end, early or on time). Without a prompt and a `rotate` allowance: one allowed phase, ending when its allowed minutes are used up. Otherwise: a stretch of counted use (time actually on a matching page or app, as for allowances; with `unlimited` and no prompt, use is counted only for this). A stretch starts with the first counted use and ends after 60 s without any (`STRETCH_IDLE_SECS`); its end is the last use. So without a prompt a wait shorter than a minute changes nothing: coming back within the minute continues the same stretch.
 - **The wait.** After an entry ends at `E`, the rule blocks until `E + wait_secs + n × add_secs`, `n` = the entries that ended before it in the same reset period (first wait `wait_secs`, second `wait_secs + add_secs`, …). The block is a full one (hosts file, network rules, apps closed), status `blocking {until}`. A wait running past the end of its period keeps its end; only the count starts again. Waits are judged with the rule's current settings, so making them stricter applies at once.
 - **Reset period.** `day`: the local calendar day. `slots`: the in-force stretch of the rule's schedule the entry ended in (a contiguous run of covered time, or a Pomodoro work phase), also cut at local midnight so a slot count is never more than the day's; an `always` schedule counts per day; an entry that ended while the rule was out of force counts 0.
-- **With a prompt**, the wait between visits is the longer of the prompt's `cooldown_secs` and the re-entry wait; `blocking.until` is the later end. An open session is never cut short. If the allowance is also used up, `until` is the later of the wait's end and the allowance's renewal.
+- **With a prompt**, the wait between visits is the re-entry wait (a prompt's `cooldown_secs` is folded into it; see "Gentle prompt"); `blocking.until` is its end. An open session is never cut short. If the allowance is also used up, `until` is the later of the wait's end and the allowance's renewal.
 - With `allowance_during`, outside those times the rule blocks anyway; inside them the wait applies as above. Out of the rule's schedule (or paused, elsewhere, switched off) nothing blocks.
 - **Persistence.** Entries are kept in `runtime.json` (`usage.reentry`, by item id: `ends` (recent entry ends, two days), `open` (a stretch's first and last use), `session_seen`); a stretch's last use is saved with each usage report (every 5 s while in use), so a restart can't shorten a wait. Entries count from when the wait was added (a prompt session that already ended counts too).
 - **Locked rules.** Adding a wait, a longer `wait_secs`, a bigger `add_secs`, or `slots` → `day` tighten; removing it, shorter, smaller, `day` → `slots` loosen (`locked`); a mix loosens. Only judged when both sides have an allowance (dropping the allowance to `none` tightens, wait or not).
@@ -103,8 +110,18 @@ Item views (`get_item`, `status`) carry, for rules with a wait:
 
 - `entries_today`: entries ended in the current reset period (the day, or the current slot; 0 while out of force with `slots`).
 - `next_wait_secs`: the wait after the next entry ends (`wait_secs + entries_today × add_secs`).
-- `blocked_until`: present while the wait holds the rule back (the same time as `blocking.until`, unless a prompt cooldown or a used-up allowance ends later).
+- `blocked_until`: present while the wait holds the rule back (the same time as `blocking.until`, unless a used-up allowance ends later).
 - `entry_open`: a prompt session or a stretch of use is under way.
+
+Item views also carry these readouts (each left out when absent or false, so older clients are unaffected):
+
+```json
+"in_use":true,"interval_ends":"2027-01-15T17:00:00Z","sessions_left":2
+```
+
+- `in_use`: use of the rule was counted (a matching page or app in use, as reported by the watcher every 5 s) within the last 10 s (`IN_USE_SECS`). Kept in memory only: false after a daemon restart until the next report.
+- `interval_ends`: while the rule is in force and its allowance (other than `none`) applies at this moment (status `allowed`, `unlimited`, `gated`, or `blocking` while it applies: used up, a re-entry wait, no visits left today), when that stretch ends: the earliest of the end of the current `allowance_during` times, the end of the schedule's current run (the first minute not in force, date-aware on the local wall clock; a Pomodoro's current work phase) and `ends_at`. Absent when the allowance doesn't apply now (out of schedule, paused, elsewhere, switched off, outside `allowance_during`), and when nothing ends within 7 days (e.g. an `always` rule without `allowance_during` or `ends_at`).
+- `sessions_left`: for a rule whose `prompt` has `per_day` > 0, the visits left today (`per_day` − visits started today, never below 0). Present also while a visit is open, unlike `gated.sessions_left`.
 
 Turning a switched-off rule back on at set times (the UI's default: every day at midnight):
 
@@ -150,7 +167,7 @@ Weekly schedules:
 
 - `unlimited`: in force with an unlimited allowance and no prompt; nothing is blocked or counted.
 - With an unlimited allowance and a prompt, the status is `gated` with `remaining_secs: null` until a visit starts, then `allowed` with `remaining_secs` = seconds left in the visit.
-- During a prompt's cooldown or a re-entry wait: `blocking {until}` with the later of their ends (see "Re-entry wait").
+- During a re-entry wait (which includes a prompt's former cooldown): `blocking {until}` with its end (see "Re-entry wait").
 
 ### Locks
 
@@ -337,7 +354,7 @@ The `Origin` must be `chrome-extension://…` or `moz-extension://…`.
 | Extension → watcher | `hello`, `check {req,url,title,channel}`, `active {url,title,audible,focused,incognito_allowed}`, `image {req,data}`, `pong` |
 | Watcher → extension | `verdict {req,block,page}`, `rules {rev,rules,fail_closed}`, `recheck`, `features {safe_search,block_file_urls,packs,image_filter}`, `image_verdict {req,verdict}`, `ping {nonce}` |
 
-The block page (`page` in `verdict`): `{item, name, reminders, until, overlay, prompt?, break_minutes?, reason?}`. `until` (RFC 3339 or null) is when the block ends, if known. `reason` is `"reentry"` while a re-entry wait holds the rule back (then `until` is when you may come back) and absent otherwise; older extensions ignore it. The daemon's snapshot to the watcher carries `reentry` (item id → until) for this.
+The block page (`page` in `verdict`): `{item, name, reminders, until, overlay, prompt?, break_minutes?, reason?}`. `until` (RFC 3339 or null) is when the block ends, if known. `reason` is `"reentry"` while a re-entry wait holds the rule back (then `until` is when you may come back) and absent otherwise; older extensions ignore it. Since extension 0.2.11 the block page shows it ("You can come back at 10:31 (re-entry wait) — 12m 05s left"); the extension passes it to the page as `why`, because the page's `reason` parameter marks a block the extension made itself (re-checked by the extension, never asked of the service). The daemon's snapshot to the watcher carries `reentry` (item id → until) for this.
 
 ## Vision socket: `/run/stillwater-vision/vision.sock`
 
