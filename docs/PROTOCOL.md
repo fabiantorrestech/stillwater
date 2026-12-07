@@ -61,7 +61,7 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
 
 Allowances:
 
-- `daily`: `minutes` is 1 to the length of the `period` (1440 a day, 10080 a week, 44640 a month); anything else is refused with `bad_request` ("an allowance can't be more than 24 hours a day").
+- `daily`: `minutes` is 1 to the length of the `period` (1440 a day, 10080 a week, 44640 a month); anything else is refused with `bad_request` ("an allowance can't be more than 24 hours a day"). A `week` starts on the settings' `week_starts_on` (below; Monday by default), a `month` on the 1st, a `day` at local midnight.
 - `unlimited`: allowed with no time budget while the block is in force. With a `prompt`, every visit goes through the prompt and ends after its `max_minutes`, with `per_day` and `cooldown_secs` honoured; it is never used up. Without a prompt the block blocks nothing. It is the loosest allowance: changing a locked block to it is a loosening.
 
 Allowance at some times only ("Allow 20 minutes a day, only 13:00–17:00"):
@@ -118,6 +118,18 @@ Turning a switched-off rule back on at set times (the UI's default: every day at
 - Not with `autostart` (`bad_request`: such a rule is off between its runs by design).
 - Locked rules: adding it, or more days and times (a superset of both), tighten; removing it, fewer, or any other change loosen. Switching a locked rule off is guarded by its lock as before.
 - Export and import keep `reentry` and `reenable` like any other field.
+
+The first day of the week (settings, `get_settings` / `update_settings`):
+
+```json
+"week_starts_on":6,
+"week_transition":{"from":"2027-01-11","until":"2027-01-24"}
+```
+
+- `week_starts_on`: 0 = Monday (default; older state loads as Monday) … 6 = Sunday; anything else is `bad_request`. It decides when `"period":"week"` allowances renew (their used time, `allowed.remaining_secs`, and `blocking.until` when used up). Nothing else uses it (re-entry `day` resets, schedules and `allowance_during` are per calendar day).
+- `week_transition` is daemon-owned (ignored when sent, absent when none): when `week_starts_on` changes, the week running then (from `from`) goes on until `until`, the first new start day on or after the old week's end. That week is 8 to 13 days long (longer if the day is changed again meanwhile), never shorter than a week, and its used time is kept, so moving the day can't renew a weekly allowance early or reset a week's use. After `until` weeks start on the new day.
+- Changing it is a loosening: refused with `locked` while the settings lock is closed, or while any rule with a weekly allowance (`"type":"daily","period":"week"`) has a closed lock.
+- `stillwaterctl settings set week_starts_on 6` (or `sun`).
 
 Weekly schedules:
 

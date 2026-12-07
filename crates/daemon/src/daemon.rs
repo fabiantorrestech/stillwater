@@ -372,6 +372,7 @@ impl Daemon {
             held: BTreeMap::new(),
             places,
         };
+        d.runtime.usage.week = d.state.settings.week_start();
         d.reconcile_places();
         Ok(d)
     }
@@ -2174,10 +2175,41 @@ impl Daemon {
                 stillwater_core::item::MAX_CUSTOM_LISTS
             )));
         }
+        if new.week_starts_on > 6 {
+            return Err(bad("week_starts_on is a day: 0 = Monday … 6 = Sunday"));
+        }
+        // The first day of the week: a weekly allowance on a locked rule
+        // must not renew early, so it waits for every such lock. Even when
+        // allowed, the week running now goes on until the new day comes
+        // after its old end (never shorter, so no time is gained).
+        let today = self.zoned(now).date();
+        let week = old.week_start().settled(today);
+        if new.week_starts_on == old.week_starts_on {
+            new.week_transition = week.transition;
+        } else {
+            if let Some(i) = self.state.items.iter().find(|i| {
+                matches!(
+                    i.allowance,
+                    stillwater_core::allowance::Allowance::Daily {
+                        period: stillwater_core::allowance::Period::Week,
+                        ..
+                    }
+                ) && i.is_locked(now, &self.tz)
+            }) {
+                return Err(locked(&format!(
+                    "the first day of the week (rule {} ({}) has a weekly allowance)",
+                    i.id, i.name
+                )));
+            }
+            let moved = week.change_to(new.week_starts_on, today);
+            new.week_transition = moved.transition;
+            info!(day = new.week_starts_on, ?moved.transition, "first day of the week changed");
+        }
         if new.custom_lists != old.custom_lists {
             self.lists.check_now = true;
         }
         self.state.settings = new;
+        self.runtime.usage.week = self.state.settings.week_start();
         info!(?change, "settings updated");
         self.persist()?;
         Ok(Reply::Done)
@@ -2307,6 +2339,7 @@ impl Daemon {
     /// One enforcement pass. Called every second.
     pub fn tick(&mut self) {
         let now = self.now();
+        self.runtime.usage.week = self.state.settings.week_start();
         self.note_boot();
         self.autostart(now);
         self.reenable(now);
@@ -5203,6 +5236,90 @@ mod tests {
             unreachable!()
         };
         assert!(backup.items.iter().any(|i| i.reenable.is_some()));
+    }
+
+    #[test]
+    fn first_day_of_the_week_setting() {
+        use stillwater_core::allowance::{Allowance, Period};
+        // The rig starts on Friday 2027-01-15 08:00 UTC.
+        let mut r = Rig::new();
+        let mut i = item("weekly", &["video.example"]);
+        i.allowance = Allowance::Daily {
+            minutes: 60,
+            period: Period::Week,
+        };
+        let id = r.create(i);
+        r.d.tick();
+        r.d.handle_watch(FromWatch::Usage {
+            items: vec![(id, 60)],
+        });
+        for _ in 0..59 {
+            r.d.handle_watch(FromWatch::Usage {
+                items: vec![(id, 60)],
+            });
+        }
+        r.advance(1);
+        // Used up until Monday.
+        let monday = Timestamp::from_second(1_800_000_000 + 3 * 86_400 - 8 * 3600)
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Blocking {
+                until: Some(monday)
+            }
+        );
+        let Reply::Settings { mut settings } = r.ok(R::GetSettings) else {
+            unreachable!()
+        };
+        assert_eq!(settings.week_starts_on, 0);
+        // Out of range.
+        settings.week_starts_on = 7;
+        assert_eq!(
+            r.err(R::UpdateSettings {
+                settings: settings.clone()
+            }),
+            ErrorCode::BadRequest
+        );
+        // Saturday start: the week running now goes on to the first
+        // Saturday after Monday, so nothing renews tomorrow.
+        settings.week_starts_on = 5;
+        r.ok(R::UpdateSettings {
+            settings: settings.clone(),
+        });
+        let next_sat = Timestamp::from_second(1_800_000_000 + 8 * 86_400 - 8 * 3600)
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        r.advance(86_400);
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Blocking {
+                until: Some(next_sat)
+            }
+        );
+        let Reply::Settings { settings: now_set } = r.ok(R::GetSettings) else {
+            unreachable!()
+        };
+        assert!(now_set.week_transition.is_some());
+        // A transition sent back by a client is ignored.
+        let mut forged = now_set.clone();
+        forged.week_transition = None;
+        r.ok(R::UpdateSettings { settings: forged });
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Blocking {
+                until: Some(next_sat)
+            }
+        );
+        // With the rule locked, the day can't move.
+        let mut locked_item = r.get(id).item;
+        locked_item.lock =
+            Some(Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}")));
+        r.ok(R::UpdateItem { item: locked_item });
+        let mut sunday = now_set;
+        sunday.week_starts_on = 6;
+        assert_eq!(
+            r.err(R::UpdateSettings { settings: sunday }),
+            ErrorCode::Locked
+        );
     }
 
     #[test]

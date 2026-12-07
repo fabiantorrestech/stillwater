@@ -393,6 +393,14 @@ pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
             &old.allowed_browsers,
             &new.allowed_browsers,
         ))
+        // Moving the first day of the week moves when weekly allowances
+        // renew (the daemon also refuses it while a rule with one is
+        // locked).
+        .join(if new.week_starts_on == old.week_starts_on {
+            Change::Neutral
+        } else {
+            Change::Loosen
+        })
         .join(if new.min_intent_chars >= old.min_intent_chars {
             if new.min_intent_chars == old.min_intent_chars {
                 Change::Neutral

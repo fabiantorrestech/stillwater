@@ -848,6 +848,15 @@ pub struct Settings {
     /// closed while extension enforcement is on.
     #[serde(default)]
     pub allowed_browsers: BTreeSet<String>,
+    /// The first day of the week (0 = Monday … 6 = Sunday): when weekly
+    /// allowances (`"period":"week"`) renew.
+    #[serde(default)]
+    pub week_starts_on: u8,
+    /// Set by the daemon when `week_starts_on` changes: the week then
+    /// running lasts until the new day comes after its old end, so no
+    /// allowance renews early. Ignored when sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_transition: Option<crate::allowance::WeekTransition>,
 }
 
 /// What to do about apps that can browse the web without Stillwater.
@@ -912,6 +921,14 @@ impl CustomList {
 }
 
 impl Settings {
+    /// When weekly allowances renew.
+    pub fn week_start(&self) -> crate::allowance::WeekStart {
+        crate::allowance::WeekStart {
+            day: self.week_starts_on.min(6),
+            transition: self.week_transition,
+        }
+    }
+
     /// `strftime` pattern for a time of day in the chosen style.
     pub fn time_pattern(&self) -> &'static str {
         time_pattern(self.clock_24h)
@@ -1011,6 +1028,8 @@ impl Default for Settings {
             web_apps: WebApps::Allow,
             web_app_exceptions: BTreeSet::new(),
             allowed_browsers: BTreeSet::new(),
+            week_starts_on: 0,
+            week_transition: None,
         }
     }
 }

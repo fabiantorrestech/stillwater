@@ -2323,6 +2323,16 @@ fn run() -> Result<()> {
                                 serde_json::Value::String(value)
                             }
                         });
+                    // A day name for the first day of the week.
+                    let parsed = match (&*key, &parsed) {
+                        ("week_starts_on", serde_json::Value::String(d)) => {
+                            match parse_days(d)?.as_slice() {
+                                [one] => serde_json::Value::from(*one),
+                                _ => bail!("week_starts_on is one day, e.g. mon or sun (or 0–6)"),
+                            }
+                        }
+                        _ => parsed,
+                    };
                     let obj = v.as_object_mut().ok_or_else(|| anyhow!("bad settings"))?;
                     if !obj.contains_key(&key) && key != "protection_lock" {
                         bail!("unknown setting {key:?}; see `stillwaterctl settings show`");

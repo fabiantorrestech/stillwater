@@ -57,25 +57,101 @@ pub enum Period {
     Month,
 }
 
+/// When weekly allowances renew: the first day of the week (0 = Monday …
+/// 6 = Sunday), and a longer week while a change of that day is taking
+/// effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekStart {
+    pub day: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<WeekTransition>,
+}
+
+/// After the first day of the week changes, the week then running lasts
+/// from `from` until the day before `until` (8 to 13 days, more if changed
+/// again meanwhile), so a change
+/// never renews an allowance sooner than the old day would have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekTransition {
+    pub from: Date,
+    pub until: Date,
+}
+
+impl WeekStart {
+    /// The first day of the week containing `d`.
+    pub fn week_of(&self, d: Date) -> Date {
+        if let Some(t) = self.transition
+            && t.from <= d
+            && d < t.until
+        {
+            return t.from;
+        }
+        let back = (i64::from(d.weekday().to_monday_zero_offset()) - i64::from(self.day.min(6)))
+            .rem_euclid(7);
+        d.checked_sub(jiff::Span::new().days(back)).unwrap_or(d)
+    }
+
+    /// The first day of the week after the one containing `d`.
+    pub fn next_week(&self, d: Date) -> Option<Date> {
+        if let Some(t) = self.transition
+            && t.from <= d
+            && d < t.until
+        {
+            return Some(t.until);
+        }
+        self.week_of(d).checked_add(jiff::Span::new().days(7)).ok()
+    }
+
+    /// Change the first day of the week to `day` on `today` without
+    /// renewing anything sooner: the week running now goes on until the
+    /// first `day` on or after its old end.
+    #[must_use]
+    pub fn change_to(&self, day: u8, today: Date) -> Self {
+        if day == self.day {
+            return *self;
+        }
+        let from = self.week_of(today);
+        let end = self.next_week(today).unwrap_or(today);
+        let ahead = (i64::from(day.min(6)) - i64::from(end.weekday().to_monday_zero_offset()))
+            .rem_euclid(7);
+        let until = end
+            .checked_add(jiff::Span::new().days(ahead))
+            .unwrap_or(end);
+        Self {
+            day,
+            transition: Some(WeekTransition { from, until }),
+        }
+    }
+
+    /// Forget a transition that is over by `today`.
+    #[must_use]
+    pub fn settled(&self, today: Date) -> Self {
+        Self {
+            day: self.day,
+            transition: self.transition.filter(|t| today < t.until),
+        }
+    }
+}
+
 impl Period {
-    /// First day of the period containing `d`.
-    pub fn start(self, d: Date) -> Date {
+    /// First day of the period containing `d`; weeks start as `week` says.
+    pub fn start(self, d: Date, week: &WeekStart) -> Date {
         match self {
             Self::Day => d,
-            Self::Week => d
-                .checked_sub(jiff::Span::new().days(i64::from(d.weekday().to_monday_zero_offset())))
-                .unwrap_or(d),
+            Self::Week => week.week_of(d),
             Self::Month => d.first_of_month(),
         }
     }
 
     /// First day of the next period after the one containing `d`.
-    pub fn next_start(self, d: Date) -> Option<Date> {
-        let s = self.start(d);
+    pub fn next_start(self, d: Date, week: &WeekStart) -> Option<Date> {
         match self {
-            Self::Day => s.tomorrow().ok(),
-            Self::Week => s.checked_add(jiff::Span::new().days(7)).ok(),
-            Self::Month => s.checked_add(jiff::Span::new().months(1)).ok(),
+            Self::Day => d.tomorrow().ok(),
+            Self::Week => week.next_week(d),
+            Self::Month => d
+                .first_of_month()
+                .checked_add(jiff::Span::new().months(1))
+                .ok(),
         }
     }
 
@@ -221,6 +297,10 @@ pub struct UsageLedger {
     /// When each item's last session ended (for the cooldown).
     #[serde(default)]
     pub last_session_end: BTreeMap<ItemId, Timestamp>,
+    /// When weekly allowances renew (from the settings; not saved here:
+    /// the daemon sets it from `Settings::week_start`).
+    #[serde(skip)]
+    pub week: WeekStart,
     /// Re-entry waits: recent entries per item.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reentry: BTreeMap<ItemId, ReentryState>,
@@ -331,7 +411,7 @@ impl UsageLedger {
         match allowance {
             Allowance::None | Allowance::Unlimited => 0,
             Allowance::Daily { period, .. } => usage
-                .filter(|u| u.day == Some(period.start(now.date())))
+                .filter(|u| u.day == Some(period.start(now.date(), &self.week)))
                 .map_or(0, |u| u.used_secs),
             Allowance::Rotate { .. } => usage
                 .filter(|u| u.blocked_until.is_none())
@@ -359,7 +439,7 @@ impl UsageLedger {
                 let used = self.used(id, allowance, now);
                 if used >= limit {
                     AllowanceState::Exhausted {
-                        until: day_start(period.next_start(now.date()), now),
+                        until: day_start(period.next_start(now.date(), &self.week), now),
                     }
                 } else {
                     AllowanceState::Remaining { secs: limit - used }
@@ -407,12 +487,13 @@ impl UsageLedger {
     /// Add `secs` of use to an item and advance its cycle.
     pub fn record(&mut self, id: ItemId, allowance: &Allowance, secs: u64, now: &Zoned) {
         let today = now.date();
+        let week = self.week;
         let entry = self.items.entry(id).or_default();
         match allowance {
             // Nothing to count against: no budget to use up.
             Allowance::None | Allowance::Unlimited => {}
             Allowance::Daily { period, .. } => {
-                let start = period.start(today);
+                let start = period.start(today, &week);
                 if entry.day != Some(start) {
                     *entry = ItemUsage {
                         day: Some(start),
@@ -783,6 +864,87 @@ mod tests {
             l.state(ItemId(2), &m, &at("2027-01-01T00:00")),
             AllowanceState::Remaining { secs: 60 }
         );
+    }
+
+    #[test]
+    fn first_day_of_the_week() {
+        let d = |m: i8, day: i8| jiff::civil::date(2026, m, day);
+        // 2026-12-07 is a Monday.
+        let sunday = WeekStart {
+            day: 6,
+            transition: None,
+        };
+        assert_eq!(sunday.week_of(d(12, 7)), d(12, 6));
+        assert_eq!(sunday.week_of(d(12, 6)), d(12, 6));
+        assert_eq!(sunday.week_of(d(12, 12)), d(12, 6));
+        assert_eq!(sunday.next_week(d(12, 12)), Some(d(12, 13)));
+        assert_eq!(WeekStart::default().week_of(d(12, 13)), d(12, 7));
+
+        // Moving Monday to Sunday on Saturday the 12th: the week from the
+        // 7th runs on to the first Sunday from its old end (the 14th), the
+        // 20th, so nothing renews on the 13th.
+        let moved = WeekStart::default().change_to(6, d(12, 12));
+        assert_eq!(
+            moved.transition,
+            Some(WeekTransition {
+                from: d(12, 7),
+                until: d(12, 20)
+            })
+        );
+        assert_eq!(moved.week_of(d(12, 13)), d(12, 7));
+        assert_eq!(moved.next_week(d(12, 13)), Some(d(12, 20)));
+        assert_eq!(moved.week_of(d(12, 20)), d(12, 20));
+        assert_eq!(moved.next_week(d(12, 20)), Some(d(12, 27)));
+        assert_eq!(moved.settled(d(12, 20)).transition, None);
+        // Monday to Tuesday: an eight-day week.
+        let tue = WeekStart::default().change_to(1, d(12, 9));
+        assert_eq!(
+            tue.transition.map(|t| (t.from, t.until)),
+            Some((d(12, 7), d(12, 15)))
+        );
+        // Changing again during it: never shorter than what runs now.
+        let back = tue.change_to(0, d(12, 10));
+        assert_eq!(
+            back.transition.map(|t| (t.from, t.until)),
+            Some((d(12, 7), d(12, 21)))
+        );
+
+        // The used time of the week is kept across the change.
+        let a = Allowance::Daily {
+            minutes: 60,
+            period: Period::Week,
+        };
+        let id = ItemId(1);
+        let mut l = UsageLedger::default();
+        l.record(id, &a, 3600, &at("2026-12-12T10:00"));
+        l.week = moved;
+        match l.state(id, &a, &at("2026-12-13T10:00")) {
+            AllowanceState::Exhausted { until: Some(t) } => {
+                assert_eq!(t.to_string(), "2026-12-20T00:00:00Z");
+            }
+            s => unreachable!("{s:?}"),
+        }
+        assert_eq!(
+            l.state(id, &a, &at("2026-12-20T00:00")),
+            AllowanceState::Remaining { secs: 3600 }
+        );
+        // Without the transition the 13th would have been a new week.
+        l.week = sunday;
+        assert_eq!(
+            l.state(id, &a, &at("2026-12-13T10:00")),
+            AllowanceState::Remaining { secs: 3600 }
+        );
+        // The setting itself.
+        let mut s = crate::item::Settings::default();
+        assert_eq!(s.week_start(), WeekStart::default());
+        let j = serde_json::to_value(&s).unwrap_or_default();
+        assert_eq!(j["week_starts_on"], 0);
+        assert!(j.get("week_transition").is_none());
+        s.week_starts_on = 6;
+        s.week_transition = moved.transition;
+        assert_eq!(s.week_start(), moved);
+        let old: crate::item::Settings = serde_json::from_str("{}").unwrap_or_default();
+        assert_eq!(old.week_starts_on, 0);
     }
 
     #[test]
