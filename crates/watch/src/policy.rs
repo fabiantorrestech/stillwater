@@ -105,7 +105,18 @@ impl Policy {
                 continue;
             }
             let base = item.id.0 * 10;
-            let redirect = json!({ "type": "redirect", "redirect": { "extensionPath": format!("{BLOCK_PAGE}?item={}", item.id.0) } });
+            // The page can't ask what blocked it (the address is gone), so
+            // the rule carries the block's name, reminders and breaks.
+            let mut query = format!("item={}&name={}", item.id.0, query_escape(&item.name));
+            for r in &item.reminders {
+                query.push_str("&r=");
+                query.push_str(&query_escape(r));
+            }
+            if let Some(b) = item.breaks {
+                query.push_str("&break=");
+                query.push_str(&b.minutes.to_string());
+            }
+            let redirect = json!({ "type": "redirect", "redirect": { "extensionPath": format!("{BLOCK_PAGE}?{query}") } });
             let allow_domains: Vec<&str> = item
                 .web
                 .allow
@@ -175,6 +186,22 @@ impl Policy {
     pub fn fail_closed(&self) -> bool {
         self.state.settings.extension_enforcement
     }
+}
+
+/// Percent-encode a query-string value.
+fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -248,6 +275,11 @@ mod tests {
         });
         let rules = p.dnr_rules();
         assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[0]["action"]["redirect"]["extensionPath"],
+            "/pages/block.html?item=1&name=b"
+        );
+        assert_eq!(query_escape("Adult & más"), "Adult%20%26%20m%C3%A1s");
         assert_eq!(
             rules[0]["condition"]["requestDomains"],
             json!(["reddit.com"])
