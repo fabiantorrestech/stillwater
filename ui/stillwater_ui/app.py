@@ -13,7 +13,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 try:
     gi.require_version("XApp", "1.0")
@@ -240,6 +240,7 @@ class MainWindow(Gtk.ApplicationWindow):
         outer.pack_start(body, True, True, 0)
         self.add(outer)
 
+        stack.add_titled(self._writer_page(), "writer", "Writer")
         stack.add_titled(self._blocks_page(), "blocks", "Blocks")
         stack.add_titled(self._focus_page(), "focus", "Focus")
         from .stats import StatsPage
@@ -251,6 +252,7 @@ class MainWindow(Gtk.ApplicationWindow):
         stack.add_titled(self._browsers_page(), "browsers", "Browsers")
         stack.add_titled(self._settings_page(), "settings", "Settings")
         self.show_all()
+        self._show_writer_nav(bool(model.load_prefs().get("writer_in_sidebar", True)))
         self.show_page("blocks")
         self.refresh(True)
         GLib.timeout_add_seconds(REFRESH_SECS, self.refresh)
@@ -286,6 +288,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         top = nav_list(
             (
+                ("writer", "accessories-text-editor-symbolic", "Writer"),
                 ("blocks", "action-unavailable-symbolic", "Blocks"),
                 ("focus", "alarm-symbolic", "Focus"),
                 ("stats", "utilities-system-monitor-symbolic", "Stats"),
@@ -307,7 +310,79 @@ class MainWindow(Gtk.ApplicationWindow):
         side.pack_start(top, True, True, 0)
         side.pack_end(bottom, False, False, 0)
         side.pack_end(Gtk.Separator(), False, False, 0)
+        # Writer's row is shown or hidden from Settings.
+        self.nav_rows["writer"][1].set_no_show_all(True)
         return side
+
+    def _show_writer_nav(self, on: bool) -> None:
+        row = self.nav_rows["writer"][1]
+        row.set_visible(on)
+        if on:
+            row.show_all()
+        self.focus_writer.set_visible(not on)
+        if not on:
+            self.focus_writer.show_all()
+        if not on and self.stack.get_visible_child_name() == "writer":
+            self.show_page("focus")
+
+    def _writer_page(self) -> Gtk.Widget:
+        from .writer import DOCS_DIR
+
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16)
+        scroll.add(box)
+        box.add(section("Writer"))
+        box.add(dim(
+            "Full-screen writing you can't leave until you reach a word, character or time goal. "
+            "Every website is blocked and other apps are minimised until then. A word or character "
+            "goal ends after its time limit at the latest."
+        ))
+        row = Gtk.Box(spacing=8)
+        start = Gtk.Button(label="Start writing…")
+        start.get_style_context().add_class("suggested-action")
+        start.connect("clicked", lambda _b: launch_writer())
+        row.add(start)
+        folder = Gtk.Button(label="Open the documents folder")
+        folder.connect("clicked", lambda _b: self._open_writer_folder(DOCS_DIR))
+        row.add(folder)
+        box.add(row)
+        box.add(section("Recent writing"))
+        self.writer_docs = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.writer_docs.get_style_context().add_class("frame")
+        box.add(self.writer_docs)
+        self._fill_writer_docs(DOCS_DIR)
+        return scroll
+
+    def _open_writer_folder(self, path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        Gio.AppInfo.launch_default_for_uri(path.as_uri(), None)
+
+    def _fill_writer_docs(self, path: Path) -> None:
+        for r in self.writer_docs.get_children():
+            r.destroy()
+        try:
+            docs = sorted(path.glob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)[:15]
+        except OSError:
+            docs = []
+        if not docs:
+            empty = dim("Nothing yet. What you write is saved here as plain text.")
+            empty.set_margin_top(10)
+            empty.set_margin_bottom(10)
+            empty.set_margin_start(10)
+            self.writer_docs.add(empty)
+        for d in docs:
+            r = Gtk.Box(spacing=8, margin=8)
+            r.add(Gtk.Label(label=d.stem, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            try:
+                words = len(d.read_text(errors="replace").split())
+            except OSError:
+                words = 0
+            r.add(dim(f"{words:,} words"))
+            b = Gtk.Button(label="Open")
+            b.connect("clicked", lambda _b, d=d: Gio.AppInfo.launch_default_for_uri(d.as_uri(), None))
+            r.add(b)
+            self.writer_docs.add(r)
+        self.writer_docs.show_all()
 
     def _nav_selected(self, lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is None or self._nav_busy:
@@ -325,6 +400,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self.stack.set_visible_child_name(name)
         if name == "stats":
             self.stats_page.load()
+        if name == "writer":
+            from .writer import DOCS_DIR
+
+            self._fill_writer_docs(DOCS_DIR)
 
     # pages -----------------------------------------------------------------
 
@@ -369,17 +448,28 @@ class MainWindow(Gtk.ApplicationWindow):
     def _focus_page(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16)
         box.add(section("What to block"))
-        self.f_template = Gtk.ComboBoxText()
-        self.f_template.append("custom", "These sites and apps:")
+        box.add(dim("Tick as many as you like; they are stacked into one session."))
+        self.f_lists: dict[int, Gtk.CheckButton] = {}
+        lists = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12, homogeneous=True)
         for i, t in enumerate(self.templates):
-            self.f_template.append(str(i), t["name"])
-        default = next((str(i) for i, t in enumerate(self.templates) if t["name"] == "Social media"), "custom")
-        self.f_template.set_active_id(default)
-        box.add(self.f_template)
-        self.f_targets = Gtk.Entry(placeholder_text="reddit.com, youtube.com, exe:steam …")
-        box.add(self.f_targets)
-        self.f_template.connect("changed", lambda c: self.f_targets.set_sensitive(c.get_active_id() == "custom"))
-        self.f_targets.set_sensitive(default == "custom")
+            label = f"{t['name']} (Monk mode: only its sites)" if t.get("focus") else t["name"]
+            cb = Gtk.CheckButton(label=label, active=t["name"] == "Social media")
+            cb.connect("toggled", lambda _w: self._focus_lists_changed())
+            self.f_lists[i] = cb
+            lists.add(cb)
+        box.add(lists)
+        self.f_rules_label = Gtk.Label(xalign=0)
+        self.f_rules_label.set_markup("<b>Your rules</b>")
+        box.add(self.f_rules_label)
+        self.f_rules_box = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12, homogeneous=True)
+        self.f_rules: dict[int, Gtk.CheckButton] = {}
+        box.add(self.f_rules_box)
+        row = Gtk.Box(spacing=8)
+        self.f_also = Gtk.Label(label="Also block:")
+        row.add(self.f_also)
+        self.f_targets = Gtk.Entry(placeholder_text="reddit.com, youtube.com, exe:steam …", hexpand=True)
+        row.add(self.f_targets)
+        box.add(row)
         self.f_lock = Gtk.CheckButton(label="Lock it until the session ends (no way to stop early)", active=True)
         box.add(self.f_lock)
         self.f_dnd = Gtk.CheckButton(label="Do Not Disturb while I focus (notifications are held back)", active=True)
@@ -432,13 +522,17 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(self.p_sounds)
         box.add(dim("Blocked while you focus, open during breaks. You get a notification at each change."))
 
-        box.add(section("Writer"))
+        # Writer lives here too when it is not in the sidebar.
+        self.focus_writer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.focus_writer.add(section("Writer"))
         row = Gtk.Box(spacing=8)
         row.add(dim("Full-screen writing you can't leave until you reach a word, character or time goal."))
         b = Gtk.Button(label="Open Stillwater Writer…")
         b.connect("clicked", lambda _b: launch_writer())
         row.pack_end(b, False, False, 0)
-        box.add(row)
+        self.focus_writer.add(row)
+        self.focus_writer.set_no_show_all(True)
+        box.add(self.focus_writer)
 
         box.add(section("Saved sessions"))
         row = Gtk.Box(spacing=8)
@@ -465,7 +559,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _session_form(self) -> dict[str, Any]:
         return {
-            "template": self.f_template.get_active_id() or "custom",
+            "lists": [self.templates[i]["name"] for i, cb in self.f_lists.items() if cb.get_active()],
+            "rules": [rid for rid, cb in self.f_rules.items() if cb.get_active()],
             "targets": self.f_targets.get_text(),
             "lock": self.f_lock.get_active(),
             "minutes": int(self.f_minutes.get_value()),
@@ -502,7 +597,14 @@ class MainWindow(Gtk.ApplicationWindow):
         s = next((s for s in model.load_prefs().get("saved_sessions", []) if s["name"] == name), None)
         if not s:
             return
-        self.f_template.set_active_id(s.get("template", "custom")) or self.f_template.set_active_id("custom")
+        lists = s.get("lists")
+        if lists is None:  # saved before lists could be stacked
+            tid = s.get("template", "custom")
+            lists = [self.templates[int(tid)]["name"]] if tid.isdigit() and int(tid) < len(self.templates) else []
+        for i, cb in self.f_lists.items():
+            cb.set_active(self.templates[i]["name"] in lists)
+        for rid, cb in self.f_rules.items():
+            cb.set_active(rid in s.get("rules", []))
         self.f_targets.set_text(s.get("targets", ""))
         self.f_lock.set_active(bool(s.get("lock", True)))
         self.f_minutes.set_value(s.get("minutes", 60))
@@ -565,6 +667,10 @@ class MainWindow(Gtk.ApplicationWindow):
         row.add(self.s_clock)
         box.add(row)
         box.add(dim("Used here, in the panel, on the block page, in notifications and by stillwaterctl."))
+        ws = Gtk.CheckButton(label="Show Writer in the sidebar", active=bool(model.load_prefs().get("writer_in_sidebar", True)))
+        ws.connect("toggled", lambda w: (model.save_prefs(writer_in_sidebar=w.get_active()), self._show_writer_nav(w.get_active())))
+        box.add(ws)
+        box.add(dim("Off: Writer is on the Focus page instead."))
         sw = Gtk.CheckButton(label="On-screen readout of allowance time used and left, and why you came in")
         sw.connect("toggled", self._setting_toggled, "usage_hud")
         self.s_widgets["usage_hud"] = sw
@@ -918,6 +1024,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 if (r := self.rows.get(v["item"]["id"])) is not None:
                     r.update(v)
         self._views = views
+        self._fill_focus_rules()
         if force or key != self._week_key:
             self._week_key = key
             self.week.set_items([v["item"] for v in views])
@@ -1391,19 +1498,65 @@ class MainWindow(Gtk.ApplicationWindow):
         targets = model.split_targets("\n".join(t["targets"]))
         self.edit_item(None, preset=model.new_item(t["name"], targets, focus=bool(t.get("focus"))) | {"id": 0})
 
+    def _focus_lists_changed(self) -> None:
+        # Monk mode (block everything except a list) can't be stacked with
+        # block lists: while one is ticked, the others are off.
+        monk = any(cb.get_active() for i, cb in self.f_lists.items() if self.templates[i].get("focus"))
+        for i, cb in self.f_lists.items():
+            if not self.templates[i].get("focus"):
+                cb.set_sensitive(not monk)
+        for cb in self.f_rules.values():
+            cb.set_sensitive(not monk)
+        self.f_also.set_text("Also allow:" if monk else "Also block:")
+
+    def _fill_focus_rules(self) -> None:
+        """The rules a focus session can borrow from (kept ticked across refreshes)."""
+        rules = model.stackable_rules(self._views)
+        ids = [r["id"] for r in rules]
+        if ids == list(self.f_rules):
+            for r in rules:
+                self.f_rules[r["id"]].set_label(r["name"])
+            return
+        ticked = {i for i, cb in self.f_rules.items() if cb.get_active()}
+        for c in self.f_rules_box.get_children():
+            c.destroy()
+        self.f_rules = {}
+        for r in rules:
+            cb = Gtk.CheckButton(label=r["name"], active=r["id"] in ticked)
+            self.f_rules[r["id"]] = cb
+            self.f_rules_box.add(cb)
+        self.f_rules_box.show_all()
+        self.f_rules_label.set_visible(bool(rules))
+        self._focus_lists_changed()
+
     def _session_targets(self) -> tuple[str, model.Targets, bool]:
-        tid = self.f_template.get_active_id()
-        if tid and tid != "custom":
-            t = self.templates[int(tid)]
-            return t["name"], model.split_targets("\n".join(t["targets"])), bool(t.get("focus"))
-        text = self.f_targets.get_text()
-        targets = model.split_targets(text)
-        return (", ".join(targets.web[:3]) or "Focus session"), targets, False
+        names: list[str] = []
+        parts: list[model.Targets] = []
+        monk = [i for i, cb in self.f_lists.items() if cb.get_active() and self.templates[i].get("focus")]
+        if monk:
+            for i in monk:
+                names.append(self.templates[i]["name"])
+                parts.append(model.split_targets("\n".join(self.templates[i]["targets"])))
+        else:
+            for i, cb in self.f_lists.items():
+                if cb.get_active():
+                    names.append(self.templates[i]["name"])
+                    parts.append(model.split_targets("\n".join(self.templates[i]["targets"])))
+            items = {v["item"]["id"]: v["item"] for v in self._views}
+            for rid, cb in self.f_rules.items():
+                if cb.get_active() and rid in items:
+                    names.append(items[rid]["name"])
+                    parts.append(model.rule_targets(items[rid]))
+        extra = model.split_targets(self.f_targets.get_text())
+        parts.append(extra)
+        if not names:
+            names = (extra.web + extra.apps)[:3]
+        return (" + ".join(names) or "Focus session"), model.combine_targets(parts), bool(monk)
 
     def start_session(self, kind: str) -> None:
         name, targets, focus = self._session_targets()
         if not any((targets.web, targets.apps, targets.keywords, targets.presets, targets.channels)) and not focus:
-            dialogs.message(self, "Nothing to block", "Pick a template or type some sites or apps.")
+            dialogs.message(self, "Nothing to block", "Tick a list or one of your rules, or type some sites or apps.")
             return
         try:
             if kind == "timer":

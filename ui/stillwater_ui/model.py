@@ -79,6 +79,31 @@ def join_targets(item: dict[str, Any], allowlist: bool = False) -> str:
     return "\n".join(lines)
 
 
+def combine_targets(parts: list[Targets]) -> Targets:
+    """Several lists stacked into one, each entry once, in order."""
+    out = Targets()
+    for t in parts:
+        for name in ("web", "apps", "keywords", "presets", "channels", "channels_allow"):
+            have = getattr(out, name)
+            have.extend(x for x in getattr(t, name) if x not in have)
+    return out
+
+
+def stackable_rules(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Your own rules whose sites and apps a focus session can borrow:
+    blockers you made, not Monk mode, Writer or one-off sessions."""
+    return [
+        v["item"]
+        for v in views
+        if v["item"].get("kind", "blocker") == "blocker" and not v["item"].get("writer") and not v["item"].get("ends_at")
+    ]
+
+
+def rule_targets(item: dict[str, Any]) -> Targets:
+    """The sites, apps and lists a rule blocks."""
+    return split_targets(join_targets(item))
+
+
 def exceptions_text(item: dict[str, Any]) -> str:
     """A blocker's exceptions (``web.allow``), one per line."""
     if item.get("kind") == "focus":
@@ -724,6 +749,7 @@ PREFS_DEFAULTS: dict[str, Any] = {
     "countdowns": True,  # countdowns in the on-screen readout
     "saved_sessions": [],
     "dnd_saved": None,  # the notification setting to restore after Do Not Disturb
+    "writer_in_sidebar": True,  # Writer as its own page in the sidebar
 }
 
 

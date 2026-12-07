@@ -362,3 +362,20 @@ def test_writer_session_ends_when_its_block_finishes():
 
 def test_allowed_status_without_a_budget():
     assert model.status_text({"type": "allowed"}, datetime.now(timezone.utc)) == "Allowed"
+
+
+def test_focus_session_stacks_lists_and_rules():
+    a = model.split_targets("reddit.com\nexe:steam")
+    b = model.split_targets("reddit.com\nkw:casino\npreset:social")
+    both = model.combine_targets([a, b])
+    assert both.web == ["reddit.com"]
+    assert both.apps == ["exe:steam"]
+    assert both.keywords == ["casino"]
+    assert both.presets == ["social"]
+    views = [
+        {"item": {"id": 1, "kind": "blocker", "name": "Mine"}},
+        {"item": {"id": 2, "kind": "focus", "name": "Monk"}},
+        {"item": {"id": 3, "kind": "blocker", "writer": True, "name": "W"}},
+        {"item": {"id": 4, "kind": "blocker", "ends_at": "2030-01-01T00:00:00Z", "name": "Quick"}},
+    ]
+    assert [r["id"] for r in model.stackable_rules(views)] == [1]
