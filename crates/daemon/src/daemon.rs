@@ -117,6 +117,13 @@ pub struct Daemon {
     warned: BTreeSet<ItemId>,
     /// Last status of Pomodoro items, to announce phase changes.
     cycle_status: BTreeMap<ItemId, bool>,
+    /// Downloaded blocklists.
+    lists: crate::lists::Lists,
+    /// Where presets are loaded from, lowest priority first. Empty: never
+    /// reloaded (tests).
+    preset_dirs: Vec<std::path::PathBuf>,
+    /// Bumped whenever presets are reloaded; sent to the watcher.
+    presets_rev: u64,
 }
 
 /// Daemon-side state of the watcher link.
@@ -220,7 +227,27 @@ impl Daemon {
             guard: crate::guard::BrowserGuard::default(),
             warned: BTreeSet::new(),
             cycle_status: BTreeMap::new(),
+            lists: crate::lists::Lists::disabled(),
+            preset_dirs: Vec::new(),
+            presets_rev: 0,
         })
+    }
+
+    /// Turn on list downloads; `dirs` are reloaded when a list changes.
+    pub fn set_lists(&mut self, lists: crate::lists::Lists, dirs: Vec<std::path::PathBuf>) {
+        self.lists = lists;
+        self.preset_dirs = dirs;
+    }
+
+    fn reload_presets(&mut self) {
+        if self.preset_dirs.is_empty() {
+            return;
+        }
+        self.presets = stillwater_sys::presets::load(&self.preset_dirs);
+        self.presets_rev = self.presets_rev.wrapping_add(1);
+        // Rebuild hosts entries and resend the policy.
+        self.state_rev = self.state_rev.wrapping_add(1);
+        info!(presets = self.presets.len(), "website lists reloaded");
     }
 
     pub fn owner_uid(&self) -> u32 {
@@ -274,6 +301,7 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per request
     fn dispatch(&mut self, req: Request, now: Timestamp) -> Res {
         match req {
             Request::Ping => Ok(Reply::Pong {
@@ -370,6 +398,16 @@ impl Daemon {
                 backup: self.export(now),
             }),
             Request::Import { backup, replace } => self.import(backup, replace, now),
+            Request::Lists => Ok(Reply::Lists {
+                lists: self.lists.info(&self.state.settings),
+            }),
+            Request::RefreshLists => {
+                if self.lists.dir().is_none() {
+                    return Err(bad("list downloads are off in this daemon"));
+                }
+                self.lists.refresh_all();
+                Ok(Reply::Done)
+            }
         }
     }
 
@@ -441,7 +479,9 @@ impl Daemon {
         let mut settings = backup.settings;
         // Keep the current settings lock unless there is none yet.
         if self.state.settings.protection_lock.is_some() || settings.protection_lock.is_none() {
-            settings.protection_lock.clone_from(&self.state.settings.protection_lock);
+            settings
+                .protection_lock
+                .clone_from(&self.state.settings.protection_lock);
         } else if let Some(Lock {
             kind: LockKind::Until { at },
             ..
@@ -608,12 +648,12 @@ impl Daemon {
     }
 
     fn check_presets(&self, item: &BlockItem) -> Result<(), (ErrorCode, String)> {
-        if let Some(p) = item
-            .web
-            .presets
-            .iter()
-            .find(|p| !self.presets.contains_key(*p))
-        {
+        if let Some(p) = item.web.presets.iter().find(|p| {
+            !self.presets.contains_key(*p)
+                && !crate::lists::sources(&self.state.settings)
+                    .iter()
+                    .any(|s| &s.preset == *p)
+        }) {
             let known: Vec<_> = self.presets.keys().cloned().collect();
             return Err(bad(format!(
                 "unknown preset {p:?}; available: {}",
@@ -812,6 +852,18 @@ impl Daemon {
         if new.friend_is_master && !self.friend.is_set() {
             return Err(bad("set a friend password first"));
         }
+        for l in &new.custom_lists {
+            l.validate().map_err(|e| bad(e.to_string()))?;
+        }
+        if new.custom_lists.len() > stillwater_core::item::MAX_CUSTOM_LISTS {
+            return Err(bad(format!(
+                "at most {} lists of your own",
+                stillwater_core::item::MAX_CUSTOM_LISTS
+            )));
+        }
+        if new.custom_lists != old.custom_lists {
+            self.lists.check_now = true;
+        }
         self.state.settings = new;
         info!(?change, "settings updated");
         self.persist()?;
@@ -918,6 +970,15 @@ impl Daemon {
         let now = self.now();
         let zoned = self.zoned(now);
         let eval = engine::evaluate(&self.state, &self.runtime.usage, &zoned);
+
+        // Website lists: start due downloads every 10 minutes (or at once
+        // after a change), pick up finished ones every second.
+        if self.lists.check_now || self.sysconf_ticks % 600 == 3 {
+            self.lists.check(&self.state.settings, now);
+        }
+        if self.lists.poll() {
+            self.reload_presets();
+        }
 
         self.sync_hosts(&eval);
 
@@ -1281,6 +1342,7 @@ impl Daemon {
             rev: self.state_rev,
             state: self.state.clone(),
             status: eval.status.clone(),
+            presets_rev: self.presets_rev,
         }));
         msgs.push(match &self.watch.display {
             Some(d) => ToWatch::Display {

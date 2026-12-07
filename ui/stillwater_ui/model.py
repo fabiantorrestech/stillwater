@@ -422,3 +422,23 @@ def load_templates(directory: Path) -> list[dict[str, Any]]:
         if isinstance(t, dict) and "name" in t and "targets" in t:
             out.append(t)
     return out
+
+
+def list_name(text: str) -> str:
+    """A custom list name from what the user typed: lowercase, dashes."""
+    out = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    return out[:40]
+
+
+def list_status(info: dict[str, Any]) -> str:
+    """One line about a downloaded list."""
+    if info.get("downloading"):
+        return "downloading…"
+    if info.get("updated_at"):
+        when = parse_time(info["updated_at"]).astimezone().strftime("%Y-%m-%d")
+        text = f"{info.get('entries', 0):,} entries, updated {when}"
+    else:
+        text = "not downloaded yet"
+    if info.get("error"):
+        text += f" — last try failed: {info['error']}"
+    return text

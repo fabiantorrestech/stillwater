@@ -501,6 +501,18 @@ class MainWindow(Gtk.ApplicationWindow):
         row.add(b)
         box.add(row)
 
+        box.add(section("Blocklists from the web"))
+        box.add(dim("Use these in a block as preset:NAME. preset:adult is the everyday adult list (about 100 big sites and adult words); "
+                    "preset:adult-mega is the complete, actively maintained list from StevenBlack/hosts. Every list is checked for updates weekly."))
+        self.lists_label = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        box.add(self.lists_label)
+        row = Gtk.Box(spacing=8)
+        for text, cb in (("Add a list…", self._add_list), ("Remove a list…", self._remove_list), ("Update now", self._refresh_lists)):
+            b = Gtk.Button(label=text)
+            b.connect("clicked", cb)
+            row.add(b)
+        box.add(row)
+
         box.add(section("Backup & restore"))
         box.add(dim("Saves every block and setting to a file (no passwords or keys). Restoring adds the blocks; locked blocks and locked settings are never loosened."))
         row = Gtk.Box(spacing=8)
@@ -666,6 +678,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self.if_key_label.set_text("An API key is stored." if st.get("vision_key_set") else "No API key stored.")
         self.s_friend.set_text("A friend password is set." if st.get("friend_password_set") else "No friend password yet.")
         self.s_lock_label.set_text(model.lock_text(s.get("protection_lock")) if s.get("protection_lock") else "Settings are not locked.")
+        try:
+            lists = self.client.lists()
+        except DaemonError:
+            lists = []
+        self.lists_label.set_text("\n".join(f"• preset:{i['preset']} — {model.list_status(i)}" for i in lists) or "No lists.")
         if s == self._settings_cache and not force:
             return
         self._settings_cache = s
@@ -739,6 +756,49 @@ class MainWindow(Gtk.ApplicationWindow):
             self._apply_setting(key, w.get_active_id())
         elif isinstance(w, Gtk.SpinButton):
             self._apply_setting(key, int(w.get_value()))
+
+    def _add_list(self, _b: Gtk.Button) -> None:
+        got = dialogs.ask_list(self)
+        if not got or self._settings_cache is None:
+            return
+        name, url = got
+        s = dict(self._settings_cache)
+        s["custom_lists"] = [l for l in s.get("custom_lists", []) if l["name"] != name] + [{"name": name, "url": url}]
+        if dialogs.with_unlock(self, self.client, PROTECTION, lambda: self.client.update_settings(s)):
+            dialogs.message(self, "List added", f"Downloading it now. Use it in a block as preset:custom-{name}.")
+        self._settings_cache = None
+        self.refresh(True)
+
+    def _remove_list(self, _b: Gtk.Button) -> None:
+        own = (self._settings_cache or {}).get("custom_lists", [])
+        if not own:
+            dialogs.message(self, "No lists of your own", "Only lists you added can be removed.")
+            return
+        d = Gtk.Dialog(title="Remove a list", transient_for=self, modal=True)
+        d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Remove", Gtk.ResponseType.OK)
+        combo = Gtk.ComboBoxText(margin=12)
+        for l in own:
+            combo.append(l["name"], f"custom-{l['name']}  ({l['url']})")
+        combo.set_active(0)
+        d.get_content_area().add(combo)
+        d.show_all()
+        name = combo.get_active_id() if d.run() == Gtk.ResponseType.OK else None
+        d.destroy()
+        if not name:
+            return
+        s = dict(self._settings_cache or {})
+        s["custom_lists"] = [l for l in own if l["name"] != name]
+        dialogs.with_unlock(self, self.client, PROTECTION, lambda: self.client.update_settings(s))
+        self._settings_cache = None
+        self.refresh(True)
+
+    def _refresh_lists(self, _b: Gtk.Button) -> None:
+        try:
+            self.client.refresh_lists()
+        except DaemonError as e:
+            dialogs.error(self, e)
+        self._settings_cache = None
+        self.refresh(True)
 
     def _export_backup(self, _b: Gtk.Button) -> None:
         try:
@@ -871,7 +931,12 @@ class MainWindow(Gtk.ApplicationWindow):
     # creating ----------------------------------------------------------------
 
     def edit_item(self, item: dict[str, Any] | None, preset: dict[str, Any] | None = None) -> None:
-        ed = dialogs.ItemEditor(self, item or preset, self.presets)
+        names = set(self.presets)
+        try:
+            names |= {i["preset"] for i in self.client.lists()}
+        except DaemonError:
+            pass
+        ed = dialogs.ItemEditor(self, item or preset, sorted(names))
         while ed.run() == Gtk.ResponseType.OK:
             try:
                 new = ed.result()

@@ -6,5 +6,6 @@ pub mod fsutil;
 pub mod hosts;
 pub mod net;
 pub mod notify;
+pub mod presets;
 pub mod procs;
 pub mod sysconf;

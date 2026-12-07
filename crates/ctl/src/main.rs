@@ -80,6 +80,10 @@ enum Cmd {
         #[arg(long, value_parser = ["auto", "close", "minimize"])]
         apps: Option<String>,
     },
+    /// Website lists downloaded from the web: the complete adult list and
+    /// your own (use them as `preset:NAME`).
+    #[command(subcommand)]
+    Lists(ListsCmd),
     /// Save all settings and blocks to a file (or stdout). No secrets.
     Export {
         file: Option<std::path::PathBuf>,
@@ -213,6 +217,26 @@ enum FriendCmd {
         length: u16,
     },
     Status,
+}
+
+fn get_settings(c: &mut Client) -> Result<stillwater_core::item::Settings> {
+    let Reply::Settings { settings } = c.call(&Request::GetSettings)? else {
+        bail!("unexpected reply")
+    };
+    Ok(settings)
+}
+
+#[derive(Debug, Subcommand)]
+enum ListsCmd {
+    /// Show every list, its size and when it was last updated.
+    Show,
+    /// Add a list of your own (domains or hosts-file format, https only).
+    /// Use it in a block as `preset:custom-NAME`.
+    Add { name: String, url: String },
+    /// Remove one of your lists (needs the settings lock open).
+    Remove { name: String },
+    /// Download every list again now.
+    Refresh,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1109,6 +1133,65 @@ fn run() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&settings.image_filter)?);
         }
+        Cmd::Lists(cmd) => match cmd {
+            ListsCmd::Show => {
+                let Reply::Lists { lists } = c.call(&Request::Lists)? else {
+                    bail!("unexpected reply")
+                };
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&lists)?);
+                }
+                for l in lists {
+                    if cli.json {
+                        break;
+                    }
+                    let state = if l.downloading {
+                        "downloading…".to_owned()
+                    } else if let Some(t) = l.updated_at {
+                        format!(
+                            "{} entries, updated {}",
+                            l.entries,
+                            t.strftime("%Y-%m-%d %H:%M UTC")
+                        )
+                    } else {
+                        "not downloaded yet".to_owned()
+                    };
+                    println!("preset:{} — {state}", l.preset);
+                    println!("    {}", l.url);
+                    if let Some(e) = l.error {
+                        println!("    last attempt failed: {e}");
+                    }
+                }
+            }
+            ListsCmd::Add { name, url } => {
+                let mut s = get_settings(&mut c)?;
+                let l = stillwater_core::item::CustomList { name, url };
+                let preset = l.preset();
+                s.custom_lists.retain(|o| o.name != l.name);
+                s.custom_lists.insert(l);
+                c.call(&Request::UpdateSettings { settings: s })?;
+                if !cli.json {
+                    println!(
+                        "Added. Downloading now; use it as preset:{preset} (see `stillwaterctl lists show`)."
+                    );
+                }
+            }
+            ListsCmd::Remove { name } => {
+                let mut s = get_settings(&mut c)?;
+                let before = s.custom_lists.len();
+                s.custom_lists.retain(|o| o.name != name);
+                if s.custom_lists.len() == before {
+                    bail!("no list called {name:?}");
+                }
+                c.call(&Request::UpdateSettings { settings: s })?;
+            }
+            ListsCmd::Refresh => {
+                c.call(&Request::RefreshLists)?;
+                if !cli.json {
+                    println!("Downloading every list again.");
+                }
+            }
+        },
         Cmd::Export { file } => {
             let Reply::Backup { backup } = c.call(&Request::Export)? else {
                 bail!("unexpected reply")

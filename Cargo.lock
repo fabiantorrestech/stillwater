@@ -2019,6 +2019,7 @@ dependencies = [
  "serde_json",
  "stillwater-core",
  "stillwater-proto",
+ "stillwater-sys",
  "tokio",
  "tokio-tungstenite",
  "tracing",

@@ -11,14 +11,19 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V1 | Backup, export and import of settings and blocks | Cold Turkey, DigitalZen |
 | V1 | Exceptions for normal blocks in the editor; app picker (installed / running); export a block's list | Cold Turkey, DigitalZen |
 | V1 | Per-block action: redirect or overlay for sites, close or minimise for apps | DigitalZen |
+| V1.5 | Adult lists in two strengths (everyday `preset:adult`, complete `preset:adult-mega` from StevenBlack/hosts, refreshed weekly) and your own web blocklists (`preset:custom-NAME`) | Cold Turkey, DigitalZen |
 | V2 | Locks: restart lock, your-own-password lock, schedule lock, "no unlocking during active hours" | Cold Turkey, DigitalZen |
 | V2 | Pause friction: daily pause limit and a delay before a pause starts | DigitalZen |
 | V2 | Autostart: at sign-in / wake, once at a set time, daily at a time on chosen days | Cold Turkey 4.6 |
-| V3 | Allowance periods (day, week, month, rolling) and break types: delay, typed code, sessions per day, earned reward | Cold Turkey 4.6 |
+| V3 | Allowances in minutes or hours per day, week or month (and rolling); break types: delay, typed code, sessions per day, earned reward | Cold Turkey 4.6 |
+| V3 | Gentle prompts: optional pop-up on a blocked site that asks your intent (after an optional wait), then lets you in for a chosen time | Curbox |
+| V4 | Usage HUD: transparent, click-through on-screen readout of time used / left and your stated intent; hold a hotkey to drag it | Curbox |
+| V4 | Do Not Disturb settings: silence notifications during focus sessions and chosen blocks | DigitalZen |
 | V4 | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |
 | V4 | Optional on-screen countdown widget | DigitalZen |
 | V5 | Usage statistics (time per site and app, charts, export, retention) | Cold Turkey |
 | V6 | YouTube channel allowlist; hide YouTube comments / chat / sidebar; Reddit NSFW blocking | DigitalZen, Cold Turkey |
+| V6 | AI image blur on or off per block (e.g. only with the adult block) | — |
 | V6 | Monk mode for apps (allow only chosen apps) | Cold Turkey Micromanager, DigitalZen |
 | V7 | Block tamper tools while locked; protection levels; unsupported / extra-profile browser detection; browser allowlist | Cold Turkey, DigitalZen |
 | V8 | Device blocks ("Frozen Turkey"): lock screen, log out or shut down for a set time | Cold Turkey |

@@ -115,6 +115,12 @@ class Client:
     def import_backup(self, backup: dict[str, Any], replace: bool = False) -> dict[str, Any]:
         return self.call({"op": "import", "backup": backup, "replace": replace})
 
+    def lists(self) -> list[dict[str, Any]]:
+        return self.call({"op": "lists"})["lists"]
+
+    def refresh_lists(self) -> None:
+        self.call({"op": "refresh_lists"})
+
 
 def item_target(item_id: int) -> dict[str, Any]:
     return {"type": "item", "id": item_id}

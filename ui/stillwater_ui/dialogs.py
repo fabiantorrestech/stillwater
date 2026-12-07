@@ -61,6 +61,37 @@ def ask_secret(parent: Gtk.Window | None, title: str, prompt: str) -> str | None
 # ------------------------------------------------------------------ durations
 
 
+def ask_list(parent: Gtk.Window | None) -> tuple[str, str] | None:
+    """Name and https address for a blocklist of the user's own."""
+    d = Gtk.Dialog(title="Add a blocklist", transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Add", Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    g = Gtk.Grid(column_spacing=8, row_spacing=8, margin=12)
+    name = Gtk.Entry(placeholder_text="e.g. my-adult-list", activates_default=True)
+    url = Gtk.Entry(placeholder_text="https://…/hosts", activates_default=True, width_chars=50)
+    g.attach(Gtk.Label(label="Name", xalign=1), 0, 0, 1, 1)
+    g.attach(name, 1, 0, 1, 1)
+    g.attach(Gtk.Label(label="Address", xalign=1), 0, 1, 1, 1)
+    g.attach(url, 1, 1, 1, 1)
+    hint = Gtk.Label(
+        label="A plain list of domains or a hosts file (0.0.0.0 example.com), from an https:// address. "
+        "Stillwater downloads it now and keeps it up to date every week. Lines starting with kw: are keywords.",
+        xalign=0, wrap=True, max_width_chars=60,
+    )
+    hint.get_style_context().add_class("dim-label")
+    g.attach(hint, 0, 2, 2, 1)
+    d.get_content_area().add(g)
+    d.show_all()
+    out = None
+    if d.run() == Gtk.ResponseType.OK:
+        n = model.list_name(name.get_text())
+        u = url.get_text().strip()
+        if n and u:
+            out = (n, u)
+    d.destroy()
+    return out
+
+
 class DurationPicker(Gtk.Box):
     """Ready-made lengths (10 minutes … 1 day) plus a custom amount."""
 

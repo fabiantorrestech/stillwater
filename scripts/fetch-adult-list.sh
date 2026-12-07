@@ -1,16 +1,19 @@
 #!/bin/sh
-# Download the adult-content domain list used by `preset:adult`.
+# Download the complete adult-content list used by `preset:adult-mega`.
+# stillwaterd keeps it up to date by itself (weekly, into
+# /var/lib/stillwater-lists); this gives install.sh a first copy.
 # Source: StevenBlack/hosts "porn-only" alternate (MIT licence; see its README for
 # upstream list licences). Run by install.sh; safe to re-run to update.
 set -eu
-out="${1:-data/presets/adult.txt}"
+out="${1:-data/presets/adult-mega.txt}"
 url="https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 curl -fsSL --max-time 120 "$url" -o "$tmp"
 # Keep only "0.0.0.0 domain" lines, strip the address and comments.
 {
-  echo "# Adult content — generated $(date -u +%Y-%m-%d) from $url"
+  echo "# Adult content (complete) — generated $(date -u +%Y-%m-%d) from $url"
+  echo "include:adult"
   awk '$1 == "0.0.0.0" && $2 != "0.0.0.0" { print $2 }' "$tmp" | sort -u
 } > "$out.tmp"
 lines=$(wc -l < "$out.tmp")

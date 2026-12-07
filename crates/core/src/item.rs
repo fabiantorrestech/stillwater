@@ -252,6 +252,54 @@ pub struct Settings {
     /// tightens or loosens anything).
     #[serde(default)]
     pub clock_24h: bool,
+    /// Your own blocklists, downloaded and kept up to date by the daemon.
+    /// Each is used as `preset:custom-NAME`.
+    #[serde(default)]
+    pub custom_lists: BTreeSet<CustomList>,
+}
+
+/// A blocklist from the web (plain domains or hosts-file format).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CustomList {
+    /// Short name: lowercase letters, digits and dashes.
+    pub name: String,
+    /// `https://` address of the list.
+    pub url: String,
+}
+
+/// Most custom lists one can add.
+pub const MAX_CUSTOM_LISTS: usize = 20;
+
+impl CustomList {
+    /// The preset name items use for this list.
+    pub fn preset(&self) -> String {
+        format!("custom-{}", self.name)
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        let ok_name = !self.name.is_empty()
+            && self.name.len() <= 40
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !ok_name {
+            return Err(PolicyError::Item(format!(
+                "list name {:?}: use 1–40 lowercase letters, digits or dashes",
+                self.name
+            )));
+        }
+        let ok_url = self.url.starts_with("https://")
+            && self.url.len() <= 2000
+            && !self.url.chars().any(char::is_whitespace);
+        if !ok_url {
+            return Err(PolicyError::Item(format!(
+                "list {}: the address must start with https://",
+                self.name
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Settings {
@@ -339,6 +387,7 @@ impl Default for Settings {
             packs: BTreeSet::new(),
             image_filter: ImageFilter::default(),
             clock_24h: false,
+            custom_lists: BTreeSet::new(),
         }
     }
 }
@@ -354,7 +403,8 @@ pub struct State {
     pub settings: Settings,
 }
 
-pub const STATE_VERSION: u32 = 1;
+/// 2: `preset:adult` became a short list; the big one is `adult-mega`.
+pub const STATE_VERSION: u32 = 2;
 
 impl Default for State {
     fn default() -> Self {
@@ -368,6 +418,20 @@ impl Default for State {
 }
 
 impl State {
+    /// Bring an older state document up to [`STATE_VERSION`] without
+    /// loosening anything.
+    pub fn migrate(&mut self) {
+        if self.version < 2 {
+            // v1's `adult` was the large list; keep those blocks as strict.
+            for i in &mut self.items {
+                if i.web.presets.remove("adult") {
+                    i.web.presets.insert("adult-mega".into());
+                }
+            }
+        }
+        self.version = STATE_VERSION;
+    }
+
     pub fn alloc_id(&mut self) -> ItemId {
         let id = ItemId(self.next_id);
         self.next_id += 1;
@@ -380,5 +444,54 @@ impl State {
 
     pub fn item_mut(&mut self, id: ItemId) -> Option<&mut BlockItem> {
         self.items.iter_mut().find(|i| i.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_adult_preset_becomes_mega() {
+        let mut s = State {
+            version: 1,
+            ..State::default()
+        };
+        let mut i = BlockItem::new(ItemId(1), "a");
+        i.web.presets.insert("adult".into());
+        s.items.push(i);
+        s.migrate();
+        assert_eq!(s.version, STATE_VERSION);
+        assert!(s.items[0].web.presets.contains("adult-mega"));
+        assert!(!s.items[0].web.presets.contains("adult"));
+        s.items[0].web.presets.insert("adult".into());
+        s.migrate(); // already current: untouched
+        assert!(s.items[0].web.presets.contains("adult"));
+    }
+
+    #[test]
+    fn custom_list_rules() {
+        let ok = CustomList {
+            name: "my-list2".into(),
+            url: "https://example.com/hosts".into(),
+        };
+        assert!(ok.validate().is_ok());
+        assert_eq!(ok.preset(), "custom-my-list2");
+        assert!(
+            CustomList {
+                name: "Bad Name".into(),
+                ..ok.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CustomList {
+                url: "http://example.com".into(),
+                ..ok
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

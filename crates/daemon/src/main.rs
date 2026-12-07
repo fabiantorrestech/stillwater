@@ -3,6 +3,7 @@
 mod browsers;
 mod daemon;
 mod guard;
+mod lists;
 mod nuclear;
 mod secrets;
 mod server;
@@ -11,13 +12,12 @@ mod store;
 mod sysconfig;
 mod watchlink;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use stillwater_core::engine::{Preset, PresetLibrary};
 use stillwater_sys::clock::SystemClock;
 use stillwater_sys::fsutil::ensure_dir;
 use stillwater_sys::hosts::HostsFile;
@@ -41,6 +41,12 @@ struct Args {
     run_dir: PathBuf,
     #[arg(long, default_value = "/usr/local/share/stillwater")]
     data_dir: PathBuf,
+    /// Downloaded website lists (readable by the watcher).
+    #[arg(long, default_value = "/var/lib/stillwater-lists")]
+    lists_dir: PathBuf,
+    /// Never download website lists.
+    #[arg(long)]
+    no_downloads: bool,
     #[arg(long, default_value = "/etc/hosts")]
     hosts: PathBuf,
     /// System user the watcher runs as.
@@ -79,28 +85,6 @@ fn init_logging(stderr: bool) {
     }
 }
 
-fn load_presets(dir: &Path) -> PresetLibrary {
-    let mut lib = PresetLibrary::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return lib;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("txt") {
-            continue;
-        }
-        if let (Some(name), Ok(text)) = (
-            p.file_stem().and_then(|s| s.to_str()),
-            std::fs::read_to_string(&p),
-        ) {
-            let preset = Preset::from_lines(&text);
-            info!(name, domains = preset.domains.len(), "preset loaded");
-            lib.insert(name.to_owned(), preset);
-        }
-    }
-    lib
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     init_logging(args.stderr);
@@ -124,7 +108,14 @@ async fn run(args: Args) -> Result<()> {
     let store = Store {
         dir: args.state_dir.clone(),
     };
-    let presets = load_presets(&args.data_dir.join("presets"));
+    let preset_dirs = vec![args.data_dir.join("presets"), args.lists_dir.clone()];
+    if !args.no_downloads {
+        ensure_dir(&args.lists_dir, 0o755).context("lists dir")?;
+    }
+    let presets = stillwater_sys::presets::load(&preset_dirs);
+    for (name, p) in &presets {
+        info!(name, entries = p.len(), "preset loaded");
+    }
     let backends = Backends {
         hosts: Box::new(HostsFile {
             path: args.hosts.clone(),
@@ -137,6 +128,12 @@ async fn run(args: Args) -> Result<()> {
     };
     let mut daemon = Daemon::new(store, presets, args.owner_uid, backends)
         .context("loading state (refusing to start rather than lift blocks)")?;
+    if !args.no_downloads {
+        daemon.set_lists(
+            crate::lists::Lists::new(Some(args.lists_dir.clone()), crate::lists::curl_fetcher()),
+            preset_dirs,
+        );
+    }
 
     // The watcher runs as the `stillwater` system user.
     let watcher_uid = nix::unistd::User::from_name(&args.watcher_user)

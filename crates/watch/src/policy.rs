@@ -14,6 +14,7 @@ pub struct Policy {
     pub eval: Evaluation,
     pub presets: PresetLibrary,
     pub have_snapshot: bool,
+    pub presets_rev: u64,
     /// Doom-scroll packs by id (`data/packs/*.json`).
     pub packs: std::collections::BTreeMap<String, Value>,
 }
@@ -167,6 +168,7 @@ mod tests {
             rev: 1,
             state: s,
             status,
+            presets_rev: 0,
         });
         let rules = p.dnr_rules();
         assert_eq!(rules.len(), 3);

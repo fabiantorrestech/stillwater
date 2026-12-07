@@ -6,7 +6,9 @@ The enforcement runs as a root service. While a block is locked, the account you
 
 ## What it does
 
-- **Websites:** domains, wildcards (`*.example.com`), path prefixes (`youtube.com/shorts`), regular expressions (`re:…`), keywords in the address or title (`kw:casino`), YouTube channels (`yt:@handle`) and preset lists (`preset:social`, `preset:adult` with about 77,000 domains, and others).
+- **Websites:** domains, wildcards (`*.example.com`), path prefixes (`youtube.com/shorts`), regular expressions (`re:…`), keywords in the address or title (`kw:casino`), YouTube channels (`yt:@handle`) and preset lists (`preset:social`, `preset:gambling` and others).
+- **Adult content, two strengths:** `preset:adult` is the everyday list (about 100 of the biggest adult sites plus adult words in addresses, searches and titles); `preset:adult-mega` is everything in [StevenBlack/hosts' porn list](https://github.com/StevenBlack/hosts/blob/master/alternates/porn/readme.md) (tens of thousands of domains), downloaded by the daemon and refreshed weekly, plus the everyday list.
+- **Your own blocklists:** add any https list of domains or hosts file (`stillwaterctl lists add NAME URL`, or Settings → Blocklists from the web) and use it as `preset:custom-NAME`. It is kept up to date weekly; removing one needs the settings lock open.
   - Blocks hold through the hosts file even with no browser extension.
   - The extension adds path, keyword and title rules, and shows a block page.
 - **Monk mode:** blocks every website except the ones you list.

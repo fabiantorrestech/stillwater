@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Parser;
 use stillwater_core::apps::{AppPattern, ProcInfo};
-use stillwater_core::engine::{self, PageVerdict, Preset, PresetLibrary};
+use stillwater_core::engine::{self, PageVerdict, PresetLibrary};
 use stillwater_core::item::{AppAction, ItemId};
 use stillwater_proto::ext::WS_PORT;
 use stillwater_proto::watch::{ExtensionReport, FromWatch, ToWatch, WATCH_SOCKET};
@@ -37,6 +37,9 @@ struct Args {
     port: u16,
     #[arg(long, default_value = "/usr/local/share/stillwater")]
     data_dir: PathBuf,
+    /// Website lists the daemon downloads.
+    #[arg(long, default_value = "/var/lib/stillwater-lists")]
+    lists_dir: PathBuf,
     #[arg(long, default_value = stillwater_proto::vision::VISION_SOCKET)]
     vision_socket: PathBuf,
     #[arg(long)]
@@ -86,23 +89,8 @@ fn proc_info(pid: i32) -> Option<ProcInfo> {
     })
 }
 
-fn load_presets(dir: &Path) -> PresetLibrary {
-    let mut lib = PresetLibrary::new();
-    for e in std::fs::read_dir(dir.join("presets"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let p = e.path();
-        if let (Some("txt"), Some(name), Ok(text)) = (
-            p.extension().and_then(|x| x.to_str()),
-            p.file_stem().and_then(|s| s.to_str()),
-            std::fs::read_to_string(&p),
-        ) {
-            lib.insert(name.to_owned(), Preset::from_lines(&text));
-        }
-    }
-    lib
+fn load_presets(data_dir: &Path, lists_dir: &Path) -> PresetLibrary {
+    stillwater_sys::presets::load(&[data_dir.join("presets"), lists_dir.to_owned()])
 }
 
 fn load_packs(dir: &Path) -> std::collections::BTreeMap<String, serde_json::Value> {
@@ -158,7 +146,7 @@ fn main() -> Result<()> {
 
 async fn run(args: Args) -> Result<()> {
     let policy: SharedPolicy = Arc::new(Mutex::new(Policy {
-        presets: load_presets(&args.data_dir),
+        presets: load_presets(&args.data_dir, &args.lists_dir),
         packs: load_packs(&args.data_dir),
         ..Policy::default()
     }));
@@ -210,7 +198,14 @@ async fn run(args: Args) -> Result<()> {
                             let new = &s.state.settings.image_filter;
                             if c == new { false } else { *c = new.clone(); true }
                         });
-                        if let Ok(mut p) = policy.lock() { p.apply(s); }
+                        if let Ok(mut p) = policy.lock() {
+                            if p.have_snapshot && s.presets_rev != p.presets_rev {
+                                p.presets = load_presets(&args.data_dir, &args.lists_dir);
+                                info!("website lists reloaded");
+                            }
+                            p.presets_rev = s.presets_rev;
+                            p.apply(s);
+                        }
                         ws::push_policy(&hub, &policy);
                     }
                     ToWatch::Display { display, .. } => { let _ = xcmd_tx.send(XCmd::SetDisplay(Some(display))); }

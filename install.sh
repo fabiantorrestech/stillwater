@@ -2,7 +2,7 @@
 # Install or upgrade Stillwater. Build first as your normal user:
 #     cargo build --release
 # then run:
-#     sudo ./install.sh            (add --update-lists to refresh the adult list)
+#     sudo ./install.sh            (add --update-lists to refresh the complete adult list)
 set -eu
 
 die() { echo "install: $*" >&2; exit 1; }
@@ -96,9 +96,9 @@ if [ ! -s "$SHARE/models/nsfw/model.onnx" ]; then
 fi
 install -d -m 755 "$SHARE/packs"
 install -m 644 data/packs/*.json "$SHARE/packs/"
-if [ "$UPDATE_LISTS" -eq 1 ] || [ ! -s "$SHARE/presets/adult.txt" ]; then
-  if ! sh scripts/fetch-adult-list.sh "$SHARE/presets/adult.txt"; then
-    echo "install: warning: could not download the adult list; preset:adult will be unavailable" >&2
+if [ "$UPDATE_LISTS" -eq 1 ] || [ ! -s "$SHARE/presets/adult-mega.txt" ]; then
+  if ! sh scripts/fetch-adult-list.sh "$SHARE/presets/adult-mega.txt"; then
+    echo "install: note: could not download the complete adult list now; stillwaterd will fetch it once online" >&2
   fi
 fi
 install -m 644 README.md "$PREFIX/share/doc/stillwater/README.md" 2>/dev/null || true

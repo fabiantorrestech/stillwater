@@ -22,7 +22,7 @@ systemctl disable --now stillwater-vision.service stillwater-watch.service still
 [ -x /usr/local/sbin/stillwaterd ] && /usr/local/sbin/stillwaterd --owner-uid 0 --remove-system-config --stderr || true
 systemctl disable --now stillwater-failsafe.timer 2>/dev/null || true
 rm -f /etc/systemd/system/stillwater-failsafe.service /etc/systemd/system/stillwater-failsafe.timer
-rm -rf /var/lib/stillwater-gate
+rm -rf /var/lib/stillwater-gate /var/lib/stillwater-lists
 rm -f /etc/systemd/system/stillwaterd.service /etc/systemd/system/stillwater-watch.service /etc/systemd/system/stillwater-vision.service
 systemctl daemon-reload
 

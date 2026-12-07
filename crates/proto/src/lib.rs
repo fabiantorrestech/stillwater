@@ -24,6 +24,19 @@ pub struct Backup {
     pub items: Vec<BlockItem>,
 }
 
+/// A downloaded blocklist (`preset:adult-mega`, `preset:custom-NAME`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListInfo {
+    pub preset: String,
+    pub url: String,
+    /// Shipped with Stillwater (not one of the user's own lists).
+    pub builtin: bool,
+    pub entries: usize,
+    pub updated_at: Option<Timestamp>,
+    pub error: Option<String>,
+    pub downloading: bool,
+}
+
 pub const BACKUP_FORMAT: &str = "stillwater-backup";
 pub const BACKUP_VERSION: u32 = 1;
 
@@ -134,6 +147,10 @@ pub enum Request {
         #[serde(default)]
         replace: bool,
     },
+    /// Downloaded blocklists and their state.
+    Lists,
+    /// Download every list again now.
+    RefreshLists,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +230,9 @@ pub enum Reply {
     },
     Backup {
         backup: Backup,
+    },
+    Lists {
+        lists: Vec<ListInfo>,
     },
     Imported {
         created: Vec<ItemId>,
@@ -317,6 +337,9 @@ pub mod watch {
         pub rev: u64,
         pub state: State,
         pub status: BTreeMap<ItemId, ItemStatus>,
+        /// Bumped when website lists change on disk: reload them.
+        #[serde(default)]
+        pub presets_rev: u64,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

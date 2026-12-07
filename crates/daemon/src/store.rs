@@ -49,13 +49,14 @@ impl Store {
     /// dropped) and the daemon refuses to start, because starting empty
     /// would silently lift every block.
     pub fn load_state(&self) -> io::Result<State> {
-        let s: State = load_json(&self.state_path())?;
+        let mut s: State = load_json(&self.state_path())?;
         if s.version > STATE_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("state.json version {} is newer than this daemon", s.version),
             ));
         }
+        s.migrate();
         Ok(s)
     }
 

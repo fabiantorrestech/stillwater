@@ -207,6 +207,8 @@ pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
         .join(flag(old.safe_search, new.safe_search))
         .join(flag(old.family_dns, new.family_dns))
         .join(grow_set(&old.packs, &new.packs))
+        // Removing or changing a list's address could weaken blocks using it.
+        .join(grow_set(&old.custom_lists, &new.custom_lists))
         .join(image_filter_change(&old.image_filter, &new.image_filter))
         .join(warn)
 }

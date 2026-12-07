@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 stillwater-core.workspace = true
 stillwater-proto.workspace = true
+stillwater-sys.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 futures-util = "0.3"

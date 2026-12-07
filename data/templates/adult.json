@@ -1,11 +1,8 @@
 {
   "name": "Adult content",
-  "description": "A large adult-site list (≈77,000 domains), plus keywords.",
+  "description": "About 100 of the biggest adult sites plus common adult words. Light and fast.",
   "targets": [
-    "preset:adult",
-    "kw:porn",
-    "kw:xxx",
-    "kw:nsfw"
+    "preset:adult"
   ],
   "focus": false
 }

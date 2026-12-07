@@ -1,0 +1,8 @@
+{
+  "name": "Adult content (complete)",
+  "description": "Every adult site in the StevenBlack/hosts list (tens of thousands, updated weekly), plus the everyday list and its words.",
+  "targets": [
+    "preset:adult-mega"
+  ],
+  "focus": false
+}

@@ -19,6 +19,10 @@ pub struct Preset {
     pub domains: HashSet<String>,
     /// Anything more complex than a plain domain.
     pub patterns: Vec<WebPattern>,
+    /// `kw:` lines: words matched in the address and title.
+    pub keywords: Vec<String>,
+    /// `include:` lines: other presets merged in by [`resolve_includes`].
+    pub includes: Vec<String>,
 }
 
 impl Preset {
@@ -29,6 +33,16 @@ impl Preset {
             // Accept hosts-file format ("0.0.0.0 example.com") as well.
             let entry = line.split_whitespace().last().unwrap_or("");
             if entry.is_empty() || entry == "0.0.0.0" || entry == "localhost" {
+                continue;
+            }
+            if let Some(k) = entry.strip_prefix("kw:") {
+                if k.chars().count() >= crate::web::MIN_KEYWORD_LEN {
+                    p.keywords.push(k.to_lowercase());
+                }
+                continue;
+            }
+            if let Some(name) = entry.strip_prefix("include:") {
+                p.includes.push(name.to_owned());
                 continue;
             }
             if let Ok(pat) = WebPattern::parse(entry) {
@@ -56,6 +70,41 @@ impl Preset {
             }
         }
         self.patterns.iter().any(|p| p.matches(page))
+            || self.keywords.iter().any(|k| keyword_matches(k, page))
+    }
+
+    /// Entries in total (for display).
+    pub fn len(&self) -> usize {
+        self.domains.len() + self.patterns.len() + self.keywords.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Merge `include:` presets into the presets that name them (one level:
+/// an included preset's own includes are not followed).
+pub fn resolve_includes(lib: &mut PresetLibrary) {
+    let names: Vec<String> = lib.keys().cloned().collect();
+    for name in names {
+        let includes = lib
+            .get(&name)
+            .map(|p| p.includes.clone())
+            .unwrap_or_default();
+        for inc in includes {
+            if inc == name {
+                continue;
+            }
+            let Some(other) = lib.get(&inc).cloned() else {
+                continue;
+            };
+            if let Some(p) = lib.get_mut(&name) {
+                p.domains.extend(other.domains);
+                p.patterns.extend(other.patterns);
+                p.keywords.extend(other.keywords);
+            }
+        }
     }
 }
 
@@ -373,6 +422,30 @@ mod tests {
         let mut s = State::default();
         s.items.push(item);
         s
+    }
+
+    #[test]
+    fn presets_with_keywords_and_includes() {
+        let mut lib = PresetLibrary::new();
+        lib.insert(
+            "small".into(),
+            Preset::from_lines("# x\nexample-adult.com\nkw:porn\nkw:xx\n"),
+        );
+        lib.insert(
+            "big".into(),
+            Preset::from_lines("0.0.0.0 other-adult.net\ninclude:small\n"),
+        );
+        resolve_includes(&mut lib);
+        let small = &lib["small"];
+        assert_eq!(small.keywords, vec!["porn".to_owned()]);
+        assert!(small.matches(&page("https://www.example-adult.com/x")));
+        assert!(small.matches(&page("https://search.example/?q=free+porn")));
+        assert!(!small.matches(&page("https://docs.rs/")));
+        let big = &lib["big"];
+        assert!(big.matches(&page("https://other-adult.net/")));
+        assert!(big.matches(&page("https://example-adult.com/")));
+        assert!(big.matches(&page("https://x.example/porn")));
+        assert_eq!(big.len(), 3);
     }
 
     #[test]

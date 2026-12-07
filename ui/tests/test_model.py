@@ -76,6 +76,12 @@ class Display(unittest.TestCase):
         self.assertEqual(model.exceptions_text({"web": {"allow": ["a.com", "b.com"]}}), "a.com\nb.com")
         self.assertEqual(model.exceptions_text({"kind": "focus", "web": {"allow": ["a.com"]}}), "")
 
+    def test_lists(self):
+        self.assertEqual(model.list_name("  My Adult List! "), "my-adult-list")
+        self.assertEqual(model.list_status({"downloading": True}), "downloading…")
+        self.assertIn("not downloaded yet", model.list_status({"error": "boom"}))
+        self.assertIn("1,500 entries", model.list_status({"entries": 1500, "updated_at": "2026-12-06T10:00:00Z"}))
+
     def test_lock_durations(self):
         self.assertEqual(model.duration_minutes("10m"), 10)
         self.assertEqual(model.duration_minutes("1d"), 1440)
