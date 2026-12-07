@@ -192,9 +192,11 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         (_, AppAction::Close) | (AppAction::Minimize, AppAction::Auto) => Change::Tighten,
         _ => Change::Loosen,
     };
-    // A prompt adds friction in front of an allowance; on an item that
-    // blocks the whole time it does nothing (the stricter rule wins). The
-    // allowance change itself is judged separately.
+    // A prompt adds friction in front of an allowance (a time allowance or
+    // an unlimited one, so unlimited with a prompt is stricter than
+    // without); on an item that blocks the whole time it does nothing (the
+    // stricter rule wins). The allowance change itself is judged
+    // separately, with unlimited the loosest of all.
     let had_time = old.allowance != crate::allowance::Allowance::None;
     let has_time = new.allowance != crate::allowance::Allowance::None;
     let prompt = match (
@@ -501,6 +503,101 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_allowance_strictness() {
+        use crate::allowance::Period;
+        let now = Timestamp::UNIX_EPOCH;
+        let prompt = crate::item::Prompt {
+            wait_secs: 30,
+            ask_intent: true,
+            max_minutes: 15,
+            per_day: 3,
+            cooldown_secs: 600,
+        };
+        let with = |a: Allowance, p: Option<crate::item::Prompt>| {
+            let mut i = BlockItem::new(ItemId(1), "a");
+            i.web.block.insert(wp("youtube.com"));
+            i.allowance = a;
+            i.prompt = p;
+            i
+        };
+        let unlimited = with(Allowance::Unlimited, None);
+        let unlimited_p = with(Allowance::Unlimited, Some(prompt.clone()));
+        let times = [
+            Allowance::None,
+            Allowance::Daily {
+                minutes: 1440,
+                period: Period::Day,
+            },
+            Allowance::Daily {
+                minutes: 60,
+                period: Period::Week,
+            },
+            Allowance::Rotate {
+                allowed_minutes: 50,
+                blocked_minutes: 10,
+            },
+            Allowance::Rolling {
+                minutes: 30,
+                hours: 3,
+            },
+        ];
+        for a in times {
+            for p in [None, Some(prompt.clone())] {
+                let other = with(a.clone(), p.clone());
+                // Anything to unlimited is refused while locked.
+                assert_eq!(
+                    classify_item_update(&other, &unlimited, now),
+                    Change::Loosen,
+                    "{a:?} {p:?} -> unlimited"
+                );
+                assert_eq!(
+                    classify_item_update(&other, &unlimited_p, now),
+                    Change::Loosen,
+                    "{a:?} {p:?} -> unlimited + prompt"
+                );
+                // Unlimited to a time allowance or none tightens.
+                assert_eq!(
+                    classify_item_update(&unlimited, &other, now),
+                    Change::Tighten,
+                    "unlimited -> {a:?} {p:?}"
+                );
+            }
+            // Keeping the same prompt (or dropping it for a full block).
+            assert_eq!(
+                classify_item_update(&unlimited_p, &with(a.clone(), Some(prompt.clone())), now),
+                Change::Tighten,
+                "unlimited + prompt -> {a:?} + prompt"
+            );
+        }
+        assert_eq!(
+            classify_item_update(&unlimited_p, &with(Allowance::None, None), now),
+            Change::Tighten
+        );
+        // A prompt in front of unlimited is stricter than none.
+        assert_eq!(
+            classify_item_update(&unlimited, &unlimited_p, now),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&unlimited_p, &unlimited, now),
+            Change::Loosen
+        );
+        // A looser prompt loosens, a stricter one tightens.
+        let mut looser = unlimited_p.clone();
+        if let Some(p) = looser.prompt.as_mut() {
+            p.per_day = 0;
+        }
+        assert_eq!(
+            classify_item_update(&unlimited_p, &looser, now),
+            Change::Loosen
+        );
+        assert_eq!(
+            classify_item_update(&looser, &unlimited_p, now),
+            Change::Tighten
+        );
+    }
+
+    #[test]
     fn block_actions() {
         use crate::item::{AppAction, WebAction};
         let now = Timestamp::UNIX_EPOCH;
@@ -627,11 +724,12 @@ mod tests {
             any::<bool>(),
             any::<bool>(),
             0u8..4,
-            0u8..3,
+            0u8..4,
+            any::<bool>(),
             any::<bool>(),
         )
             .prop_map(
-                |(block, allow, kw, apps, enabled, focus, sched, allowance, ends)| {
+                |(block, allow, kw, apps, enabled, focus, sched, allowance, ends, prompt)| {
                     let pats: Vec<WebPattern> = DOMAINS.iter().map(|d| wp(d)).collect();
                     let apps_pool: Vec<AppPattern> = APPS
                         .iter()
@@ -665,11 +763,21 @@ mod tests {
                             minutes: 5,
                             period: crate::allowance::Period::Day,
                         },
-                        _ => Allowance::Daily {
+                        2 => Allowance::Daily {
                             minutes: 30,
                             period: crate::allowance::Period::Day,
                         },
+                        _ => Allowance::Unlimited,
                     };
+                    if prompt {
+                        i.prompt = Some(crate::item::Prompt {
+                            wait_secs: 30,
+                            ask_intent: true,
+                            max_minutes: 15,
+                            per_day: 3,
+                            cooldown_secs: 0,
+                        });
+                    }
                     if ends {
                         i.ends_at = now().checked_add(jiff::SignedDuration::from_hours(48)).ok();
                     }

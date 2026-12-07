@@ -676,7 +676,8 @@ pub mod ext {
         pub wait_secs: u32,
         pub ask_intent: bool,
         pub max_minutes: u32,
-        /// Allowance left, if the item has one.
+        /// Allowance left, if the item has a time allowance (`None` for
+        /// an unlimited one).
         pub remaining_secs: Option<u64>,
         pub sessions_left: Option<u32>,
         /// Shortest intent accepted, in characters.
