@@ -374,6 +374,8 @@ def run_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any]
     except DaemonError as e:
         error(parent, e)
         return False
+    if info.get("kind") == "steps":
+        return _unlock_steps(parent, client, target, info)
     if info.get("kind") == "code":
         return _type_code(parent, client, target, info["code"])
     needs = info.get("needs", {})
@@ -415,6 +417,93 @@ def run_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any]
         return False
     message(parent, "This lock cannot be opened now", str(needs))
     return False
+
+
+_STEP_NAMES = {
+    "code": "Type the code",
+    "cooldown": "Cooldown",
+    "friend": "Friend password",
+    "password": "Lock password",
+    "until": "Not before a set time",
+    "restart": "Restart the computer",
+    "outside_schedule": "Outside the rule's schedule",
+}
+
+
+def _unlock_steps(parent: Gtk.Window | None, client: Client, target: dict[str, Any], info: dict[str, Any]) -> bool:
+    """A combined lock: every step at once. Answers you give count for
+    10 minutes, so you can come back for the ones that take time."""
+    now = datetime.now(timezone.utc)
+    if info.get("open"):
+        return True
+    if info.get("held"):
+        message(parent, "Not while it is in force", "This lock stays closed while the rule is in force. Try again after it ends.")
+        return False
+    d = Gtk.Dialog(title="Open the lock", transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Unlock", Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    if parent is None:
+        d.set_keep_above(True)
+    box = d.get_content_area()
+    box.set_spacing(10)
+    box.set_border_width(14)
+    box.add(Gtk.Label(label="This lock opens when every step below is done. Answers you give count for 10 minutes.",
+                      xalign=0, wrap=True, max_width_chars=60))
+    entries: list[tuple[str, Gtk.Entry]] = []
+    for st in info.get("steps", []):
+        t = st["type"]
+        head = Gtk.Label(xalign=0)
+        done = " ✓" if st.get("done") else ""
+        head.set_markup(f"<b>{GLib.markup_escape_text(_STEP_NAMES.get(t, t))}</b>{done}")
+        box.add(head)
+        until = model.fmt_clock(model.parse_time(st["until"]), now) if st.get("until") else None
+        if st.get("done"):
+            box.add(Gtk.Label(label=f"Done{f' (counts until {until})' if until and t not in ('cooldown',) else ''}.", xalign=0))
+            continue
+        need = st.get("needs")
+        if t == "code" and st.get("code"):
+            shown = Gtk.Label(selectable=False, wrap=True, max_width_chars=48, xalign=0)
+            code = st["code"]
+            grouped = " ".join(code[i : i + 4] for i in range(0, len(code), 4))
+            shown.set_markup(f"<span font_family='monospace' size='large'>{GLib.markup_escape_text(grouped)}</span>")
+            box.add(shown)
+            e = Gtk.Entry(width_chars=50, placeholder_text="Type it exactly; paste is off")
+            e.connect("paste-clipboard", lambda w: w.stop_emission_by_name("paste-clipboard"))
+            e.connect("drag-data-received", lambda w, *a: w.stop_emission_by_name("drag-data-received"))
+            box.add(e)
+            entries.append(("code", e))
+        elif t in ("friend", "password") and need == "proof":
+            e = Gtk.Entry(visibility=False, width_chars=40, activates_default=True,
+                          placeholder_text="The person who holds it types it" if t == "friend" else "The lock's password")
+            box.add(e)
+            entries.append((t, e))
+        elif need == "wait" and until:
+            box.add(Gtk.Label(label=f"Waiting until {until}. Come back then.", xalign=0))
+        elif need == "restart":
+            box.add(Gtk.Label(label="Needs a restart since the lock closed.", xalign=0))
+        elif need == "outside_schedule":
+            box.add(Gtk.Label(label="Only once the rule's schedule is over.", xalign=0))
+        elif until:
+            box.add(Gtk.Label(label=f"Not before {until}.", xalign=0))
+    d.show_all()
+    opened = False
+    if d.run() == Gtk.ResponseType.OK:
+        proofs = []
+        for t, e in entries:
+            text = e.get_text().replace(" ", "") if t == "code" else e.get_text()
+            if not text:
+                continue
+            proofs.append({"type": t, "code": text} if t == "code" else {"type": t, "password": text})
+        try:
+            r = client.unlock_steps(target, proofs)
+            opened = bool(r.get("open"))
+            if not opened:
+                left = [_STEP_NAMES.get(st["type"], st["type"]) for st in r.get("steps", []) if not st.get("done")]
+                message(d, "Not open yet", "Still to do: " + ", ".join(left) + ". What you've done counts for 10 minutes.")
+        except DaemonError as e:
+            error(d, e)
+    d.destroy()
+    return opened
 
 
 def _type_code(parent: Gtk.Window | None, client: Client, target: dict[str, Any], code: str) -> bool:
@@ -1427,38 +1516,35 @@ class ItemEditor(Gtk.Dialog):
         g.attach(abox, 1, row, 1, 1)
         row += 1
 
-        # Lock
+        # Lock: one kind or several together (all must be done to open it).
         lock = (item or {}).get("lock")
-        kind = lock["kind"]["type"] if lock else "none"
-        self.lock = Gtk.ComboBoxText()
-        for k, t in (
-            ("none", "No lock"),
-            ("code", "Random code to type"),
-            ("cooldown", "Cooldown (wait before unlocking)"),
-            ("friend", "Friend password"),
-            ("password", "A password of your own"),
-            ("restart", "Restart the computer to unlock"),
-            ("outside_schedule", "Only unlocks outside its schedule"),
-        ):
-            self.lock.append(k, t)
-        if kind == "until":
-            self.lock.append("until", model.lock_text(lock))
-        self.lock.set_active_id(kind)
+        self._old_lock = lock
+        have = {k["type"]: k for k in model.lock_kinds(lock)}
+        self._until_kind = have.get("until")  # set by focus sessions; kept as is
+        self.lock_checks: dict[str, Gtk.CheckButton] = {}
+        lbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        if self._until_kind:
+            lbox.add(Gtk.Label(label=model.lock_text({"kinds": [self._until_kind]}) + " (kept)", xalign=0))
         self.code_len = Gtk.SpinButton.new_with_range(8, 512, 8)
-        self.code_len.set_value(lock["kind"].get("length", 32) if lock and kind == "code" else 32)
+        self.code_len.set_value(have["code"].get("length", 32) if "code" in have else 32)
         self.wait = Gtk.SpinButton.new_with_range(1, 1440, 5)
-        self.wait.set_value(lock["kind"]["wait_secs"] // 60 if lock and kind == "cooldown" else 30)
-        lbox = Gtk.Box(spacing=6)
-        lbox.add(self.lock)
-        self.code_box = Gtk.Box(spacing=6)
-        self.code_box.add(self.code_len)
-        self.code_box.add(Gtk.Label(label="characters"))
-        self.wait_box = Gtk.Box(spacing=6)
-        self.wait_box.add(self.wait)
-        self.wait_box.add(Gtk.Label(label="minutes"))
-        lbox.add(self.code_box)
-        lbox.add(self.wait_box)
-        self.lock.connect("changed", lambda _w: self._lock_changed())
+        self.wait.set_value(int(have["cooldown"]["wait_secs"]) // 60 if "cooldown" in have else 30)
+        extras = {
+            "code": (self.code_len, Gtk.Label(label="characters")),
+            "cooldown": (self.wait, Gtk.Label(label="minutes")),
+        }
+        for kid, text in model.LOCK_KINDS:
+            r = Gtk.Box(spacing=6)
+            cb = Gtk.CheckButton(label=text, active=kid in have)
+            cb.connect("toggled", lambda _w: self._lock_changed())
+            self.lock_checks[kid] = cb
+            r.add(cb)
+            for w in extras.get(kid, ()):
+                r.add(w)
+            lbox.add(r)
+        lnote = Gtk.Label(label="Tick one, or several together: then every one of them is needed to open it.", xalign=0, wrap=True, max_width_chars=60)
+        lnote.get_style_context().add_class("dim-label")
+        lbox.add(lnote)
         gap()
         g.attach(label("Lock"), 0, row, 1, 1)
         g.attach(lbox, 1, row, 1, 1)
@@ -1555,11 +1641,11 @@ class ItemEditor(Gtk.Dialog):
         fc.destroy()
 
     def _lock_changed(self) -> None:
-        k = self.lock.get_active_id()
-        self.code_box.set_visible(k == "code")
-        self.wait_box.set_visible(k == "cooldown")
+        on = {k for k, cb in self.lock_checks.items() if cb.get_active()}
+        self.code_len.set_sensitive("code" in on)
+        self.wait.set_sensitive("cooldown" in on)
         if hasattr(self, "lock_hold"):
-            self.lock_hold.set_sensitive(k not in ("none", "outside_schedule", "until"))
+            self.lock_hold.set_sensitive(bool(on - {"outside_schedule"}) or bool(self._until_kind))
 
     def _import(self, _b: Gtk.Button) -> None:
         fc = Gtk.FileChooserNative.new("Import a blocklist", self, Gtk.FileChooserAction.OPEN, "Import", "Cancel")
@@ -1627,29 +1713,39 @@ class ItemEditor(Gtk.Dialog):
             model.check_prompt(new["prompt"])
         else:
             new.pop("prompt", None)
-        k = self.lock.get_active_id() or "none"
-        old = (self.item or {}).get("lock")
-        if k == "until" and old:
-            new["lock"] = old
-        elif k == "password" and old and old["kind"]["type"] == "password":
-            new["lock"] = dict(old, hold_while_active=self.lock_hold.get_active())
-        elif k == "password":
-            pw = ask_new_password(self)
-            if not pw:
-                raise ValueError("no lock password was set")
-            lk = model.lock_kind("password", password=pw)
-            lk["hold_while_active"] = self.lock_hold.get_active()
+        kinds: list[dict[str, Any]] = []
+        if self._until_kind:
+            kinds.append(self._until_kind)
+        old_kinds = {k["type"]: k for k in model.lock_kinds(self._old_lock)}
+        for kid, cb in self.lock_checks.items():
+            if not cb.get_active():
+                continue
+            if kid == "password":
+                if "password" in old_kinds:
+                    kinds.append(old_kinds["password"])  # the daemon keeps its password
+                    continue
+                pw = ask_new_password(self)
+                if not pw:
+                    raise ValueError("no lock password was set")
+                kinds.append({"type": "password", "new_password": pw})
+            elif kid == "code":
+                kinds.append({"type": "code", "length": int(self.code_len.get_value())})
+            elif kid == "cooldown":
+                k = {"type": "cooldown", "wait_secs": int(self.wait.get_value()) * 60}
+                old_c = old_kinds.get("cooldown")
+                k["relock_secs"] = old_c.get("relock_secs", 3600) if old_c else 3600
+                kinds.append(k)
+            else:
+                kinds.append({"type": kid})
+        if kinds:
+            lk: dict[str, Any] = {"kinds": kinds}
+            only_schedule = {k["type"] for k in kinds} == {"outside_schedule"}
+            lk["hold_while_active"] = self.lock_hold.get_active() and not only_schedule
+            if self._old_lock and model.lock_kinds(self._old_lock) == kinds and "state" in self._old_lock:
+                lk["state"] = self._old_lock["state"]
             new["lock"] = lk
         else:
-            lk = model.lock_kind(k, length=int(self.code_len.get_value()), wait_minutes=int(self.wait.get_value()))
-            if old and lk and old["kind"] == lk["kind"]:
-                lk = dict(old)
-            if lk is not None:
-                lk["hold_while_active"] = self.lock_hold.get_active() and k != "outside_schedule"
-            if lk is None:
-                new.pop("lock", None)
-            else:
-                new["lock"] = lk
+            new.pop("lock", None)
         new["reminders"] = [r.strip() for r in self.reminders.get_text().split(";") if r.strip()]
         if self.dnd.get_active():
             new["dnd"] = True

@@ -602,29 +602,44 @@ def _day_span(days: list[str]) -> str:
     return " ".join(d.title() for d in days)
 
 
-def lock_text(lock: dict[str, Any] | None) -> str:
+LOCK_KINDS: list[tuple[str, str]] = [
+    ("code", "Random code to type"),
+    ("cooldown", "Cooldown (wait before unlocking)"),
+    ("friend", "Friend password"),
+    ("password", "A password of your own"),
+    ("restart", "Restart the computer to unlock"),
+    ("outside_schedule", "Only unlocks outside its schedule"),
+]
+
+
+def lock_kinds(lock: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The kinds a lock combines (older locks have a single `kind`)."""
     if not lock:
-        return "No lock"
-    k = lock["kind"]
+        return []
+    return list(lock.get("kinds") or ([lock["kind"]] if lock.get("kind") else []))
+
+
+def _kind_text(k: dict[str, Any]) -> str:
     t = k["type"]
-    hold = ", never while in force" if lock.get("hold_while_active") else ""
     if t == "code":
-        return f"Random code ({k['length']} characters){hold}"
+        return f"random code ({k.get('length', 32)} characters)"
     if t == "cooldown":
-        return f"Cooldown ({fmt_minutes(k['wait_secs'] // 60)} wait){hold}"
+        return f"cooldown ({fmt_minutes(int(k['wait_secs']) // 60)} wait)"
     if t == "until":
-        return f"Locked until {fmt_clock(parse_time(k['at']), datetime.now(timezone.utc))}"
-    if t == "friend":
-        text = "Friend password"
-    elif t == "restart":
-        text = "Restart the computer"
-    elif t == "outside_schedule":
-        text = "Only outside its schedule"
-    elif t == "password":
-        text = "Your password"
-    else:
-        text = t
-    return text + (", never while in force" if lock.get("hold_while_active") else "")
+        return f"locked until {fmt_clock(parse_time(k['at']), datetime.now(timezone.utc))}"
+    return {"friend": "friend password", "restart": "restart the computer", "outside_schedule": "only outside its schedule",
+            "password": "your password"}.get(t, t)
+
+
+def lock_text(lock: dict[str, Any] | None) -> str:
+    kinds = lock_kinds(lock)
+    if not kinds:
+        return "No lock"
+    text = " + ".join(_kind_text(k) for k in kinds)
+    text = text[0].upper() + text[1:]
+    if len(kinds) > 1:
+        text = "All of: " + text[0].lower() + text[1:]
+    return text + (", never while in force" if lock and lock.get("hold_while_active") else "")
 
 
 def cycle_text(cycle: dict[str, Any] | None) -> str | None:

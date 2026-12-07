@@ -9,6 +9,7 @@ a sandbox daemon.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -58,8 +59,12 @@ def test_editor_keeps_every_setting(rule, clock_24h, monkeypatch):
         e.destroy()
     for key, want in item.items():
         have = out.get(key)
-        if key == "lock" and have and not have.get("hold_while_active"):
-            have = {k: v for k, v in have.items() if k != "hold_while_active"}  # the default
+        if key == "lock":
+            # Single-kind locks may be written as `kind` or `kinds`.
+            def norm(lock):
+                return (sorted(model.lock_kinds(lock), key=lambda k: k["type"]), bool((lock or {}).get("hold_while_active")))
+
+            want, have = norm(want), norm(have)
         if key == "autostart":
             want, have = sorted(want, key=repr), sorted(have or [], key=repr)  # order doesn't matter
         assert have == want, f"{key} changed: {want!r} -> {have!r}"
@@ -118,5 +123,7 @@ def test_daemon_accepts_and_keeps_every_rule(rule, sandbox):
             want, have = sorted(want), sorted(have or [])
         assert have == want, f"{key}: sent {want!r}, kept {have!r}"
     if "lock" in rule:
-        assert got["lock"]["kind"]["type"] == rule["lock"]["kind"]["type"]
-        assert "new_password" not in got["lock"]["kind"], "a lock password must never be stored or sent back"
+        from stillwater_ui import model
+
+        assert [k["type"] for k in model.lock_kinds(got["lock"])] == [k["type"] for k in model.lock_kinds(rule["lock"])]
+        assert "new_password" not in json.dumps(got["lock"]), "a lock password must never be stored or sent back"

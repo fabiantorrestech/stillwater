@@ -73,11 +73,18 @@ class Client:
     def pause(self, item_id: int, minutes: int) -> None:
         self.call({"op": "pause", "id": item_id, "minutes": minutes})
 
-    def request_unlock(self, target: dict[str, Any]) -> dict[str, Any]:
-        return self.call({"op": "request_unlock", "target": target})
+    def request_unlock(self, target: dict[str, Any], steps: bool = False) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "request_unlock", "target": target}
+        if steps:
+            req["steps"] = True
+        return self.call(req)
 
     def unlock(self, target: dict[str, Any], proof: dict[str, Any]) -> None:
         self.call({"op": "unlock", "target": target, "proof": proof})
+
+    def unlock_steps(self, target: dict[str, Any], proofs: list[dict[str, Any]]) -> dict[str, Any]:
+        """Give several proofs at once (a combined lock); the steps reply."""
+        return self.call({"op": "unlock", "target": target, "proofs": proofs})
 
     def relock(self, target: dict[str, Any]) -> None:
         self.call({"op": "relock", "target": target})

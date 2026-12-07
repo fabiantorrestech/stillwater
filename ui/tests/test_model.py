@@ -409,3 +409,10 @@ def test_week_view_uses_dates():
     assert (2, 540, 600) not in got  # Wednesday is a day off
     assert (3, 780, 840) in got and (3, 540, 600) not in got  # Thursday has its own time
     assert (0, 540, 600) in got
+
+
+def test_lock_text_for_combined_locks():
+    assert model.lock_text(None) == "No lock"
+    assert model.lock_text({"kind": {"type": "friend"}}) == "Friend password"
+    combo = {"kinds": [{"type": "friend"}, {"type": "cooldown", "wait_secs": 1800}, {"type": "code", "length": 64}], "hold_while_active": True}
+    assert model.lock_text(combo) == "All of: friend password + cooldown (30m wait) + random code (64 characters), never while in force"
