@@ -79,14 +79,88 @@ fn proc_info(pid: i32) -> Option<ProcInfo> {
         let rest = scope.strip_prefix("app-flatpak-")?.strip_suffix(".scope")?;
         rest.rsplit_once('-').map(|(id, _)| id.to_owned())
     });
+    // argv[0] is readable for other users' processes (exe is not).
+    let argv0 = std::fs::read(dir.join("cmdline")).ok().and_then(|b| {
+        let first = b.split(|c| *c == 0).next()?;
+        (!first.is_empty()).then(|| String::from_utf8_lossy(first).into_owned())
+    });
     Some(ProcInfo {
         pid,
         uid: 0,
         comm,
         exe: None,
-        argv0: None,
+        argv0,
         flatpak_id,
     })
+}
+
+/// Whether a window class is a terminal emulator.
+fn is_terminal(class: &str) -> bool {
+    let c = class.to_lowercase();
+    c.contains("term")
+        || [
+            "konsole",
+            "kitty",
+            "alacritty",
+            "tilix",
+            "urxvt",
+            "foot",
+            "guake",
+            "tilda",
+            "ptyxis",
+            "kgx",
+            "console",
+            "ghostty",
+            "wezterm",
+            "terminator",
+            "terminology",
+            "yakuake",
+        ]
+        .iter()
+        .any(|t| c.contains(t))
+}
+
+/// Programs running in the foreground of a terminal window's tabs: the
+/// descendants of its process that lead their terminal's foreground job.
+fn terminal_programs(window_pid: i32) -> Vec<ProcInfo> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return vec![];
+    };
+    // pid -> (ppid, pgrp, tpgid)
+    let mut table: std::collections::HashMap<i32, (i32, i32, i32)> =
+        std::collections::HashMap::new();
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // Fields after "(comm) ": state ppid pgrp session tty_nr tpgid
+        let Some(rest) = stat.rsplit_once(") ").map(|(_, r)| r) else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let num = |i: usize| f.get(i).and_then(|v| v.parse::<i32>().ok());
+        if let (Some(ppid), Some(pgrp), Some(tpgid)) = (num(1), num(2), num(5)) {
+            table.insert(pid, (ppid, pgrp, tpgid));
+        }
+    }
+    let descends = |mut pid: i32| {
+        for _ in 0..64 {
+            match table.get(&pid) {
+                Some((ppid, _, _)) if *ppid == window_pid => return true,
+                Some((ppid, _, _)) if *ppid > 1 => pid = *ppid,
+                _ => return false,
+            }
+        }
+        false
+    };
+    table
+        .iter()
+        .filter(|(pid, (_, pgrp, tpgid))| pgrp == tpgid && **pid != window_pid && descends(**pid))
+        .filter_map(|(pid, _)| proc_info(*pid))
+        .collect()
 }
 
 fn load_presets(data_dir: &Path, lists_dir: &Path) -> PresetLibrary {
@@ -385,6 +459,21 @@ fn second(
             proc_.as_ref(),
             &active.info,
         ));
+        // A terminal in front: the programs running in it count too (a
+        // rule on exe:claude counts while Claude Code is in front).
+        if is_terminal(&active.info.class)
+            && let Some(pid) = active.info.pid
+        {
+            for prog in terminal_programs(pid) {
+                for id in
+                    engine::counting_items_for_app(&p.state, &p.eval, Some(&prog), &active.info)
+                {
+                    if !counted.contains(&id) {
+                        counted.push(id);
+                    }
+                }
+            }
+        }
     }
     (counted, closes, minimizes)
 }
@@ -405,4 +494,27 @@ fn extension_reports(hub: &SharedHub) -> Vec<ExtensionReport> {
             seconds_since_seen: c.last_seen.elapsed().as_secs(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_classes() {
+        for c in [
+            "Gnome-terminal",
+            "kitty",
+            "Alacritty",
+            "konsole",
+            "XTerm",
+            "org.wezfurlong.wezterm",
+            "Xfce4-terminal",
+        ] {
+            assert!(is_terminal(c), "{c}");
+        }
+        for c in ["Brave-browser", "code", "Slack"] {
+            assert!(!is_terminal(c), "{c}");
+        }
+    }
 }

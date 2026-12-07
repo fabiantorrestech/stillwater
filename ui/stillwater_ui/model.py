@@ -194,7 +194,7 @@ def split_lines(text: str) -> list[str]:
 _NOISE = re.compile(
     r"^(bash|sh|zsh|fish|sudo|ssh|ssh-agent|systemd.*|dbus.*|at-spi.*|gvfs.*|xdg-.*|pipewire.*|wireplumber|pulseaudio|"
     r"cinnamon.*|csd-.*|nemo-desktop|mintUpdate|mintreport.*|applet\.py|python3?|ibus.*|gnome-keyring.*|"
-    r"evolution-.*|goa-.*|polkit.*|xapp.*|Xorg|xbrlapi|bwrap|flatpak.*|stillwater.*|claude|node|cat|sleep|tail|less|"
+    r"evolution-.*|goa-.*|polkit.*|xapp.*|Xorg|xbrlapi|bwrap|flatpak.*|stillwater.*|node|cat|sleep|tail|less|"
     r"speech-dispatch.*|sd_.*|blueman-.*|nm-applet|redshift.*|\(.*\))$"
 )
 

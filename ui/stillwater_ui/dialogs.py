@@ -1605,6 +1605,7 @@ class ItemEditor(Gtk.Dialog):
             "• yt+:@channel — only these YouTube channels\n"
             "• preset:NAME — a ready-made list: " + ", ".join(presets or ["social"]) + "\n"
             "• exe:steam — a program (by name)\n"
+            "• exe:claude — a program in a terminal too (e.g. Claude Code)\n"
             "• flatpak:com.discordapp.Discord — a Flatpak app\n"
             "• class:Slack — windows of a class\n"
             "• title:Netflix — windows with that in their title",

@@ -924,7 +924,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._fill_networks()
 
         box.add(section("Backup & restore"))
-        box.add(dim("Saves every rule and setting to a file (no passwords or keys). Restoring adds the rules; locked rules and locked settings are never loosened."))
+        box.add(dim("Saves every rule and setting to a file (no passwords or keys; a lock's own password only as a hash). Restoring adds the rules; locked rules and locked settings are never loosened."))
         row = Gtk.Box(spacing=8)
         b = Gtk.Button(label="Export backup…")
         b.connect("clicked", self._export_backup)
