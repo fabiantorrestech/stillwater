@@ -96,7 +96,14 @@ fn breaks_change(old: Option<&BreakRule>, new: Option<&BreakRule>) -> Change {
         (None, Some(_)) => Change::Loosen,
         (Some(o), Some(n)) if o == n => Change::Neutral,
         (Some(o), Some(n)) => {
-            if n.minutes <= o.minutes && n.per_day <= o.per_day && n.code_chars >= o.code_chars {
+            // Earning a break takes longer (0 = never) is stricter.
+            let earn_stricter =
+                n.earn_every == 0 || (o.earn_every != 0 && n.earn_every >= o.earn_every);
+            if n.minutes <= o.minutes
+                && n.per_day <= o.per_day
+                && n.code_chars >= o.code_chars
+                && earn_stricter
+            {
                 Change::Tighten
             } else {
                 Change::Loosen
@@ -348,9 +355,30 @@ mod tests {
                 minutes: m,
                 per_day: n,
                 code_chars: c,
+                earn_every: 0,
             })
         };
         let rule = |x: Option<BreakRule>| x;
+        let earn = |e| {
+            Some(BreakRule {
+                minutes: 5,
+                per_day: 1,
+                code_chars: 0,
+                earn_every: e,
+            })
+        };
+        assert_eq!(
+            breaks_change(earn(0).as_ref(), earn(30).as_ref()),
+            Change::Loosen
+        );
+        assert_eq!(
+            breaks_change(earn(30).as_ref(), earn(60).as_ref()),
+            Change::Tighten
+        );
+        assert_eq!(
+            breaks_change(earn(30).as_ref(), earn(0).as_ref()),
+            Change::Tighten
+        );
         assert_eq!(
             breaks_change(None, rule(r(5, 3, 0)).as_ref()),
             Change::Loosen

@@ -19,7 +19,7 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V3 ✅ | Allowances in minutes or hours per day, week or month | Cold Turkey 4.6 |
 | V3 ✅ | Gentle prompts in front of an allowance: wait (seconds to days), state your intent (40 characters by default), visit length, visits per day, wait between visits; a full block wins over a prompt | Curbox |
 | V3 ✅ | Week view of all blocks | Cold Turkey |
-| V3 ✅ | More break types: typed-code breaks (even while locked), rolling allowance (earned-reward breaks still to do) | Cold Turkey 4.6 |
+| V3 ✅ | More break types: typed-code breaks (even while locked, also from the block page), earned breaks, rolling allowance | Cold Turkey 4.6 |
 | V4 ✅ | On-screen readout of time used / left and your intent: see-through, click-through, Ctrl+Shift to drag, adjustable font, sizes, colours, width, alignment | Curbox |
 | V4 ✅ | Do Not Disturb settings: silence notifications during focus sessions and chosen blocks | DigitalZen |
 | V4 ✅ | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |

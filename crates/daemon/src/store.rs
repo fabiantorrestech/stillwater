@@ -32,6 +32,10 @@ pub struct Runtime {
     pub device: Option<crate::device::DeviceBlock>,
     #[serde(default)]
     pub device_trial_done: bool,
+    /// Seconds each item with earned breaks was in force on a local day.
+    #[serde(default)]
+    pub in_force:
+        std::collections::BTreeMap<stillwater_core::item::ItemId, (jiff::civil::Date, u64)>,
     /// Breaks taken per item on a local day.
     #[serde(default)]
     pub breaks: std::collections::BTreeMap<stillwater_core::item::ItemId, (jiff::civil::Date, u32)>,

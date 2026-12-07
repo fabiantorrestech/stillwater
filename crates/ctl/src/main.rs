@@ -104,7 +104,8 @@ enum Cmd {
         #[arg(long)]
         blur: bool,
         /// Breaks allowed while it is in force (even locked):
-        /// MINUTES/PER_DAY[:CODE_CHARS], e.g. `5/3:40`.
+        /// MINUTES/PER_DAY[:CODE_CHARS][+EARN_EVERY], e.g. `5/3:40`, or
+        /// `5/0:40+25` to earn one break per 25 minutes in force.
         #[arg(long)]
         breaks: Option<String>,
         /// With --focus: the apps listed are allowed too, and every other
@@ -898,9 +899,14 @@ fn print_view(v: &ItemView) {
     }
     if let Some(b) = &i.breaks {
         println!(
-            "    breaks: {} min, {} a day{}",
+            "    breaks: {} min, {} a day{}{}",
             b.minutes,
             b.per_day,
+            if b.earn_every > 0 {
+                format!(" + 1 per {} min in force", b.earn_every)
+            } else {
+                String::new()
+            },
             if b.code_chars > 0 {
                 format!(", after typing a {}-character code", b.code_chars)
             } else {
@@ -998,8 +1004,10 @@ fn target_of(s: &str) -> Result<LockTarget> {
     }
 }
 
-/// `5/3` or `5/3:40`: minutes per break, breaks a day, code length.
+/// `5/3`, `5/3:40` or `5/1:40+25`: minutes per break, breaks a day, code
+/// length, and one more break earned per that many minutes in force.
 fn parse_breaks(s: &str) -> Result<stillwater_core::item::BreakRule> {
+    let (s, earn) = s.split_once('+').unwrap_or((s, "0"));
     let (main, code) = s.split_once(':').unwrap_or((s, "0"));
     let (m, n) = main
         .split_once('/')
@@ -1008,6 +1016,7 @@ fn parse_breaks(s: &str) -> Result<stillwater_core::item::BreakRule> {
         minutes: m.trim_end_matches('m').parse()?,
         per_day: n.parse()?,
         code_chars: code.parse()?,
+        earn_every: earn.trim_end_matches('m').parse()?,
     })
 }
 

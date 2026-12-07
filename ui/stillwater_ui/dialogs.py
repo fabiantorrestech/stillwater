@@ -946,7 +946,7 @@ class ItemEditor(Gtk.Dialog):
         self.br_on = Gtk.CheckButton(label="Allow breaks of", active=bool(br))
         self.br_min = Gtk.SpinButton.new_with_range(1, 60, 1)
         self.br_min.set_value(br.get("minutes", 5))
-        self.br_per = Gtk.SpinButton.new_with_range(1, 20, 1)
+        self.br_per = Gtk.SpinButton.new_with_range(0, 20, 1)
         self.br_per.set_value(br.get("per_day", 3))
         self.br_code = Gtk.SpinButton.new_with_range(0, 400, 10)
         self.br_code.set_value(br.get("code_chars", 40))
@@ -955,6 +955,13 @@ class ItemEditor(Gtk.Dialog):
             brow.add(w)
         g.attach(label("Breaks"), 0, row, 1, 1)
         g.attach(brow, 1, row, 1, 1)
+        row += 1
+        self.br_earn = Gtk.SpinButton.new_with_range(0, 480, 5)
+        self.br_earn.set_value(br.get("earn_every", 0))
+        erow = Gtk.Box(spacing=6)
+        for w in (Gtk.Label(label="…plus one more break for every"), self.br_earn, Gtk.Label(label="minutes the block is in force (0 = none)")):
+            erow.add(w)
+        g.attach(erow, 1, row, 1, 1)
         self.show_all()
         self._lock_changed()
         self._kind_changed()
@@ -1093,7 +1100,18 @@ class ItemEditor(Gtk.Dialog):
         else:
             new.pop("dnd", None)
         if self.br_on.get_active():
-            new["breaks"] = {"minutes": int(self.br_min.get_value()), "per_day": int(self.br_per.get_value()), "code_chars": int(self.br_code.get_value())}
+            new["breaks"] = {
+                "minutes": int(self.br_min.get_value()),
+                "per_day": int(self.br_per.get_value()),
+                "code_chars": int(self.br_code.get_value()),
+            }
+            earn = int(self.br_earn.get_value())
+            if earn:
+                if earn < 5:
+                    raise ValueError("earned breaks: at least 5 minutes in force per break")
+                new["breaks"]["earn_every"] = earn
+            elif not new["breaks"]["per_day"]:
+                raise ValueError("breaks: allow at least one a day, or earn them")
         else:
             new.pop("breaks", None)
         if self.blur.get_active():

@@ -140,6 +140,8 @@ pub struct Daemon {
     protect_warned: BTreeSet<String>,
     /// Apps with a web engine seen lately, for the UI.
     web_apps_seen: BTreeSet<String>,
+    /// When in-force time was last counted (earned breaks).
+    last_counted: Option<Timestamp>,
     /// The previous tick's time: a long gap means the computer slept.
     last_tick: Option<Timestamp>,
     /// When a shutdown device block powers the computer off (not kept:
@@ -286,6 +288,7 @@ impl Daemon {
             web_apps_seen: BTreeSet::new(),
             poweroff_at: None,
             last_tick: None,
+            last_counted: None,
             boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .ok()
                 .map(|s| s.trim().to_owned()),
@@ -1189,14 +1192,58 @@ impl Daemon {
             Some((d, n)) if *d == today => *n,
             _ => 0,
         };
-        let left = rule.per_day.saturating_sub(taken);
+        let earned = if rule.earn_every > 0 {
+            let secs = match self.runtime.in_force.get(&id) {
+                Some((d, s)) if *d == today => *s,
+                _ => 0,
+            };
+            u32::try_from(secs / (u64::from(rule.earn_every) * 60)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        let allowed = rule
+            .per_day
+            .saturating_add(earned)
+            .min(stillwater_core::item::MAX_BREAKS_PER_DAY);
+        let left = allowed.saturating_sub(taken);
         if left == 0 {
-            return Err(bad(format!(
-                "no breaks left today ({} a day)",
-                rule.per_day
-            )));
+            return Err(bad(if rule.earn_every > 0 {
+                format!(
+                    "no breaks left right now; one more is earned for every {} minutes the block is in force",
+                    rule.earn_every
+                )
+            } else {
+                format!("no breaks left today ({} a day)", rule.per_day)
+            }));
         }
         Ok((rule, left))
+    }
+
+    /// Earned breaks: count the seconds each such item is in force today.
+    fn count_in_force(&mut self, eval: &Evaluation, now: Timestamp) {
+        let step = self
+            .last_counted
+            .map_or(0, |t| now.duration_since(t).as_secs().clamp(0, 5));
+        self.last_counted = Some(now);
+        if step == 0 {
+            return;
+        }
+        let today = self.zoned(now).date();
+        for item in &self.state.items {
+            if item.breaks.is_none_or(|b| b.earn_every == 0)
+                || !eval
+                    .status
+                    .get(&item.id)
+                    .is_some_and(stillwater_core::ItemStatus::is_blocking)
+            {
+                continue;
+            }
+            let e = self.runtime.in_force.entry(item.id).or_insert((today, 0));
+            if e.0 != today {
+                *e = (today, 0);
+            }
+            e.1 = e.1.saturating_add(step.unsigned_abs());
+        }
     }
 
     fn request_break(&mut self, id: ItemId, now: Timestamp) -> Res {
@@ -1779,6 +1826,7 @@ impl Daemon {
         self.protect(now);
         self.enforce_processes(&eval, now);
         self.settle_held(&eval, now);
+        self.count_in_force(&eval, now);
 
         // Watcher: policy snapshot and display.
         self.push_watch(&eval);
@@ -2999,6 +3047,37 @@ mod tests {
     }
 
     #[test]
+    fn earned_breaks() {
+        let mut r = Rig::new();
+        let mut i = item("e", &["x.com"]);
+        i.breaks = Some(stillwater_core::item::BreakRule {
+            minutes: 5,
+            per_day: 0,
+            code_chars: 0,
+            earn_every: 10,
+        });
+        let id = r.create(i);
+        r.advance(1);
+        assert_eq!(
+            r.err(R::RequestBreak { id }),
+            ErrorCode::BadRequest,
+            "none earned yet"
+        );
+        for _ in 0..(10 * 60 / 5) {
+            r.advance(5);
+        }
+        let Reply::BreakCode { left_today, .. } = r.ok(R::RequestBreak { id }) else {
+            unreachable!()
+        };
+        assert_eq!(left_today, 1);
+        r.ok(R::TakeBreak {
+            id,
+            code: String::new(),
+        });
+        assert_eq!(r.err(R::RequestBreak { id }), ErrorCode::BadRequest);
+    }
+
+    #[test]
     fn breaks_from_a_locked_block() {
         let mut r = Rig::new();
         let mut i = item("b", &["x.com"]);
@@ -3008,6 +3087,7 @@ mod tests {
             minutes: 5,
             per_day: 1,
             code_chars: 6,
+            earn_every: 0,
         });
         let id = r.create(i);
         let Reply::BreakCode { code, left_today } = r.ok(R::RequestBreak { id }) else {

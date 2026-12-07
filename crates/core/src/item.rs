@@ -170,13 +170,25 @@ pub struct BlockItem {
 
 /// Breaks from a block in force: `minutes` long, `per_day` of them, each
 /// after typing a random code of `code_chars` characters (0: no code).
+/// With `earn_every`, each that many minutes the block is in force earns
+/// one more break that day (earned breaks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BreakRule {
     pub minutes: u32,
     pub per_day: u32,
     #[serde(default)]
     pub code_chars: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub earn_every: u32,
 }
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Most breaks a day, earned ones included.
+pub const MAX_BREAKS_PER_DAY: u32 = 20;
 
 /// Turns an item on by itself for a while.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,11 +453,13 @@ impl BlockItem {
         }
         if let Some(b) = self.breaks
             && (!(1..=60).contains(&b.minutes)
-                || !(1..=20).contains(&b.per_day)
+                || b.per_day > MAX_BREAKS_PER_DAY
+                || (b.per_day == 0 && b.earn_every == 0)
+                || (b.earn_every != 0 && !(5..=480).contains(&b.earn_every))
                 || b.code_chars > 400)
         {
             return Err(PolicyError::Item(
-                "breaks: 1–60 minutes, 1–20 a day, a code of at most 400 characters".into(),
+                "breaks: 1–60 minutes, 0–20 a day (or earned every 5–480 minutes), a code of at most 400 characters".into(),
             ));
         }
         if let Allowance::Rolling { minutes, hours } = self.allowance
