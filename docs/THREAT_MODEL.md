@@ -25,6 +25,11 @@
 | Wait for a recurring locked rule's run to end, then edit or delete it | Rules that start again (sign-in, wake, weekly, a future one-off) stay locked between runs and are never cleaned up | One-off rules are removed a day after they end |
 | `kill -CONT` an app paused behind a gentle prompt | Held apps are checked every second: paused again, and closed the second time | Process start time is checked, so a reused pid is never signalled |
 | Empty one of your own web lists that a locked rule uses | Removing or re-pointing it is refused; entries dropped upstream are kept until the lock opens | |
+| Restart the daemon (or the computer) to cut a re-entry wait short | Entries are saved in `runtime.json`: a finished entry at once, a stretch's last use with every usage report (5 s); the wait is worked out again from them after a restart, never from scratch | Killing the watcher only stops use being counted; it can't end an entry early. A stretch ends a minute after the last use, so its wait counts from that use |
+| Change the clock to end a re-entry wait | Trusted clock, as for every other time | |
+| Loosen a locked rule's re-entry wait, or stop a switched-off rule from coming back on | Classified like any other change: shorter, smaller, per slot instead of per day, or fewer turn-on times loosen | Turning back on only ever adds a way back on; switching a locked rule off was already guarded |
+| Keep a rule switched off by staying off past its turn-on time | A missed time counts: the rule is turned on at the first tick after it | The moment it was switched off is kept across restarts |
+| Move the first day of the week to renew a weekly allowance early | A change is a loosening (settings lock, and every locked rule with a weekly allowance); even when allowed, the week running then lasts until the new day comes after its old end, keeping its used time | Never a week shorter than seven days |
 | `sudo systemctl stop stillwaterd` | **Nothing, without nuclear mode** | Linux gives root everything |
 | `sudo` during nuclear mode | PAM gate on sudo, su and polkit | |
 | Edit the kernel command line at boot | **Nothing** | Recovery entries can be removed; a GRUB password is not set because it risks blocking normal boot |

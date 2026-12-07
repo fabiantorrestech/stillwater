@@ -131,12 +131,15 @@ pub enum ItemStatus {
         remaining_secs: u64,
     },
     /// In force, but its allowance is unlimited and it has no gentle
-    /// prompt: nothing is blocked or counted.
+    /// prompt: nothing is blocked or counted (use is counted only for a
+    /// re-entry wait).
     Unlimited,
     /// Blocking now. `until` is when it stops, if known. Outside the
     /// times an allowance is limited to (`allowance_during`), it is when
     /// the allowance applies again or the item stops being in force,
-    /// whichever comes first (within a week).
+    /// whichever comes first (within a week). During a gentle prompt's
+    /// cooldown or a re-entry wait, it is when the later of them ends (or
+    /// the allowance renews, if it is used up and that is later).
     Blocking {
         until: Option<Timestamp>,
     },
@@ -235,8 +238,9 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
             until: item.ends_at,
         };
     }
-    // Cooling down after the last session.
-    if session.is_none()
+    // Cooling down after the last session, or waiting before re-entry
+    // (the later of the two holds).
+    let cooldown = if session.is_none()
         && let Some(p) = &item.prompt
         && p.cooldown_secs > 0
         && let Some(ended) = usage.session_ended(item.id, ts)
@@ -244,12 +248,29 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
         && ts < until
         && item.allowance != crate::allowance::Allowance::None
     {
+        Some(until)
+    } else {
+        None
+    };
+    let reentry = if session.is_none() && item.allowance != crate::allowance::Allowance::None {
+        usage.reentry_until(item, now).filter(|u| ts < *u)
+    } else {
+        None
+    };
+    let hold = cooldown.max(reentry);
+    let state = usage.state(item.id, &item.allowance, now);
+    if let Some(h) = hold {
+        let until = match state {
+            // Used up too: blocked until both are over.
+            AllowanceState::Exhausted { until } => until.map(|u| u.max(h)),
+            _ => Some(h),
+        };
         return ItemStatus::Blocking {
-            until: Some(item.ends_at.map_or(until, |e| e.min(until))),
+            until: earliest(until, item.ends_at),
         };
     }
     let wait_started = usage.prompt_opened.get(&item.id).copied();
-    match usage.state(item.id, &item.allowance, now) {
+    match state {
         AllowanceState::Remaining { secs } => match (&item.prompt, session) {
             (None, _) => allowed(secs),
             (Some(_), Some(s)) => allowed(s.min(secs)),
@@ -371,6 +392,9 @@ pub fn page_verdict(
         match status {
             ItemStatus::Blocking { .. } => return PageVerdict::Block { item: item.id },
             ItemStatus::Allowed { .. } => counting.push(item.id),
+            // Nothing to block, but entries are counted for the re-entry
+            // wait.
+            ItemStatus::Unlimited if item.reentry.is_some() => counting.push(item.id),
             ItemStatus::Gated { .. } => {
                 gated.get_or_insert(item.id);
             }
@@ -553,7 +577,11 @@ pub fn counting_items_for_app(
     state
         .items
         .iter()
-        .filter(|i| matches!(eval.status.get(&i.id), Some(ItemStatus::Allowed { .. })))
+        .filter(|i| match eval.status.get(&i.id) {
+            Some(ItemStatus::Allowed { .. }) => true,
+            Some(ItemStatus::Unlimited) => i.reentry.is_some(),
+            _ => false,
+        })
         .filter(|i| {
             i.apps
                 .iter()
@@ -1065,6 +1093,315 @@ mod tests {
             evaluate(&s, &u, &at("2026-12-08T10:00")).status[&id],
             ItemStatus::Gated { .. }
         ));
+    }
+
+    fn reentry_item(allowance: Allowance, wait: u32, add: u32) -> BlockItem {
+        let mut i = BlockItem::new(ItemId(1), "yt");
+        i.web.block.insert(wp("youtube.com"));
+        i.allowance = allowance;
+        i.reentry = Some(crate::item::Reentry {
+            wait_secs: wait,
+            add_secs: add,
+            reset: crate::item::ReentryReset::Day,
+        });
+        i
+    }
+
+    fn at_ts(s: &str) -> Timestamp {
+        at(s).timestamp()
+    }
+
+    #[test]
+    fn reentry_without_a_prompt_waits_after_each_stretch() {
+        let id = ItemId(1);
+        let lib = PresetLibrary::new();
+        let pg = page("https://www.youtube.com/watch?v=1");
+        let i = reentry_item(
+            Allowance::Daily {
+                minutes: 120,
+                period: crate::allowance::Period::Day,
+            },
+            30 * 60,
+            15 * 60,
+        );
+        let s = state_with(i.clone());
+        let mut u = UsageLedger::default();
+        // A stretch of use 10:00–10:01, reported every 30 seconds.
+        for t in [
+            "2026-12-07T10:00:00",
+            "2026-12-07T10:00:30",
+            "2026-12-07T10:01:00",
+        ] {
+            assert!(u.record_item(&i, 30, &at(t)));
+        }
+        // Still going 59 seconds after the last use.
+        let e = evaluate(&s, &u, &at("2026-12-07T10:01:59"));
+        assert!(matches!(e.status[&id], ItemStatus::Allowed { .. }));
+        let info = u.reentry_info(&i, &at("2026-12-07T10:01:59"));
+        assert_eq!(
+            info.map(|r| (r.entries_today, r.next_wait_secs, r.entry_open)),
+            Some((0, 1800, true))
+        );
+        // A minute without use ends it: blocked 30 minutes from the last
+        // use, even before the ledger is settled.
+        let e = evaluate(&s, &u, &at("2026-12-07T10:02:00"));
+        assert_eq!(
+            e.status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T10:31:00"))
+            }
+        );
+        assert_eq!(
+            page_verdict(&s, &e, &lib, &pg),
+            PageVerdict::Block { item: id }
+        );
+        assert!(hosts_domains(&s, &e, &lib).contains("youtube.com"));
+        assert!(u.settle_reentry(&i, at_ts("2026-12-07T10:02:00")));
+        assert!(!u.settle_reentry(&i, at_ts("2026-12-07T10:02:01")));
+        let info = u.reentry_info(&i, &at("2026-12-07T10:10"));
+        assert_eq!(
+            info.map(|r| (r.entries_today, r.next_wait_secs, r.blocked_until)),
+            Some((1, 2700, Some(at_ts("2026-12-07T10:31:00"))))
+        );
+        // Use reported while blocked (a late report) opens nothing.
+        assert!(!u.record_item(&i, 5, &at("2026-12-07T10:20")));
+        assert!(evaluate(&s, &u, &at("2026-12-07T10:30:59")).status[&id].is_blocking());
+        // Back in at 10:31; the second wait is 30 + 15 minutes.
+        assert!(matches!(
+            evaluate(&s, &u, &at("2026-12-07T10:31")).status[&id],
+            ItemStatus::Allowed { .. }
+        ));
+        u.record_item(&i, 5, &at("2026-12-07T10:31:00"));
+        u.record_item(&i, 5, &at("2026-12-07T10:31:30"));
+        u.settle_reentry(&i, at_ts("2026-12-07T10:33"));
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-07T10:33")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T11:16:30"))
+            }
+        );
+        // Late in the day, a third stretch: 30 + 2 × 15 minutes, running
+        // on past midnight.
+        u.record_item(&i, 5, &at("2026-12-07T23:50"));
+        u.record_item(&i, 5, &at("2026-12-07T23:50:30"));
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-08T00:00:40")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-08T00:50:30"))
+            }
+        );
+        // A new day: the count starts again.
+        u.settle_reentry(&i, at_ts("2026-12-08T09:00"));
+        u.record_item(&i, 5, &at("2026-12-08T09:00"));
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-08T09:01")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-08T09:30"))
+            }
+        );
+        assert_eq!(
+            u.reentry_info(&i, &at("2026-12-08T09:01"))
+                .map(|r| r.entries_today),
+            Some(1)
+        );
+        // Survives a restart (the ledger is saved as JSON).
+        let back: UsageLedger =
+            serde_json::from_str(&serde_json::to_string(&u).unwrap_or_default())
+                .unwrap_or_default();
+        assert_eq!(back, u);
+        // Without the re-entry wait, nothing holds it back.
+        let mut plain = i;
+        plain.reentry = None;
+        assert!(matches!(
+            evaluate(&state_with(plain), &u, &at("2026-12-08T09:01")).status[&id],
+            ItemStatus::Allowed { .. }
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one scenario, step by step
+    fn reentry_with_a_prompt_counts_sessions_per_time_slot() {
+        let id = ItemId(1);
+        let r = |s: &str| s.parse().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut i = reentry_item(Allowance::Unlimited, 3600, 1800);
+        i.reentry = Some(crate::item::Reentry {
+            wait_secs: 3600,
+            add_secs: 1800,
+            reset: crate::item::ReentryReset::Slots,
+        });
+        i.schedule = Schedule::Weekly(WeekSchedule::on_days(
+            &[0, 1, 2, 3, 4],
+            &[r("09:00-12:00"), r("13:00-17:00")],
+        ));
+        i.prompt = Some(crate::item::Prompt {
+            wait_secs: 0,
+            ask_intent: false,
+            max_minutes: 15,
+            per_day: 0,
+            cooldown_secs: 600,
+        });
+        let s = state_with(i.clone());
+        let mut u = UsageLedger::default();
+        let visit = |u: &mut UsageLedger, from: &str, to: &str| {
+            u.start_session(
+                id,
+                crate::allowance::Session {
+                    started: at_ts(from),
+                    until: at_ts(to),
+                    intent: String::new(),
+                },
+                at(from).date(),
+            );
+            u.end_sessions(at_ts(to));
+        };
+        visit(&mut u, "2026-12-07T09:10", "2026-12-07T09:25");
+        // The wait (an hour) outlasts the cooldown (10 minutes).
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-07T09:30")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T10:25"))
+            }
+        );
+        u.settle_reentry(&i, at_ts("2026-12-07T09:30"));
+        assert!(matches!(
+            evaluate(&s, &u, &at("2026-12-07T10:25")).status[&id],
+            ItemStatus::Gated { .. }
+        ));
+        // An open session is never held back.
+        u.start_session(
+            id,
+            crate::allowance::Session {
+                started: at_ts("2026-12-07T10:30"),
+                until: at_ts("2026-12-07T10:40"),
+                intent: String::new(),
+            },
+            at("2026-12-07T10:30").date(),
+        );
+        assert!(matches!(
+            evaluate(&s, &u, &at("2026-12-07T10:35")).status[&id],
+            ItemStatus::Allowed { .. }
+        ));
+        assert!(
+            u.reentry_info(&i, &at("2026-12-07T10:35"))
+                .is_some_and(|r| r.entry_open && r.entries_today == 1)
+        );
+        u.end_session(id, at_ts("2026-12-07T10:38"));
+        u.settle_reentry(&i, at_ts("2026-12-07T10:38"));
+        // Second visit of the slot: an hour and a half.
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-07T10:45")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T12:08"))
+            }
+        );
+        // The lunch gap: not in force at all.
+        assert!(matches!(
+            evaluate(&s, &u, &at("2026-12-07T12:05")).status[&id],
+            ItemStatus::Scheduled { .. }
+        ));
+        // The afternoon slot starts the count again: back to one hour.
+        visit(&mut u, "2026-12-07T13:05", "2026-12-07T13:10");
+        u.settle_reentry(&i, at_ts("2026-12-07T13:10"));
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-07T13:15")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T14:10"))
+            }
+        );
+        // Counted per day instead, it would be the third: two hours.
+        let mut per_day = i.clone();
+        per_day.reentry = per_day.reentry.map(|r| crate::item::Reentry {
+            reset: crate::item::ReentryReset::Day,
+            ..r
+        });
+        assert_eq!(
+            evaluate(&state_with(per_day), &u, &at("2026-12-07T13:15")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T15:10"))
+            }
+        );
+        // A short wait: the cooldown is the longer one and holds.
+        let mut short = i;
+        short.reentry = Some(crate::item::Reentry {
+            wait_secs: 60,
+            add_secs: 0,
+            reset: crate::item::ReentryReset::Day,
+        });
+        assert_eq!(
+            evaluate(&state_with(short), &u, &at("2026-12-07T13:15")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T13:20"))
+            }
+        );
+    }
+
+    #[test]
+    fn reentry_after_a_rotating_phase_and_on_unlimited() {
+        let id = ItemId(1);
+        let lib = PresetLibrary::new();
+        let pg = page("https://youtube.com/");
+        // Rotate 10 on / 50 off with a two-hour re-entry wait: the wait
+        // runs from the end of the allowed phase and outlasts the off phase.
+        let rot = reentry_item(
+            Allowance::Rotate {
+                allowed_minutes: 10,
+                blocked_minutes: 50,
+            },
+            7200,
+            0,
+        );
+        let s = state_with(rot.clone());
+        let mut u = UsageLedger::default();
+        assert!(!u.record_item(&rot, 300, &at("2026-12-07T10:00")));
+        // Partly used and idle: the phase isn't over.
+        assert!(matches!(
+            evaluate(&s, &u, &at("2026-12-07T10:30")).status[&id],
+            ItemStatus::Allowed {
+                remaining_secs: 300
+            }
+        ));
+        assert!(u.record_item(&rot, 300, &at("2026-12-07T10:35")));
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-07T11:30")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T12:35"))
+            }
+        );
+        assert!(matches!(
+            evaluate(&s, &u, &at("2026-12-07T12:35")).status[&id],
+            ItemStatus::Allowed { .. }
+        ));
+
+        // Unlimited without a prompt: nothing blocked, but use is counted,
+        // and after a stretch it waits.
+        let un = reentry_item(Allowance::Unlimited, 600, 0);
+        let s = state_with(un.clone());
+        let mut u = UsageLedger::default();
+        let e = evaluate(&s, &u, &at("2026-12-07T10:00"));
+        assert_eq!(e.status[&id], ItemStatus::Unlimited);
+        assert_eq!(
+            page_verdict(&s, &e, &lib, &pg),
+            PageVerdict::Count { items: vec![id] }
+        );
+        assert!(hosts_domains(&s, &e, &lib).is_empty());
+        u.record_item(&un, 5, &at("2026-12-07T10:00"));
+        let e = evaluate(&s, &u, &at("2026-12-07T10:01"));
+        assert_eq!(
+            e.status[&id],
+            ItemStatus::Blocking {
+                until: Some(at_ts("2026-12-07T10:10"))
+            }
+        );
+        assert_eq!(
+            page_verdict(&s, &e, &lib, &pg),
+            PageVerdict::Block { item: id }
+        );
+        // Without a re-entry wait, unlimited counts nothing.
+        let mut plain = un;
+        plain.reentry = None;
+        let s = state_with(plain);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        assert_eq!(page_verdict(&s, &e, &lib, &pg), PageVerdict::Allow);
     }
 
     #[test]

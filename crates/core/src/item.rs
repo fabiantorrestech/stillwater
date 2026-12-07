@@ -176,6 +176,153 @@ pub struct BlockItem {
     /// Where (on which networks) it is in force; anywhere by default.
     #[serde(default, skip_serializing_if = "crate::place::Places::is_anywhere")]
     pub places: crate::place::Places,
+    /// Re-entry wait: after each entry (a prompt session, a stretch of
+    /// use, or a rotating allowed phase) the item blocks for a while.
+    /// Needs an allowance other than `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reentry: Option<Reentry>,
+    /// Turn the item back on at set times after it was switched off.
+    /// Not with autostart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reenable: Option<Reenable>,
+}
+
+/// "Prevent re-entry for `wait_secs` from the last entry window; until the
+/// day (or these time slots) is finished, each re-entry adds `add_secs` to
+/// the wait."
+///
+/// An entry is a gentle-prompt session (items with a prompt), an allowed
+/// phase of a rotating allowance in which it was used, or otherwise a
+/// stretch of counted use that ends after
+/// [`crate::allowance::STRETCH_IDLE_SECS`] without any. After the n-th
+/// entry of the reset period (from 0) ends, the item blocks until its end
+/// + `wait_secs` + n × `add_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reentry {
+    pub wait_secs: u32,
+    /// Added to the wait for each entry already made in the reset period
+    /// (0 = none).
+    #[serde(default)]
+    pub add_secs: u32,
+    #[serde(default)]
+    pub reset: ReentryReset,
+}
+
+/// When the count of entries (for `add_secs`) starts again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReentryReset {
+    /// Each in-force stretch of the item's schedule (and at local
+    /// midnight; an `always` schedule counts per day).
+    Slots,
+    /// Each local calendar day.
+    #[default]
+    Day,
+}
+
+/// Longest re-entry wait.
+pub const MAX_REENTRY_WAIT_SECS: u32 = 7 * 24 * 3600;
+/// Largest re-entry increment.
+pub const MAX_REENTRY_ADD_SECS: u32 = 24 * 3600;
+
+impl Reentry {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.wait_secs == 0 || self.wait_secs > MAX_REENTRY_WAIT_SECS {
+            return Err(PolicyError::Item(
+                "the re-entry wait must be 1 second to 7 days".into(),
+            ));
+        }
+        if self.add_secs > MAX_REENTRY_ADD_SECS {
+            return Err(PolicyError::Item(
+                "each re-entry can add at most 24 hours to the wait".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// True when `self` never lets anyone back in sooner than `other`.
+    pub fn is_at_least(&self, other: &Self) -> bool {
+        self.wait_secs >= other.wait_secs
+            && self.add_secs >= other.add_secs
+            && self.reset >= other.reset
+    }
+
+    /// Seconds to wait after an entry with `n` entries before it in its
+    /// reset period.
+    pub fn wait_after(&self, n: u32) -> i64 {
+        i64::from(self.wait_secs)
+            .saturating_add(i64::from(self.add_secs).saturating_mul(i64::from(n)))
+    }
+}
+
+/// Turn a switched-off item back on at `times` (minutes after local
+/// midnight) on `days` (0 = Monday).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reenable {
+    pub days: Vec<u8>,
+    pub times: Vec<u16>,
+}
+
+/// Most times a day an item can be turned back on.
+pub const MAX_REENABLE_TIMES: usize = 48;
+
+impl Reenable {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.days.is_empty() || self.days.len() > 7 || self.days.iter().any(|d| *d > 6) {
+            return Err(PolicyError::Item(
+                "turning back on needs 1 to 7 days (0 = Monday … 6 = Sunday)".into(),
+            ));
+        }
+        if self.times.is_empty()
+            || self.times.len() > MAX_REENABLE_TIMES
+            || self.times.iter().any(|t| *t >= 24 * 60)
+        {
+            return Err(PolicyError::Item(format!(
+                "turning back on needs 1 to {MAX_REENABLE_TIMES} times of day (00:00 to 23:59)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sorted, without repeats.
+    pub fn normalize(&mut self) {
+        self.days.sort_unstable();
+        self.days.dedup();
+        self.times.sort_unstable();
+        self.times.dedup();
+    }
+
+    /// Every listed day and time of `other` is listed in `self` too.
+    pub fn covers(&self, other: &Self) -> bool {
+        other.days.iter().all(|d| self.days.contains(d))
+            && other.times.iter().all(|t| self.times.contains(t))
+    }
+
+    /// The first listed moment strictly after `after`, on the local wall
+    /// clock: a time skipped by a clock change counts as the moment after
+    /// the gap, a repeated one as its first occurrence. Looks 8 days ahead.
+    pub fn next_after(&self, after: Timestamp, tz: &jiff::tz::TimeZone) -> Option<Timestamp> {
+        let mut times = self.times.clone();
+        times.sort_unstable();
+        let mut date = after.to_zoned(tz.clone()).date().yesterday().ok()?;
+        for _ in 0..=9 {
+            let wd = u8::try_from(date.weekday().to_monday_zero_offset()).ok()?;
+            if self.days.contains(&wd) {
+                for t in &times {
+                    let at = date
+                        .at(i8::try_from(t / 60).ok()?, i8::try_from(t % 60).ok()?, 0, 0)
+                        .to_zoned(tz.clone())
+                        .ok()?
+                        .timestamp();
+                    if at > after {
+                        return Some(at);
+                    }
+                }
+            }
+            date = date.tomorrow().ok()?;
+        }
+        None
+    }
 }
 
 /// Breaks from a block in force: `minutes` long, `per_day` of them, each
@@ -395,6 +542,8 @@ impl BlockItem {
             writer: false,
             breaks: None,
             places: crate::place::Places::default(),
+            reentry: None,
+            reenable: None,
         }
     }
 
@@ -500,6 +649,29 @@ impl BlockItem {
         Some(lock.steps(now, self.lock_in_force(now, tz)))
     }
 
+    /// Re-entry waits and turning back on.
+    fn validate_return(&self) -> Result<(), PolicyError> {
+        if let Some(r) = &self.reentry {
+            if self.allowance == Allowance::None {
+                return Err(PolicyError::Item(
+                    "this rule blocks the whole time, so there is no entry to wait after; give it an allowance first"
+                        .into(),
+                ));
+            }
+            r.validate()?;
+        }
+        if let Some(r) = &self.reenable {
+            if !self.autostart.is_empty() {
+                return Err(PolicyError::Item(
+                    "this rule turns itself on at set times and is off between its runs, so it can't also be turned back on after you switch it off"
+                        .into(),
+                ));
+            }
+            r.validate()?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.name.trim().is_empty() || self.name.len() > 200 {
             return Err(PolicyError::Item("name must be 1–200 characters".into()));
@@ -522,6 +694,7 @@ impl BlockItem {
                 ));
             }
         }
+        self.validate_return()?;
         if self.autostart.len() > 16 {
             return Err(PolicyError::Item("at most 16 autostart rules".into()));
         }
@@ -675,6 +848,15 @@ pub struct Settings {
     /// closed while extension enforcement is on.
     #[serde(default)]
     pub allowed_browsers: BTreeSet<String>,
+    /// The first day of the week (0 = Monday … 6 = Sunday): when weekly
+    /// allowances (`"period":"week"`) renew.
+    #[serde(default)]
+    pub week_starts_on: u8,
+    /// Set by the daemon when `week_starts_on` changes: the week then
+    /// running lasts until the new day comes after its old end, so no
+    /// allowance renews early. Ignored when sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_transition: Option<crate::allowance::WeekTransition>,
 }
 
 /// What to do about apps that can browse the web without Stillwater.
@@ -739,6 +921,14 @@ impl CustomList {
 }
 
 impl Settings {
+    /// When weekly allowances renew.
+    pub fn week_start(&self) -> crate::allowance::WeekStart {
+        crate::allowance::WeekStart {
+            day: self.week_starts_on.min(6),
+            transition: self.week_transition,
+        }
+    }
+
     /// `strftime` pattern for a time of day in the chosen style.
     pub fn time_pattern(&self) -> &'static str {
         time_pattern(self.clock_24h)
@@ -838,6 +1028,8 @@ impl Default for Settings {
             web_apps: WebApps::Allow,
             web_app_exceptions: BTreeSet::new(),
             allowed_browsers: BTreeSet::new(),
+            week_starts_on: 0,
+            week_transition: None,
         }
     }
 }
@@ -1066,6 +1258,137 @@ mod tests {
         let json = r#"{"id":1,"name":"a","allowance":{"type":"daily","minutes":1800}}"#;
         let old: Result<BlockItem, _> = serde_json::from_str(json);
         assert!(old.is_ok_and(|i| i.validate().is_err()));
+    }
+
+    #[test]
+    fn reentry_and_reenable_json_and_validation() {
+        let i: BlockItem = serde_json::from_str(
+            r#"{"id":1,"name":"a","allowance":{"type":"unlimited"},
+                "reentry":{"wait_secs":1800,"add_secs":900,"reset":"slots"},
+                "reenable":{"days":[0,1,2,3,4,5,6],"times":[0]}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            i.reentry,
+            Some(Reentry {
+                wait_secs: 1800,
+                add_secs: 900,
+                reset: ReentryReset::Slots
+            })
+        );
+        assert!(i.validate().is_ok());
+        let j = serde_json::to_value(&i).unwrap_or_default();
+        assert_eq!(
+            j["reentry"],
+            serde_json::json!({"wait_secs":1800,"add_secs":900,"reset":"slots"})
+        );
+        assert_eq!(
+            j["reenable"],
+            serde_json::json!({"days":[0,1,2,3,4,5,6],"times":[0]})
+        );
+        // Defaults: no increment, per day; absent fields stay absent.
+        let d: Reentry =
+            serde_json::from_str(r#"{"wait_secs":60}"#).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((d.add_secs, d.reset), (0, ReentryReset::Day));
+        let plain = serde_json::to_value(BlockItem::new(ItemId(1), "a")).unwrap_or_default();
+        assert!(plain.get("reentry").is_none() && plain.get("reenable").is_none());
+        // Limits.
+        let with = |r: Reentry| {
+            let mut x = i.clone();
+            x.reentry = Some(r);
+            x.validate()
+        };
+        let r = |w, a| Reentry {
+            wait_secs: w,
+            add_secs: a,
+            reset: ReentryReset::Day,
+        };
+        assert!(with(r(0, 0)).is_err());
+        assert!(with(r(1, 0)).is_ok());
+        assert!(with(r(MAX_REENTRY_WAIT_SECS, MAX_REENTRY_ADD_SECS)).is_ok());
+        assert!(with(r(MAX_REENTRY_WAIT_SECS + 1, 0)).is_err());
+        assert!(with(r(60, MAX_REENTRY_ADD_SECS + 1)).is_err());
+        // Only with an allowance.
+        let mut none = i.clone();
+        none.allowance = Allowance::None;
+        assert!(none.validate().is_err());
+        none.reentry = None;
+        assert!(none.validate().is_ok());
+        // Turning back on: not with autostart, and sensible days and times.
+        let mut auto = i.clone();
+        auto.autostart = vec![Autostart::SignIn { minutes: 30 }];
+        let err = auto.validate().err().map(|e| e.to_string());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("turns itself on")),
+            "{err:?}"
+        );
+        let re = |days: Vec<u8>, times: Vec<u16>| {
+            let mut x = i.clone();
+            x.reenable = Some(Reenable { days, times });
+            x.validate()
+        };
+        assert!(re(vec![], vec![0]).is_err());
+        assert!(re(vec![7], vec![0]).is_err());
+        assert!(re(vec![0], vec![]).is_err());
+        assert!(re(vec![0], vec![1440]).is_err());
+        assert!(re(vec![6], vec![1439]).is_ok());
+    }
+
+    #[test]
+    fn reenable_next_time_is_wall_clock_and_dst_safe() {
+        let tz = jiff::tz::TimeZone::get("Europe/Berlin").unwrap_or(jiff::tz::TimeZone::UTC);
+        let ts = |s: &str| -> Timestamp {
+            s.parse::<jiff::civil::DateTime>()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .to_zoned(tz.clone())
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .timestamp()
+        };
+        let midnight = Reenable {
+            days: (0..7).collect(),
+            times: vec![0],
+        };
+        assert_eq!(
+            midnight.next_after(ts("2026-12-07T15:00"), &tz),
+            Some(ts("2026-12-08T00:00"))
+        );
+        // Strictly after: at midnight itself, the next one.
+        assert_eq!(
+            midnight.next_after(ts("2026-12-08T00:00"), &tz),
+            Some(ts("2026-12-09T00:00"))
+        );
+        // Mondays and Wednesdays at 00:00 and 13:00 (2026-12-07 is a Monday).
+        let mw = Reenable {
+            days: vec![0, 2],
+            times: vec![13 * 60, 0],
+        };
+        assert_eq!(
+            mw.next_after(ts("2026-12-07T12:00"), &tz),
+            Some(ts("2026-12-07T13:00"))
+        );
+        assert_eq!(
+            mw.next_after(ts("2026-12-07T13:00"), &tz),
+            Some(ts("2026-12-09T00:00"))
+        );
+        assert_eq!(
+            mw.next_after(ts("2026-12-09T14:00"), &tz),
+            Some(ts("2026-12-14T00:00"))
+        );
+        // 02:30 doesn't exist on 2027-03-28 in Berlin: it comes right
+        // after the gap (03:30 summer time), an hour after 01:30 winter time.
+        let night = Reenable {
+            days: (0..7).collect(),
+            times: vec![2 * 60 + 30],
+        };
+        let got = night.next_after(ts("2027-03-28T01:00"), &tz);
+        assert_eq!(got, Some(ts("2027-03-28T03:30")));
+        // 02:30 happens twice on 2027-10-31: the first one counts.
+        let got = night.next_after(ts("2027-10-31T01:00"), &tz);
+        assert_eq!(
+            got.map(Timestamp::as_second),
+            Some(ts("2027-10-31T01:00").as_second() + 90 * 60)
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
-use crate::item::ItemId;
+use crate::item::{BlockItem, ItemId, Reentry, ReentryReset};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -57,25 +57,101 @@ pub enum Period {
     Month,
 }
 
+/// When weekly allowances renew: the first day of the week (0 = Monday …
+/// 6 = Sunday), and a longer week while a change of that day is taking
+/// effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekStart {
+    pub day: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<WeekTransition>,
+}
+
+/// After the first day of the week changes, the week then running lasts
+/// from `from` until the day before `until` (8 to 13 days, more if changed
+/// again meanwhile), so a change
+/// never renews an allowance sooner than the old day would have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekTransition {
+    pub from: Date,
+    pub until: Date,
+}
+
+impl WeekStart {
+    /// The first day of the week containing `d`.
+    pub fn week_of(&self, d: Date) -> Date {
+        if let Some(t) = self.transition
+            && t.from <= d
+            && d < t.until
+        {
+            return t.from;
+        }
+        let back = (i64::from(d.weekday().to_monday_zero_offset()) - i64::from(self.day.min(6)))
+            .rem_euclid(7);
+        d.checked_sub(jiff::Span::new().days(back)).unwrap_or(d)
+    }
+
+    /// The first day of the week after the one containing `d`.
+    pub fn next_week(&self, d: Date) -> Option<Date> {
+        if let Some(t) = self.transition
+            && t.from <= d
+            && d < t.until
+        {
+            return Some(t.until);
+        }
+        self.week_of(d).checked_add(jiff::Span::new().days(7)).ok()
+    }
+
+    /// Change the first day of the week to `day` on `today` without
+    /// renewing anything sooner: the week running now goes on until the
+    /// first `day` on or after its old end.
+    #[must_use]
+    pub fn change_to(&self, day: u8, today: Date) -> Self {
+        if day == self.day {
+            return *self;
+        }
+        let from = self.week_of(today);
+        let end = self.next_week(today).unwrap_or(today);
+        let ahead = (i64::from(day.min(6)) - i64::from(end.weekday().to_monday_zero_offset()))
+            .rem_euclid(7);
+        let until = end
+            .checked_add(jiff::Span::new().days(ahead))
+            .unwrap_or(end);
+        Self {
+            day,
+            transition: Some(WeekTransition { from, until }),
+        }
+    }
+
+    /// Forget a transition that is over by `today`.
+    #[must_use]
+    pub fn settled(&self, today: Date) -> Self {
+        Self {
+            day: self.day,
+            transition: self.transition.filter(|t| today < t.until),
+        }
+    }
+}
+
 impl Period {
-    /// First day of the period containing `d`.
-    pub fn start(self, d: Date) -> Date {
+    /// First day of the period containing `d`; weeks start as `week` says.
+    pub fn start(self, d: Date, week: &WeekStart) -> Date {
         match self {
             Self::Day => d,
-            Self::Week => d
-                .checked_sub(jiff::Span::new().days(i64::from(d.weekday().to_monday_zero_offset())))
-                .unwrap_or(d),
+            Self::Week => week.week_of(d),
             Self::Month => d.first_of_month(),
         }
     }
 
     /// First day of the next period after the one containing `d`.
-    pub fn next_start(self, d: Date) -> Option<Date> {
-        let s = self.start(d);
+    pub fn next_start(self, d: Date, week: &WeekStart) -> Option<Date> {
         match self {
-            Self::Day => s.tomorrow().ok(),
-            Self::Week => s.checked_add(jiff::Span::new().days(7)).ok(),
-            Self::Month => s.checked_add(jiff::Span::new().months(1)).ok(),
+            Self::Day => d.tomorrow().ok(),
+            Self::Week => week.next_week(d),
+            Self::Month => d
+                .first_of_month()
+                .checked_add(jiff::Span::new().months(1))
+                .ok(),
         }
     }
 
@@ -221,6 +297,61 @@ pub struct UsageLedger {
     /// When each item's last session ended (for the cooldown).
     #[serde(default)]
     pub last_session_end: BTreeMap<ItemId, Timestamp>,
+    /// When weekly allowances renew (from the settings; not saved here:
+    /// the daemon sets it from `Settings::week_start`).
+    #[serde(skip)]
+    pub week: WeekStart,
+    /// Re-entry waits: recent entries per item.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reentry: BTreeMap<ItemId, ReentryState>,
+}
+
+/// Without a prompt, a stretch of use (an entry for re-entry waits) ends
+/// after this many seconds without counted use.
+pub const STRETCH_IDLE_SECS: i64 = 60;
+/// Entry ends older than this are forgotten (a reset period is at most a
+/// day).
+const REENTRY_KEEP_HOURS: i64 = 48;
+/// Most entry ends kept per item.
+const MAX_REENTRY_ENDS: usize = 1000;
+
+/// Entries of one item with a re-entry wait.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReentryState {
+    /// When recent entries ended, oldest first (kept two days).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<Timestamp>,
+    /// A stretch of use still open (no prompt): first and last counted use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<(Timestamp, Timestamp)>,
+    /// The last prompt session end already counted as an entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_seen: Option<Timestamp>,
+}
+
+/// Where an item's re-entry wait stands (for views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReentryInfo {
+    /// Entries already made in the current reset period (the day, or the
+    /// schedule's current time slot).
+    pub entries_today: u32,
+    /// The wait after the next entry ends, in seconds.
+    pub next_wait_secs: i64,
+    /// Blocked by the wait until then (absent when not waiting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_until: Option<Timestamp>,
+    /// An entry is under way (a prompt session or a stretch of use).
+    #[serde(default)]
+    pub entry_open: bool,
+}
+
+/// The start of the reset period `at` lies in (`None`: the item is out of
+/// force then, so the count is 0).
+fn reentry_period_start(item: &BlockItem, r: &Reentry, at: &Zoned) -> Option<Timestamp> {
+    match r.reset {
+        ReentryReset::Day => at.start_of_day().ok().map(|z| z.timestamp()),
+        ReentryReset::Slots => item.schedule.run_start_today(at),
+    }
 }
 
 fn day_start(d: Option<Date>, now: &Zoned) -> Option<Timestamp> {
@@ -280,7 +411,7 @@ impl UsageLedger {
         match allowance {
             Allowance::None | Allowance::Unlimited => 0,
             Allowance::Daily { period, .. } => usage
-                .filter(|u| u.day == Some(period.start(now.date())))
+                .filter(|u| u.day == Some(period.start(now.date(), &self.week)))
                 .map_or(0, |u| u.used_secs),
             Allowance::Rotate { .. } => usage
                 .filter(|u| u.blocked_until.is_none())
@@ -308,7 +439,7 @@ impl UsageLedger {
                 let used = self.used(id, allowance, now);
                 if used >= limit {
                     AllowanceState::Exhausted {
-                        until: day_start(period.next_start(now.date()), now),
+                        until: day_start(period.next_start(now.date(), &self.week), now),
                     }
                 } else {
                     AllowanceState::Remaining { secs: limit - used }
@@ -356,12 +487,13 @@ impl UsageLedger {
     /// Add `secs` of use to an item and advance its cycle.
     pub fn record(&mut self, id: ItemId, allowance: &Allowance, secs: u64, now: &Zoned) {
         let today = now.date();
+        let week = self.week;
         let entry = self.items.entry(id).or_default();
         match allowance {
             // Nothing to count against: no budget to use up.
             Allowance::None | Allowance::Unlimited => {}
             Allowance::Daily { period, .. } => {
-                let start = period.start(today);
+                let start = period.start(today, &week);
                 if entry.day != Some(start) {
                     *entry = ItemUsage {
                         day: Some(start),
@@ -411,6 +543,144 @@ impl UsageLedger {
         self.sessions_today.retain(|id, _| keep(*id));
         self.prompt_opened.retain(|id, _| keep(*id));
         self.last_session_end.retain(|id, _| keep(*id));
+        self.reentry.retain(|id, _| keep(*id));
+    }
+
+    /// Add `secs` of counted use to `item`: its allowance, and its
+    /// re-entry entries (a stretch of use opens or goes on; a rotating
+    /// allowance's used-up phase ends an entry). Returns whether the
+    /// re-entry state changed (worth saving).
+    pub fn record_item(&mut self, item: &BlockItem, secs: u64, now: &Zoned) -> bool {
+        let ts = now.timestamp();
+        let blocked = self.reentry_until(item, now).is_some_and(|u| u > ts);
+        let phase_before = self.items.get(&item.id).and_then(|u| u.blocked_until);
+        self.record(item.id, &item.allowance, secs, now);
+        if item.reentry.is_none() || secs == 0 || blocked || item.prompt.is_some() {
+            return false;
+        }
+        let st = self.reentry.entry(item.id).or_default();
+        if let Allowance::Rotate { .. } = item.allowance {
+            let phase_after = self.items.get(&item.id).and_then(|u| u.blocked_until);
+            if phase_after.is_some() && phase_after != phase_before {
+                st.ends.push(ts);
+                return true;
+            }
+            return false;
+        }
+        match st.open {
+            Some((start, last)) if ts.duration_since(last).as_secs() < STRETCH_IDLE_SECS => {
+                st.open = Some((start, ts.max(last)));
+            }
+            Some((_, last)) => {
+                st.ends.push(last);
+                st.open = Some((ts, ts));
+            }
+            None => st.open = Some((ts, ts)),
+        }
+        true
+    }
+
+    /// Record entries that ended by themselves (a prompt session over, a
+    /// stretch without use for [`STRETCH_IDLE_SECS`]) and forget old ones.
+    /// Returns whether anything changed.
+    pub fn settle_reentry(&mut self, item: &BlockItem, now: Timestamp) -> bool {
+        if item.reentry.is_none() {
+            return self.reentry.remove(&item.id).is_some();
+        }
+        let session = if item.prompt.is_some() {
+            self.session_ended(item.id, now)
+        } else {
+            None
+        };
+        let st = self.reentry.entry(item.id).or_default();
+        let before = st.clone();
+        if let Some((_, last)) = st.open
+            && now.duration_since(last).as_secs() >= STRETCH_IDLE_SECS
+        {
+            st.ends.push(last);
+            st.open = None;
+        }
+        let keep_from = now
+            .checked_sub(SignedDuration::from_hours(REENTRY_KEEP_HOURS))
+            .unwrap_or(now);
+        if let Some(t) = session
+            && st.session_seen.is_none_or(|s| t > s)
+        {
+            st.session_seen = Some(t);
+            if t > keep_from {
+                st.ends.push(t);
+            }
+        }
+        st.ends.sort_unstable();
+        st.ends.dedup();
+        st.ends.retain(|e| *e > keep_from);
+        if st.ends.len() > MAX_REENTRY_ENDS {
+            let drop = st.ends.len() - MAX_REENTRY_ENDS;
+            st.ends.drain(..drop);
+        }
+        *st != before
+    }
+
+    /// An item's recent entry ends, with those that ended but are not
+    /// recorded yet (see [`Self::settle_reentry`]), oldest first.
+    fn reentry_ends(&self, item: &BlockItem, now: Timestamp) -> Vec<Timestamp> {
+        let st = self.reentry.get(&item.id);
+        let mut ends: Vec<Timestamp> = st.map(|s| s.ends.clone()).unwrap_or_default();
+        if let Some((_, last)) = st.and_then(|s| s.open)
+            && now.duration_since(last).as_secs() >= STRETCH_IDLE_SECS
+        {
+            ends.push(last);
+        }
+        if item.prompt.is_some()
+            && let Some(t) = self.session_ended(item.id, now)
+            && st.and_then(|s| s.session_seen).is_none_or(|s| t > s)
+        {
+            ends.push(t);
+        }
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    }
+
+    /// Until when `item` is held back by its re-entry wait (the latest of
+    /// its entries' ends plus their waits; may be in the past). `None`
+    /// without a re-entry wait or entries.
+    pub fn reentry_until(&self, item: &BlockItem, now: &Zoned) -> Option<Timestamp> {
+        let r = item.reentry.as_ref()?;
+        let ends = self.reentry_ends(item, now.timestamp());
+        let tz = now.time_zone();
+        ends.iter()
+            .enumerate()
+            .map(|(k, end)| {
+                let at = end.to_zoned(tz.clone());
+                let n = reentry_period_start(item, r, &at)
+                    .map_or(0, |s| ends[..k].iter().filter(|e| **e >= s).count());
+                let wait = r.wait_after(u32::try_from(n).unwrap_or(u32::MAX));
+                end.checked_add(SignedDuration::from_secs(wait))
+                    .unwrap_or(Timestamp::MAX)
+            })
+            .max()
+    }
+
+    /// The re-entry figures shown with an item.
+    pub fn reentry_info(&self, item: &BlockItem, now: &Zoned) -> Option<ReentryInfo> {
+        let r = item.reentry.as_ref()?;
+        let ts = now.timestamp();
+        let ends = self.reentry_ends(item, ts);
+        let n = reentry_period_start(item, r, now)
+            .map_or(0, |s| ends.iter().filter(|e| **e >= s && **e <= ts).count());
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        let st = self.reentry.get(&item.id);
+        let stretch_open = st
+            .and_then(|s| s.open)
+            .is_some_and(|(_, last)| ts.duration_since(last).as_secs() < STRETCH_IDLE_SECS);
+        Some(ReentryInfo {
+            entries_today: n,
+            next_wait_secs: r.wait_after(n),
+            blocked_until: self.reentry_until(item, now).filter(|u| *u > ts),
+            entry_open: stretch_open
+                || (item.prompt.is_some() && self.session_left(item.id, ts).is_some()),
+        })
     }
 
     /// Forget sessions that have ended.
@@ -594,6 +864,87 @@ mod tests {
             l.state(ItemId(2), &m, &at("2027-01-01T00:00")),
             AllowanceState::Remaining { secs: 60 }
         );
+    }
+
+    #[test]
+    fn first_day_of_the_week() {
+        let d = |m: i8, day: i8| jiff::civil::date(2026, m, day);
+        // 2026-12-07 is a Monday.
+        let sunday = WeekStart {
+            day: 6,
+            transition: None,
+        };
+        assert_eq!(sunday.week_of(d(12, 7)), d(12, 6));
+        assert_eq!(sunday.week_of(d(12, 6)), d(12, 6));
+        assert_eq!(sunday.week_of(d(12, 12)), d(12, 6));
+        assert_eq!(sunday.next_week(d(12, 12)), Some(d(12, 13)));
+        assert_eq!(WeekStart::default().week_of(d(12, 13)), d(12, 7));
+
+        // Moving Monday to Sunday on Saturday the 12th: the week from the
+        // 7th runs on to the first Sunday from its old end (the 14th), the
+        // 20th, so nothing renews on the 13th.
+        let moved = WeekStart::default().change_to(6, d(12, 12));
+        assert_eq!(
+            moved.transition,
+            Some(WeekTransition {
+                from: d(12, 7),
+                until: d(12, 20)
+            })
+        );
+        assert_eq!(moved.week_of(d(12, 13)), d(12, 7));
+        assert_eq!(moved.next_week(d(12, 13)), Some(d(12, 20)));
+        assert_eq!(moved.week_of(d(12, 20)), d(12, 20));
+        assert_eq!(moved.next_week(d(12, 20)), Some(d(12, 27)));
+        assert_eq!(moved.settled(d(12, 20)).transition, None);
+        // Monday to Tuesday: an eight-day week.
+        let tue = WeekStart::default().change_to(1, d(12, 9));
+        assert_eq!(
+            tue.transition.map(|t| (t.from, t.until)),
+            Some((d(12, 7), d(12, 15)))
+        );
+        // Changing again during it: never shorter than what runs now.
+        let back = tue.change_to(0, d(12, 10));
+        assert_eq!(
+            back.transition.map(|t| (t.from, t.until)),
+            Some((d(12, 7), d(12, 21)))
+        );
+
+        // The used time of the week is kept across the change.
+        let a = Allowance::Daily {
+            minutes: 60,
+            period: Period::Week,
+        };
+        let id = ItemId(1);
+        let mut l = UsageLedger::default();
+        l.record(id, &a, 3600, &at("2026-12-12T10:00"));
+        l.week = moved;
+        match l.state(id, &a, &at("2026-12-13T10:00")) {
+            AllowanceState::Exhausted { until: Some(t) } => {
+                assert_eq!(t.to_string(), "2026-12-20T00:00:00Z");
+            }
+            s => unreachable!("{s:?}"),
+        }
+        assert_eq!(
+            l.state(id, &a, &at("2026-12-20T00:00")),
+            AllowanceState::Remaining { secs: 3600 }
+        );
+        // Without the transition the 13th would have been a new week.
+        l.week = sunday;
+        assert_eq!(
+            l.state(id, &a, &at("2026-12-13T10:00")),
+            AllowanceState::Remaining { secs: 3600 }
+        );
+        // The setting itself.
+        let mut s = crate::item::Settings::default();
+        assert_eq!(s.week_start(), WeekStart::default());
+        let j = serde_json::to_value(&s).unwrap_or_default();
+        assert_eq!(j["week_starts_on"], 0);
+        assert!(j.get("week_transition").is_none());
+        s.week_starts_on = 6;
+        s.week_transition = moved.transition;
+        assert_eq!(s.week_start(), moved);
+        let old: crate::item::Settings = serde_json::from_str("{}").unwrap_or_default();
+        assert_eq!(old.week_starts_on, 0);
     }
 
     #[test]

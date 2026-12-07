@@ -718,6 +718,53 @@ impl Schedule {
         None
     }
 
+    /// The start of the in-force stretch that `now` lies in, but no earlier
+    /// than today's local midnight; `None` when not in force at `now`. A
+    /// cycle's stretch is its current work phase; `always` starts at
+    /// midnight.
+    pub fn run_start_today(&self, now: &Zoned) -> Option<jiff::Timestamp> {
+        let midnight = now.start_of_day().ok()?.timestamp();
+        match self {
+            Self::Always => Some(midnight),
+            Self::Cycle(c) => match c.phase_at(now.timestamp())? {
+                CyclePhase::Work { left, .. } => {
+                    let start = now
+                        .timestamp()
+                        .checked_add(jiff::SignedDuration::from_secs(
+                            left - i64::from(c.work_minutes) * 60,
+                        ))
+                        .ok()?;
+                    Some(start.max(midnight))
+                }
+                _ => None,
+            },
+            Self::Weekly(w) => {
+                let mask = w.date_mask(now.date());
+                let m = minute_of_day(now);
+                if !mask.get(m) {
+                    return None;
+                }
+                let mut start = m;
+                while start > 0 && mask.get(start - 1) {
+                    start -= 1;
+                }
+                if start == 0 {
+                    return Some(midnight);
+                }
+                now.date()
+                    .at(
+                        i8::try_from(start / 60).ok()?,
+                        i8::try_from(start % 60).ok()?,
+                        0,
+                        0,
+                    )
+                    .to_zoned(now.time_zone().clone())
+                    .ok()
+                    .map(|z| z.timestamp().max(midnight))
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), PolicyError> {
         match self {
             Self::Weekly(w) => w.validate(),
