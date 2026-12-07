@@ -1571,6 +1571,9 @@ class StillwaterApp(Gtk.Application):
 
 
 def main() -> int:
+    from . import scrollfix
+
+    scrollfix.install()
     return StillwaterApp().run(sys.argv)
 
 

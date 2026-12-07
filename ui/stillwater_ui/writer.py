@@ -310,6 +310,9 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     Gdk, GLib, Gtk = _gtk()
     GLib.set_prgname(APP_CLASS)
+    from . import scrollfix
+
+    scrollfix.install()
     from .client import Client, DaemonError
 
     client = Client()
