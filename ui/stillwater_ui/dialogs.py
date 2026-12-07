@@ -2375,6 +2375,7 @@ class ItemEditor(Gtk.Dialog):
                 "ask_intent": self.p_intent.get_active(),
                 "max_minutes": max(1, model.join_secs(int(self.p_max.get_value()), self.p_max_unit.get_active_id() or "min") // 60),
                 "per_day": int(self.p_day.get_value()),
+                "cooldown_secs": 0,  # the wait between visits is the re-entry wait now
             }
             model.check_prompt(new["prompt"])
         else:
