@@ -30,7 +30,7 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V6 ✅ | Monk mode for apps (allow only chosen apps; others are minimised) | Cold Turkey Micromanager, DigitalZen |
 | V7 ✅ | Block tamper tools while locked; protection levels; apps with their own web engine; browser allowlist (extra-profile check still to do) | Cold Turkey, DigitalZen |
 | V8 ✅ | Device blocks ("Frozen Turkey"): lock screen, log out or shut down for a set time (scheduled device blocks still to do) | Cold Turkey |
-| V9 | Writer mode: full-screen writing you can't leave until a goal is met | Cold Turkey Writer |
+| V9 ✅ | Writer mode: full-screen writing you can't leave until a goal is met | Cold Turkey Writer |
 
 ## Not picked yet
 

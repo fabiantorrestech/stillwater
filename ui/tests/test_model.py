@@ -223,3 +223,20 @@ def test_protection_levels():
     assert model.protection_level(s) == "custom"
     assert model.protection_level({}) == "none"
     assert model.parse_name_list("Steam, thunderbird steam") == ["steam", "thunderbird"]
+
+
+def test_writer_helpers():
+    from datetime import datetime, timezone
+
+    from stillwater_ui import writer
+
+    assert writer.count_words("one two  three\nfour") == 4
+    frac, label = writer.progress("words", 4, "a b", 0)
+    assert frac == 0.5 and label == "2 / 4 words"
+    frac, _ = writer.progress("minutes", 10, "", 600)
+    assert frac == 1.0
+    assert writer.file_name("My/essay?", datetime(2026, 12, 7, 9, 5)) == "2026-12-07 0905 Myessay.txt"
+    item = writer.writer_item("words", 500, 90, datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc))
+    assert item["kind"] == "focus" and item["monk_apps"] and item["writer"]
+    assert item["apps"] == ["class:stillwater-writer"]
+    assert item["lock"]["kind"]["type"] == "until"

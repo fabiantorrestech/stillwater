@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Stillwater Writer
+GenericName=Distraction-free writing
+Comment=Write full-screen until you reach your goal
+Exec=stillwater-writer
+Icon=stillwater
+Terminal=false
+Categories=Office;WordProcessor;
+Keywords=write;focus;goal;words;
+StartupWMClass=Stillwater-writer

@@ -441,6 +441,14 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(self.p_sounds)
         box.add(dim("Blocked while you focus, open during breaks. You get a notification at each change."))
 
+        box.add(section("Writer"))
+        row = Gtk.Box(spacing=8)
+        row.add(dim("Full-screen writing you can't leave until you reach a word, character or time goal."))
+        b = Gtk.Button(label="Open Stillwater Writer…")
+        b.connect("clicked", lambda _b: launch_writer())
+        row.pack_end(b, False, False, 0)
+        box.add(row)
+
         box.add(section("Saved sessions"))
         row = Gtk.Box(spacing=8)
         self.saved_combo = Gtk.ComboBoxText(hexpand=True)
@@ -1428,6 +1436,30 @@ class MainWindow(Gtk.ApplicationWindow):
         self.refresh(True)
 
 
+def launch_writer(resume: bool = False) -> None:
+    import shutil
+    import subprocess
+
+    exe = shutil.which("stillwater-writer")
+    if exe:
+        subprocess.Popen([exe] + (["--resume"] if resume else []), start_new_session=True)
+
+
+def writer_running() -> bool:
+    import pathlib
+
+    for p in pathlib.Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            cmd = (p / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(c.endswith(b"stillwater-writer") for c in cmd[:2]):
+            return True
+    return False
+
+
 class StillwaterApp(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
@@ -1499,6 +1531,12 @@ class StillwaterApp(Gtk.Application):
         except DaemonError:
             return True
         views = {v["item"]["id"]: v for v in st.get("items", [])}
+        # A Writer session whose window was closed by force: open it again.
+        self._writer_check = getattr(self, "_writer_check", 0) + 1
+        if self._writer_check % 5 == 0 and any(
+            v["item"].get("writer") and model.is_active(v["status"]) for v in views.values()
+        ) and not writer_running():
+            launch_writer(resume=True)
         for p in st.get("app_prompts", []):
             view = views.get(p["item"])
             if view is None or p["item"] in self.asking:

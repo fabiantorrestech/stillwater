@@ -191,6 +191,7 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         .join(web_action)
         .join(app_action)
         .join(apps_change(old, new))
+        .join(flag(new.writer, old.writer))
         .join(schedule)
         .join(allowance)
         .join(opt_time_later_is_tighter(old.ends_at, new.ends_at))

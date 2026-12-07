@@ -144,6 +144,11 @@ pub enum Request {
         action: DeviceAction,
         minutes: u32,
     },
+    /// Stillwater Writer met its goal: end its session item (only items
+    /// made as Writer sessions).
+    WriterDone {
+        id: ItemId,
+    },
     /// End a device block early: needs the friend password.
     DeviceRelease {
         password: String,

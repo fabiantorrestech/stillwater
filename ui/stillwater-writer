@@ -1,0 +1,9 @@
+#!/usr/bin/python3
+"""Launcher for Stillwater Writer (installed to /usr/local/bin)."""
+import os
+import sys
+
+sys.path.insert(0, os.environ.get("STILLWATER_UI_PATH", "/usr/local/lib/stillwater/ui"))
+from stillwater_ui.writer import main  # noqa: E402
+
+sys.exit(main())

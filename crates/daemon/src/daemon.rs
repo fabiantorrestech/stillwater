@@ -364,6 +364,17 @@ impl Daemon {
             Request::CreateItem { item } => self.create_item(item, now),
             Request::UpdateItem { item } => self.update_item(item, now),
             Request::DeleteItem { id } => self.delete_item(id, now),
+            Request::WriterDone { id } => {
+                let item = self.state.item(id).ok_or_else(|| not_found(id))?;
+                if !item.writer {
+                    return Err(bad("not a Writer session"));
+                }
+                self.state.items.retain(|i| i.id != id);
+                self.runtime.usage.retain(|i| i != id);
+                info!(%id, "writer goal met; session ended");
+                self.persist()?;
+                Ok(Reply::Done)
+            }
             Request::Pause { id, minutes } => self.pause(id, minutes, now),
             Request::RequestUnlock { target } => self.request_unlock(target, now),
             Request::Unlock { target, proof } => self.unlock(target, &proof, now),
@@ -2754,6 +2765,23 @@ mod tests {
             r.ok(R::RequestUnlock { target: t }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
+    }
+
+    #[test]
+    fn writer_done_ends_a_locked_writer_session() {
+        let mut r = Rig::new();
+        let mut i = item("Writer", &[]);
+        i.kind = stillwater_core::item::ItemKind::Focus;
+        i.lock =
+            Some(Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}")));
+        let normal = r.create(i.clone());
+        i.writer = true;
+        let w = r.create(i);
+        assert_eq!(r.err(R::DeleteItem { id: w }), ErrorCode::Locked);
+        assert_eq!(r.err(R::WriterDone { id: normal }), ErrorCode::BadRequest);
+        r.ok(R::WriterDone { id: w });
+        assert!(r.d.state.item(w).is_none());
+        assert!(r.d.state.item(normal).is_some());
     }
 
     #[test]

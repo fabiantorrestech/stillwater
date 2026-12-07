@@ -160,6 +160,9 @@ pub struct BlockItem {
     /// windows are minimised while the item is in force.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub monk_apps: bool,
+    /// A Writer session: Stillwater Writer ends it when the goal is met.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writer: bool,
 }
 
 /// Turns an item on by itself for a while.
@@ -339,6 +342,7 @@ impl BlockItem {
             dnd: false,
             image_blur: false,
             monk_apps: false,
+            writer: false,
         }
     }
 

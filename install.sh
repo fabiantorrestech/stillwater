@@ -40,8 +40,10 @@ rm -rf "$PREFIX/lib/stillwater/ui"
 install -d -m 755 "$PREFIX/lib/stillwater/ui/stillwater_ui"
 install -m 644 ui/stillwater_ui/*.py "$PREFIX/lib/stillwater/ui/stillwater_ui/"
 install -m 755 ui/stillwater-ui "$PREFIX/bin/stillwater-ui"
+install -m 755 ui/stillwater-writer "$PREFIX/bin/stillwater-writer"
 install -d -m 755 "$PREFIX/share/applications" "$PREFIX/share/icons/hicolor/scalable/apps" /etc/xdg/autostart
 install -m 644 system/desktop/stillwater.desktop "$PREFIX/share/applications/stillwater.desktop"
+install -m 644 system/desktop/stillwater-writer.desktop "$PREFIX/share/applications/stillwater-writer.desktop"
 install -m 644 system/desktop/stillwater.svg "$PREFIX/share/icons/hicolor/scalable/apps/stillwater.svg"
 install -m 644 system/desktop/stillwater-ui-autostart.desktop /etc/xdg/autostart/stillwater-ui.desktop
 gtk-update-icon-cache -q "$PREFIX/share/icons/hicolor" 2>/dev/null || true

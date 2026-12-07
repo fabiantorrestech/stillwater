@@ -36,7 +36,7 @@ fi
 
 rm -f /usr/local/sbin/stillwaterd /usr/local/bin/stillwaterctl
 rm -rf /usr/local/libexec/stillwater /etc/stillwater /usr/local/lib/stillwater
-rm -f /usr/local/bin/stillwater-ui /usr/local/share/applications/stillwater.desktop /etc/xdg/autostart/stillwater-ui.desktop
+rm -f /usr/local/bin/stillwater-ui /usr/local/bin/stillwater-writer /usr/local/share/applications/stillwater.desktop /usr/local/share/applications/stillwater-writer.desktop /etc/xdg/autostart/stillwater-ui.desktop
 rm -f /usr/local/share/icons/hicolor/scalable/apps/stillwater.svg
 getent passwd stillwater >/dev/null && userdel stillwater 2>/dev/null || true
 rm -rf /usr/local/share/stillwater /usr/local/share/doc/stillwater
