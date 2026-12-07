@@ -77,22 +77,21 @@ def ask_secret(parent: Gtk.Window | None, title: str, prompt: str) -> str | None
     return text if r == Gtk.ResponseType.OK and text else None
 
 
-def ask_new_password(parent: Gtk.Window | None) -> str | None:
-    """A new lock password, typed twice."""
-    d = Gtk.Dialog(title="Lock password", transient_for=parent, modal=True)
-    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
+def ask_new_password(
+    parent: Gtk.Window | None,
+    title: str = "Lock password",
+    text: str = "Choose a password for this lock (at least 6 characters). It works best if someone else picks it and keeps it.",
+    min_chars: int = 6,
+    cancel: str = "Cancel",
+) -> str | None:
+    """A new password, typed twice."""
+    d = Gtk.Dialog(title=title, transient_for=parent, modal=True)
+    d.add_buttons(cancel, Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
     d.set_default_response(Gtk.ResponseType.OK)
     box = d.get_content_area()
     box.set_spacing(8)
     box.set_border_width(12)
-    box.add(
-        Gtk.Label(
-            label="Choose a password for this lock (at least 6 characters). It works best if someone else picks it and keeps it.",
-            xalign=0,
-            wrap=True,
-            max_width_chars=50,
-        )
-    )
+    box.add(Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=50))
     a = Gtk.Entry(visibility=False, width_chars=40)
     b = Gtk.Entry(visibility=False, activates_default=True, width_chars=40, placeholder_text="again")
     box.add(a)
@@ -103,8 +102,8 @@ def ask_new_password(parent: Gtk.Window | None) -> str | None:
         if r != Gtk.ResponseType.OK:
             d.destroy()
             return None
-        if len(a.get_text()) < 6:
-            message(d, "Too short", "Use at least 6 characters.")
+        if len(a.get_text()) < min_chars:
+            message(d, "Too short", f"Use at least {min_chars} characters.")
         elif a.get_text() != b.get_text():
             message(d, "The passwords differ", "Type the same password twice.")
         else:
@@ -666,6 +665,168 @@ class AppPicker(Gtk.Dialog):
         return out
 
 
+def save_network(parent: Gtk.Window | None, client: Client) -> dict[str, Any] | None:
+    """Pick a network you're on or near and save it under a name.
+    Returns the saved network, or None."""
+    try:
+        nets = client.list_networks(rescan=True)
+    except DaemonError as e:
+        error(parent, e)
+        return None
+    cands = [c for c in nets.get("current", []) + nets.get("nearby", []) if c.get("can_save", True)]
+    seen: set[str] = set()
+    cands = [c for c in cands if not (c["key"] in seen or seen.add(c["key"]))]  # type: ignore[func-returns-value]
+    if not cands:
+        message(parent, "No networks found", "Connect to the network (Wi-Fi or a cable) you want this rule to know, then try again.")
+        return None
+    d = Gtk.Dialog(title="Save a network", transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    box = d.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(12)
+    box.add(Gtk.Label(
+        label="Stillwater remembers how to recognise the network (its name and router), never its password.",
+        xalign=0, wrap=True, max_width_chars=55,
+    ))
+    lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+    lb.get_style_context().add_class("frame")
+    for c in cands:
+        r = Gtk.ListBoxRow()
+        r.cand = c  # type: ignore[attr-defined]
+        row = Gtk.Box(spacing=8, margin=6)
+        icon = "network-wireless-symbolic" if c["kind"] == "wifi" else "network-wired-symbolic"
+        row.add(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
+        row.add(Gtk.Label(label=c["name"], xalign=0, hexpand=True))
+        bits = []
+        if c.get("connected"):
+            bits.append("connected")
+        if c.get("subnet"):
+            bits.append(c["subnet"])
+        if c.get("saved_as"):
+            bits.append("already saved")
+        info = Gtk.Label(label=" · ".join(bits), xalign=1)
+        info.get_style_context().add_class("dim-label")
+        row.add(info)
+        r.add(row)
+        lb.add(r)
+    sw = Gtk.ScrolledWindow(min_content_height=180, hscrollbar_policy=Gtk.PolicyType.NEVER)
+    sw.add(lb)
+    box.add(sw)
+    name = Gtk.Entry(placeholder_text="A name, e.g. Home or Library", activates_default=True)
+    box.add(name)
+    lb.connect("row-selected", lambda _l, r: r and not name.get_text() and name.set_text(r.cand["name"]))  # type: ignore[attr-defined]
+    lb.select_row(lb.get_row_at_index(0))
+    d.show_all()
+    out = None
+    while d.run() == Gtk.ResponseType.OK:
+        r = lb.get_selected_row()
+        if r is None:
+            continue
+        c = r.cand  # type: ignore[attr-defined]
+        try:
+            out = client.save_network(c["key"], name.get_text().strip() or c["name"], add_to=c.get("partly_saved_as"))
+            break
+        except DaemonError as e:
+            error(d, e)
+    d.destroy()
+    return out
+
+
+class PlacesEditor(Gtk.Box):
+    """Where a rule applies: anywhere, only on some networks, or
+    everywhere except some."""
+
+    def __init__(self, client: Client | None, places: dict[str, Any] | None, view_places: dict[str, Any] | None) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.client = client
+        places = places or {"mode": "anywhere"}
+        self.needs = bool(places.get("needs_networks"))
+        self.anywhere = Gtk.RadioButton.new_with_label(None, "Anywhere")
+        self.only = Gtk.RadioButton.new_with_label_from_widget(self.anywhere, "Only on these networks")
+        self.exceptr = Gtk.RadioButton.new_with_label_from_widget(self.anywhere, "Everywhere except these networks")
+        {"only": self.only, "except": self.exceptr}.get(places.get("mode", "anywhere"), self.anywhere).set_active(True)
+        for w in (self.anywhere, self.only, self.exceptr):
+            self.add(w)
+        self.nets = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12, margin_start=24)
+        self.add(self.nets)
+        self.checks: dict[str, Gtk.CheckButton] = {}
+        row = Gtk.Box(spacing=6, margin_start=24)
+        self.add_btn = Gtk.Button(label="Save the network I'm on or near…")
+        self.add_btn.connect("clicked", self._save)
+        row.add(self.add_btn)
+        self.add(row)
+        self.note = Gtk.Label(xalign=0, wrap=True, max_width_chars=60, margin_start=24)
+        self.note.get_style_context().add_class("dim-label")
+        self.add(self.note)
+        if self.needs:
+            warn = Gtk.Label(xalign=0, wrap=True, max_width_chars=60, margin_start=24)
+            warn.set_markup("<b>Pick the networks again.</b> This rule came from a backup without its networks, "
+                            "so until you do it applies everywhere.")
+            self.add(warn)
+        chosen = set(places.get("networks") or [])
+        known: dict[str, dict[str, Any]] = {}
+        for n in (view_places or {}).get("networks") or []:
+            known[n["id"]] = n
+        saved = []
+        if client is not None:
+            try:
+                saved = client.list_networks().get("saved", [])
+            except DaemonError:
+                saved = []
+        for n in saved:
+            known[n["id"]] = n
+        for nid in chosen:
+            known.setdefault(nid, {"id": nid, "label": nid, "kind": "wifi"})
+        for n in known.values():
+            self._add_check(n, n["id"] in chosen)
+        for w in (self.anywhere, self.only, self.exceptr):
+            w.connect("toggled", lambda _w: self._sync())
+        self._sync()
+
+    def _add_check(self, n: dict[str, Any], on: bool) -> None:
+        kind = "Wi-Fi" if n.get("kind") == "wifi" else "wired"
+        here = " (here now)" if n.get("here") else ""
+        cb = Gtk.CheckButton(label=f"{n.get('label') or n['id']} · {kind}{here}", active=on)
+        self.checks[n["id"]] = cb
+        self.nets.add(cb)
+        cb.show()
+
+    def _save(self, _b: Gtk.Button) -> None:
+        if self.client is None:
+            return
+        n = save_network(self.get_toplevel(), self.client)
+        if n:
+            if n["id"] in self.checks:
+                self.checks[n["id"]].set_active(True)
+            else:
+                self._add_check(n, True)
+            self.nets.show_all()
+
+    def _sync(self) -> None:
+        some = not self.anywhere.get_active()
+        self.nets.set_sensitive(some)
+        self.add_btn.set_sensitive(some and self.client is not None)
+        if self.only.get_active():
+            self.note.set_text("In force only while the computer is on one of these. While the rule is locked, "
+                               "turning Wi-Fi off or unplugging doesn't end it: it holds until another network is seen.")
+        elif self.exceptr.get_active():
+            self.note.set_text("In force everywhere else, and whenever Stillwater can't tell where the computer is.")
+        else:
+            self.note.set_text("")
+
+    def result(self) -> dict[str, Any] | None:
+        if self.anywhere.get_active():
+            return None
+        ids = sorted(i for i, cb in self.checks.items() if cb.get_active())
+        mode = "only" if self.only.get_active() else "except"
+        if not ids:
+            if self.needs:
+                return {"mode": mode, "needs_networks": True}
+            raise ValueError("pick at least one network for “Where”, or choose Anywhere")
+        return {"mode": mode, "networks": ids}
+
+
 class TimePicker(Gtk.ComboBoxText):
     """A time of day in the clock style from Settings: pick one from the
     list (every half hour) or type any time ("11:59 PM", "21:30", "9pm")."""
@@ -795,7 +956,14 @@ class WeekEditor(Gtk.Grid):
 class ItemEditor(Gtk.Dialog):
     """Create or edit a block. `result()` gives the item to send."""
 
-    def __init__(self, parent: Gtk.Window | None, item: dict[str, Any] | None = None, presets: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        parent: Gtk.Window | None,
+        item: dict[str, Any] | None = None,
+        presets: list[str] | None = None,
+        client: Client | None = None,
+        view: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(title="Edit rule" if item else "New rule", transient_for=parent, modal=True)
         self.set_default_size(560, 640)
         self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
@@ -933,6 +1101,13 @@ class ItemEditor(Gtk.Dialog):
         gap()
         g.attach(label("When"), 0, row, 1, 1)
         g.attach(sbox, 1, row, 1, 1)
+        row += 1
+
+        # Where
+        self.places = PlacesEditor(client, (item or {}).get("places"), (view or {}).get("places"))
+        gap()
+        g.attach(label("Where"), 0, row, 1, 1)
+        g.attach(self.places, 1, row, 1, 1)
         row += 1
 
         # Allowance
@@ -1266,6 +1441,11 @@ class ItemEditor(Gtk.Dialog):
             new["schedule"] = self.week.schedule()
         else:
             new["schedule"] = {"type": "always"}
+        places = self.places.result()
+        if places is None:
+            new.pop("places", None)
+        else:
+            new["places"] = places
         if self.a_daily.get_active():
             minutes = model.join_minutes(int(self.daily_min.get_value()), self.daily_unit.get_active_id() or "min")
             period = self.daily_period.get_active_id() or "day"

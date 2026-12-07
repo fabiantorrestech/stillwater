@@ -1,5 +1,5 @@
 {
- "about": "A bank of test rules covering every setting. Times written as \"@now\", \"@now+90m\", \"@now+3h\" or \"@now+2d\" are filled in when loaded (testing/bank.py). Every name starts with \"Test: \". Sites use the reserved .test domain so nothing real is blocked.",
+ "about": "A bank of test rules covering every setting. Times written as \"@now\", \"@now+90m\", \"@now+3h\" or \"@now+2d\" are filled in when loaded (testing/bank.py). Every name starts with \"Test: \". Sites use the reserved .test domain so nothing real is blocked. Rules that depend on a network can't name a real one here; scripts/sandbox.sh users save their own network under Settings > Saved networks.",
  "rules": [
   {
    "name": "Test: sites, words and a list",
@@ -778,6 +778,60 @@
      "type": "until",
      "at": "@now+30m"
     }
+   }
+  },
+  {
+   "name": "Test: only on networks to pick again",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-work-distraction.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "places": {
+    "mode": "only",
+    "needs_networks": true
+   }
+  },
+  {
+   "name": "Test: everywhere except networks to pick again",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-work-distraction.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "places": {
+    "mode": "except",
+    "needs_networks": true
    }
   }
  ]

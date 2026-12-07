@@ -83,7 +83,7 @@ class ItemRow(Gtk.ListBoxRow):
         top.pack_end(self.status, False, False, 0)
         text.add(top)
         text.add(dim(model.summary(item)))
-        extra = " · ".join(x for x in (model.schedule_text(item), model.lock_text(item.get("lock")) + (" (closed)" if view["locked"] else "")) if x)
+        extra = " · ".join(x for x in (model.schedule_text(item), model.places_text(view), model.lock_text(item.get("lock")) + (" (closed)" if view["locked"] else "")) if x)
         self.extra = dim(extra)
         text.add(self.extra)
         self.phase = dim("")
@@ -130,7 +130,7 @@ class ItemRow(Gtk.ListBoxRow):
         ctx = self.status.get_style_context()
         for c in ("sw-status-blocking", "sw-status-allowed", "sw-status-idle"):
             ctx.remove_class(c)
-        ctx.add_class({"blocking": "sw-status-blocking", "gated": "sw-status-blocking", "allowed": "sw-status-allowed", "unlimited": "sw-status-allowed"}.get(st["type"], "sw-status-idle"))
+        ctx.add_class({"blocking": "sw-status-blocking", "gated": "sw-status-blocking", "allowed": "sw-status-allowed", "unlimited": "sw-status-allowed", "elsewhere": "sw-status-idle"}.get(st["type"], "sw-status-idle"))
         cycle = view.get("cycle")
         self.start_round.set_visible(bool(cycle and cycle["phase"] == "waiting"))
         self.brk.set_visible(bool(view["item"].get("breaks")) and st["type"] in ("blocking", "gated"))
@@ -879,6 +879,18 @@ class MainWindow(Gtk.ApplicationWindow):
             row.add(b)
         box.add(row)
 
+        box.add(section("Saved networks"))
+        box.add(dim("Networks your rules can depend on (Where, in a rule). Stillwater keeps how to recognise them, encrypted, never their passwords."))
+        self.s_nets = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.s_nets.get_style_context().add_class("frame")
+        box.add(self.s_nets)
+        row = Gtk.Box(spacing=8)
+        b = Gtk.Button(label="Save the network I'm on or near…")
+        b.connect("clicked", lambda _b: (dialogs.save_network(self, self.client), self._fill_networks()))
+        row.add(b)
+        box.add(row)
+        self._fill_networks()
+
         box.add(section("Backup & restore"))
         box.add(dim("Saves every rule and setting to a file (no passwords or keys). Restoring adds the rules; locked rules and locked settings are never loosened."))
         row = Gtk.Box(spacing=8)
@@ -1309,9 +1321,75 @@ class MainWindow(Gtk.ApplicationWindow):
         self._settings_cache = None
         self.refresh(True)
 
-    def _export_backup(self, _b: Gtk.Button) -> None:
+    def _fill_networks(self) -> None:
+        for r in self.s_nets.get_children():
+            r.destroy()
         try:
-            backup = self.client.export()
+            saved = self.client.list_networks().get("saved", [])
+        except DaemonError:
+            saved = []
+        if not saved:
+            e = dim("None yet.")
+            e.set_margin_top(8)
+            e.set_margin_bottom(8)
+            e.set_margin_start(10)
+            self.s_nets.add(e)
+        for n in saved:
+            row = Gtk.Box(spacing=8, margin=6)
+            icon = "network-wireless-symbolic" if n.get("kind") == "wifi" else "network-wired-symbolic"
+            row.add(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU))
+            row.add(Gtk.Label(label=n.get("label") or n["id"], xalign=0, hexpand=True))
+            bits = [n.get("ssid") or n.get("subnet") or ""]
+            if n.get("here"):
+                bits.append("here now")
+            if n.get("used_by"):
+                bits.append(f"used by {len(n['used_by'])} rule{'s' if len(n['used_by']) > 1 else ''}")
+            row.add(dim(" · ".join(b for b in bits if b)))
+            for text, cb in (("Rename…", self._rename_network), ("Forget", self._forget_network)):
+                b = Gtk.Button(label=text)
+                b.connect("clicked", lambda _b, n=n, cb=cb: cb(n))
+                row.add(b)
+            self.s_nets.add(row)
+        self.s_nets.show_all()
+
+    def _rename_network(self, n: dict[str, Any]) -> None:
+        label = dialogs.ask_text(self, "Rename network", "A new name:", n.get("label", ""))
+        if label:
+            try:
+                self.client.rename_network(n["id"], label)
+            except DaemonError as e:
+                dialogs.error(self, e)
+        self._fill_networks()
+        self.refresh(True)
+
+    def _forget_network(self, n: dict[str, Any]) -> None:
+        if not dialogs.confirm(self, f"Forget “{n.get('label')}”?", "Rules stop recognising it. A rule that applied only on this network then applies everywhere until you pick another.", "Forget"):
+            return
+        try:
+            self.client.forget_network(n["id"])
+        except DaemonError as e:
+            dialogs.error(self, e)
+        self._fill_networks()
+        self.refresh(True)
+
+    def _export_backup(self, _b: Gtk.Button) -> None:
+        password = None
+        try:
+            saved = self.client.list_networks().get("saved", [])
+        except DaemonError:
+            saved = []
+        if saved:
+            password = dialogs.ask_new_password(
+                self,
+                "Include your saved networks?",
+                f"You have {len(saved)} saved network{'s' if len(saved) > 1 else ''}. To include them, choose a backup password "
+                "(at least 8 characters): they are encrypted with it, and you'll need it to restore them. "
+                "Leave them out and restored rules keep all their settings, but you pick their networks again.",
+                min_chars=8,
+                cancel="Leave them out",
+            )
+        try:
+            backup = self.client.export(password)
         except DaemonError as e:
             dialogs.error(self, e)
             return
@@ -1344,11 +1422,25 @@ class MainWindow(Gtk.ApplicationWindow):
         d.destroy()
         if resp not in (Gtk.ResponseType.OK, 2):
             return
-        try:
-            r = self.client.import_backup(backup, replace=resp == 2)
-        except DaemonError as e:
-            dialogs.error(self, e)
-            return
+        password, skip = None, False
+        while True:
+            if backup.get("networks") and password is None and not skip:
+                password = dialogs.ask_secret(
+                    self, "Backup password",
+                    "This backup includes saved networks, encrypted with a password. Type it to restore them, "
+                    "or Cancel to restore without them (you'll pick the rules' networks again).",
+                )
+                skip = password is None
+            try:
+                r = self.client.import_backup(backup, replace=resp == 2, password=password, skip_networks=skip)
+                break
+            except DaemonError as e:
+                if e.code == "wrong_proof" and password:
+                    dialogs.message(self, "Wrong backup password", "Nothing was restored. Try again, or Cancel to restore without the networks.")
+                    password = None
+                    continue
+                dialogs.error(self, e)
+                return
         lines = [f"Added {len(r.get('created', []))} rules.", "Settings restored." if r.get("settings_applied") else "Settings not changed."]
         lines += [f"• {s}" for s in r.get("skipped", [])]
         dialogs.message(self, "Backup restored", "\n".join(lines))
@@ -1476,7 +1568,8 @@ class MainWindow(Gtk.ApplicationWindow):
             names |= {i["preset"] for i in self.client.lists()}
         except DaemonError:
             pass
-        ed = dialogs.ItemEditor(self, item or preset, sorted(names))
+        view = next((v for v in self._views if item and v["item"]["id"] == item["id"]), None)
+        ed = dialogs.ItemEditor(self, item or preset, sorted(names), client=self.client, view=view)
         while ed.run() == Gtk.ResponseType.OK:
             try:
                 new = ed.result()

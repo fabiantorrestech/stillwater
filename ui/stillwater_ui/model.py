@@ -461,6 +461,8 @@ def status_text(status: dict[str, Any], now: datetime) -> str:
         return f"Starts in {fmt_minutes(m)}" if m is not None else "Not scheduled"
     if kind == "unlimited":
         return "Allowed — no time limit"
+    if kind == "elsewhere":
+        return "Not here — another network"
     if kind == "allowed":
         if status.get("remaining_secs") is None:
             return "Allowed"
@@ -537,6 +539,18 @@ def week_text(s: dict[str, Any], clock_24h: bool | None = None) -> list[str]:
         else:
             groups.append(([d], ranges))
     return [f"{_day_span(days)} {', '.join(fmt_range(r, clock_24h) for r in ranges)}" for days, ranges in groups]
+
+
+def places_text(view: dict[str, Any]) -> str:
+    """Where a rule applies, in a few words ("only on Home, Library")."""
+    p = view.get("places") or {}
+    mode = (view["item"].get("places") or {}).get("mode", p.get("mode", "anywhere"))
+    if mode == "anywhere":
+        return ""
+    if p.get("needs_networks") or (view["item"].get("places") or {}).get("needs_networks"):
+        return "networks to pick again (applies everywhere until then)"
+    names = ", ".join(n.get("label") or n["id"] for n in p.get("networks") or []) or "chosen networks"
+    return f"only on {names}" if mode == "only" else f"everywhere except {names}"
 
 
 def _day_span(days: list[str]) -> str:

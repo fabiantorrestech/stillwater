@@ -106,7 +106,7 @@ def test_daemon_accepts_and_keeps_every_rule(rule, sandbox):
     got = sandbox.get_item(item_id)
     got = got.get("item", got)
     for key in ("name", "kind", "web", "apps", "schedule", "allowance", "prompt", "autostart", "breaks", "reminders",
-                "web_action", "app_action", "dnd", "image_blur", "monk_apps", "writer"):
+                "web_action", "app_action", "dnd", "image_blur", "monk_apps", "writer", "places"):
         if key not in rule:
             continue
         want, have = rule[key], got.get(key)

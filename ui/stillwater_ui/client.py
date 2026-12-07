@@ -121,11 +121,37 @@ class Client:
     def friend_status(self) -> dict[str, Any]:
         return self.call({"op": "friend_status"})
 
-    def export(self) -> dict[str, Any]:
-        return self.call({"op": "export"})["backup"]
+    def export(self, password: str | None = None) -> dict[str, Any]:
+        """A backup. With `password`, saved networks are included,
+        encrypted with it; without, they are left out."""
+        req: dict[str, Any] = {"op": "export"}
+        if password:
+            req["password"] = password
+        return self.call(req)["backup"]
 
-    def import_backup(self, backup: dict[str, Any], replace: bool = False) -> dict[str, Any]:
-        return self.call({"op": "import", "backup": backup, "replace": replace})
+    def import_backup(self, backup: dict[str, Any], replace: bool = False, password: str | None = None, skip_networks: bool = False) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "import", "backup": backup, "replace": replace}
+        if password:
+            req["password"] = password
+        if skip_networks:
+            req["skip_networks"] = True
+        return self.call(req)
+
+    def list_networks(self, rescan: bool = False) -> dict[str, Any]:
+        """Current and nearby networks, and the saved ones."""
+        return self.call({"op": "list_networks", "rescan": rescan})
+
+    def save_network(self, key: str, label: str, add_to: str | None = None) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "save_network", "key": key, "label": label}
+        if add_to:
+            req["add_to"] = add_to
+        return self.call(req)["network"]
+
+    def rename_network(self, net_id: str, label: str) -> None:
+        self.call({"op": "rename_network", "id": net_id, "label": label})
+
+    def forget_network(self, net_id: str) -> None:
+        self.call({"op": "forget_network", "id": net_id})
 
     def open_prompt(self, item_id: int) -> int:
         """Start a gentle prompt's wait; returns seconds still to wait."""
