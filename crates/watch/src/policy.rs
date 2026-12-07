@@ -62,6 +62,7 @@ impl Policy {
                 Some(stillwater_core::ItemStatus::Gated {
                     remaining_secs,
                     sessions_left,
+                    wait_started,
                 }),
                 Some(p),
             ) => Some(stillwater_proto::ext::PromptPage {
@@ -71,6 +72,7 @@ impl Policy {
                 remaining_secs: *remaining_secs,
                 sessions_left: *sessions_left,
                 min_intent_chars: self.state.settings.min_intent_chars,
+                wait_started: wait_started.map(|t| t.to_string()),
             }),
             _ => None,
         };

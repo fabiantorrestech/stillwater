@@ -141,11 +141,12 @@ pub struct BlockItem {
     pub prompt: Option<Prompt>,
 }
 
-/// A gentle prompt in front of an item's sites and apps.
+/// A gentle prompt in front of an item's allowance.
 ///
-/// With a time allowance the prompt guards the allowance: you pass it to
-/// spend allowed time, and once the allowance is used up the item blocks.
-/// Without one, each pass lets you in for up to `max_minutes`.
+/// It only does something when the item has a time allowance: you pass the
+/// prompt to spend allowed time (only time actually on the site counts),
+/// and once the allowance is used up the item blocks. An item that blocks
+/// the whole time stays fully blocked: the stricter rule wins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
     /// Seconds to wait before you may continue.
@@ -159,6 +160,9 @@ pub struct Prompt {
     /// Sessions allowed per day (0 = no limit).
     #[serde(default)]
     pub per_day: u32,
+    /// After a session ends, seconds before another may start.
+    #[serde(default)]
+    pub cooldown_secs: u32,
 }
 
 /// Default shortest intent for gentle prompts.
@@ -170,8 +174,8 @@ fn default_min_intent() -> u32 {
     DEFAULT_MIN_INTENT_CHARS
 }
 
-/// Longest gentle-prompt wait.
-pub const MAX_PROMPT_WAIT_SECS: u32 = 3600;
+/// Longest gentle-prompt wait or cooldown: one week.
+pub const MAX_PROMPT_WAIT_SECS: u32 = 7 * 24 * 3600;
 
 impl Prompt {
     pub fn validate(&self) -> Result<(), PolicyError> {
@@ -180,9 +184,9 @@ impl Prompt {
                 "a prompt session must be 1 minute to 24 hours".into(),
             ));
         }
-        if self.wait_secs > MAX_PROMPT_WAIT_SECS {
+        if self.wait_secs > MAX_PROMPT_WAIT_SECS || self.cooldown_secs > MAX_PROMPT_WAIT_SECS {
             return Err(PolicyError::Item(
-                "the prompt wait can be at most 1 hour".into(),
+                "the prompt wait and cooldown can be at most 7 days".into(),
             ));
         }
         Ok(())
@@ -194,6 +198,7 @@ impl Prompt {
         self.wait_secs >= other.wait_secs
             && self.max_minutes <= other.max_minutes
             && per_day(self.per_day) <= per_day(other.per_day)
+            && self.cooldown_secs >= other.cooldown_secs
             && (self.ask_intent || !other.ask_intent)
     }
 }

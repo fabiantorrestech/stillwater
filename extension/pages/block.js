@@ -58,6 +58,7 @@ if (promptInfo && !q.get("offline")) {
   $("title").textContent = `“${q.get("name") ?? "This site"}” — are you sure?`;
   $("prompt").hidden = false;
   $("foot").hidden = true;
+  // Start the wait (the daemon keeps it if it is already running).
   api.runtime.sendMessage({ type: "open-prompt", item }).catch(() => {});
   const fmt = (m) => (m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`);
   let cap = promptInfo.max_minutes;
@@ -82,11 +83,19 @@ if (promptInfo && !q.get("offline")) {
     $("intent").hidden = true;
     $("intent-label").hidden = true;
   }
-  const end = Date.now() + promptInfo.wait_secs * 1000;
+  const started = promptInfo.wait_started ? Date.parse(promptInfo.wait_started) : NaN;
+  const end = (Number.isFinite(started) ? started : Date.now()) + promptInfo.wait_secs * 1000;
+  const span = (s) => {
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (d) return `${d} d ${h} h`;
+    if (h) return `${h} h ${String(m).padStart(2, "0")} min`;
+    if (m) return `${m} min ${String(sec).padStart(2, "0")} s`;
+    return `${sec} s`;
+  };
   const tick = () => {
     const s = Math.ceil((end - Date.now()) / 1000);
     if (s > 0) {
-      $("wait").textContent = `You can continue in ${s} s.`;
+      $("wait").textContent = `You can continue in ${span(s)}.` + (s > 120 ? " You can leave and come back; the wait keeps running." : "");
       setTimeout(tick, 250);
     } else {
       $("breath").textContent = "Still want to go in?";

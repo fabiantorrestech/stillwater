@@ -190,6 +190,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.set_icon_name("stillwater")
         self.connect("delete-event", self._on_close)
         self._last_items: str | None = None
+        self._week_key: str | None = None
+        self._views: list[dict[str, Any]] = []
         self.rows: dict[int, ItemRow] = {}
         self.presets: list[str] = sorted(p.stem for p in data_dir("presets").glob("*.txt"))
         self.templates = model.load_templates(data_dir("templates"))
@@ -307,14 +309,39 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # pages -----------------------------------------------------------------
 
+    def _show_view(self) -> None:
+        week = self.view_week.get_active()
+        self.week.set_visible(week)
+        if week:
+            self.week.show_all()
+        self.list.set_visible(not week and bool(self._views))
+        self.empty.set_visible(not self._views)
+
     def _blocks_page(self) -> Gtk.Widget:
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16)
         scroll.add(box)
+        bar = Gtk.Box(spacing=0, halign=Gtk.Align.END)
+        bar.get_style_context().add_class("linked")
+        self.view_list = Gtk.RadioButton.new_with_label(None, "List")
+        self.view_week = Gtk.RadioButton.new_with_label_from_widget(self.view_list, "Week")
+        for b, icon in ((self.view_list, "view-list-symbolic"), (self.view_week, "x-office-calendar-symbolic")):
+            b.set_mode(False)
+            b.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+            b.set_always_show_image(True)
+            bar.add(b)
+        self.view_week.set_tooltip_text("See when each block is in force this week")
+        box.add(bar)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.list.get_style_context().add_class("frame")
         self.empty = dim("No blocks yet. Use + or a template, or start a focus session.")
         box.add(self.empty)
+        from .week import WeekView
+
+        self.week = WeekView()
+        self.week.set_no_show_all(True)
+        self.view_week.connect("toggled", lambda _b: self._show_view())
+        box.add(self.week)
         box.add(self.list)
         self.footer = dim("")
         box.add(self.footer)
@@ -661,8 +688,12 @@ class MainWindow(Gtk.ApplicationWindow):
             for v in views:
                 if (r := self.rows.get(v["item"]["id"])) is not None:
                     r.update(v)
-        self.empty.set_visible(not views)
-        self.list.set_visible(bool(views))
+        self._views = views
+        if force or key != self._week_key:
+            self._week_key = key
+            self.week.set_items([v["item"] for v in views])
+        self.week.area.queue_draw()
+        self._show_view()
         blocking = sum(1 for v in views if v["status"]["type"] == "blocking")
         self.footer.set_text(f"{blocking} blocking now · {st.get('hosts_entries', 0)} hosts entries · version {st.get('version', '?')}")
         self._update_browsers(st)

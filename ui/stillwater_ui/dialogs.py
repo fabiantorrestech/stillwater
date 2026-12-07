@@ -136,7 +136,7 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
     def tick() -> bool:
         left = int(end - GLib.get_monotonic_time() / 1e6 + 0.999)
         if left > 0:
-            head.set_text(f"Take a breath. You can continue in {left} s.")
+            head.set_text(f"Take a breath. You can continue in {model.fmt_secs(left)}.")
             go.set_sensitive(False)
             return True
         head.set_text("Still want to go in?")
@@ -609,15 +609,26 @@ class ItemEditor(Gtk.Dialog):
         g.attach(abox, 1, row, 1, 1)
         row += 1
 
-        # Gentle prompt
+        # Gentle prompt (only in front of an allowance)
         pr = (item or {}).get("prompt")
         self.p_on = Gtk.CheckButton(label="Ask before letting me in (gentle prompt)")
         self.p_on.set_active(bool(pr))
-        pr = pr or {"wait_secs": 15, "ask_intent": True, "max_minutes": 15, "per_day": 0}
-        self.p_wait = Gtk.SpinButton.new_with_range(0, 3600, 5)
-        self.p_wait.set_value(pr.get("wait_secs", 15))
-        self.p_max = Gtk.SpinButton.new_with_range(1, 1440, 5)
-        self.p_max.set_value(pr.get("max_minutes", 15))
+        pr = pr or {"wait_secs": 15, "ask_intent": True, "max_minutes": 15, "per_day": 0, "cooldown_secs": 0}
+
+        def amount(secs: int, units: tuple[str, ...], hi: int = 999) -> tuple[Gtk.SpinButton, Gtk.ComboBoxText]:
+            n, unit = model.split_secs(int(secs), units)
+            spin = Gtk.SpinButton.new_with_range(0, hi, 1)
+            spin.set_value(n)
+            combo = Gtk.ComboBoxText()
+            for u in units:
+                combo.append(u, model.SECS_UNIT_NAMES[u])
+            combo.set_active_id(unit)
+            return spin, combo
+
+        self.p_wait, self.p_wait_unit = amount(pr.get("wait_secs", 15), ("sec", "min", "hours", "days"))
+        self.p_max, self.p_max_unit = amount(int(pr.get("max_minutes", 15)) * 60, ("min", "hours"), 1440)
+        self.p_max.set_range(1, 1440)
+        self.p_cool, self.p_cool_unit = amount(pr.get("cooldown_secs", 0), ("sec", "min", "hours", "days"))
         self.p_day = Gtk.SpinButton.new_with_range(0, 100, 1)
         self.p_day.set_value(pr.get("per_day", 0))
         self.p_intent = Gtk.CheckButton(label="Ask what I'm there to do (shown on screen while I'm in)")
@@ -625,25 +636,34 @@ class ItemEditor(Gtk.Dialog):
         pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         pbox.add(self.p_on)
         self.p_details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=24)
-        r = Gtk.Box(spacing=6)
-        for w in (Gtk.Label(label="Wait"), self.p_wait, Gtk.Label(label="seconds, then up to"), self.p_max, Gtk.Label(label="minutes per visit")):
-            r.add(w)
-        self.p_details.add(r)
-        r = Gtk.Box(spacing=6)
-        for w in (Gtk.Label(label="At most"), self.p_day, Gtk.Label(label="visits a day (0 = no limit)")):
-            r.add(w)
-        self.p_details.add(r)
+        for widgets in (
+            (Gtk.Label(label="Wait"), self.p_wait, self.p_wait_unit, Gtk.Label(label="then up to"), self.p_max, self.p_max_unit, Gtk.Label(label="per visit")),
+            (Gtk.Label(label="After a visit, wait"), self.p_cool, self.p_cool_unit, Gtk.Label(label="before the next one")),
+            (Gtk.Label(label="At most"), self.p_day, Gtk.Label(label="visits a day (0 = no limit)")),
+        ):
+            r = Gtk.Box(spacing=6)
+            for w in widgets:
+                r.add(w)
+            self.p_details.add(r)
         self.p_details.add(self.p_intent)
         ph = Gtk.Label(
-            label="Instead of a flat block, the page asks you to pause and say why you came. "
-            "With an allowance, the visits use it up; without one, each visit lets you in for the time you choose.",
+            label="The page asks you to pause and say why you came, then lets you in. Only the time you actually spend "
+            "on the site comes out of the allowance: use 10 minutes of a 20-minute visit and only 10 are gone.",
             xalign=0, wrap=True, max_width_chars=60,
         )
         ph.get_style_context().add_class("dim-label")
         self.p_details.add(ph)
         pbox.add(self.p_details)
-        self.p_on.connect("toggled", lambda _w: self.p_details.set_sensitive(self.p_on.get_active()))
-        self.p_details.set_sensitive(self.p_on.get_active())
+        self.p_note = Gtk.Label(
+            label="Prompts work in front of an allowance. While this block is set to “Blocked the whole time”, "
+            "the stricter setting wins and the prompt is off.",
+            xalign=0, wrap=True, max_width_chars=60,
+        )
+        self.p_note.get_style_context().add_class("dim-label")
+        self.p_note.set_no_show_all(True)
+        pbox.add(self.p_note)
+        for w in (self.p_on, self.a_none, self.a_daily, self.a_rot):
+            w.connect("toggled", lambda _w: self._prompt_sensitive())
         g.attach(label("Prompt"), 0, row, 1, 1)
         g.attach(pbox, 1, row, 1, 1)
         row += 1
@@ -691,6 +711,13 @@ class ItemEditor(Gtk.Dialog):
         self.show_all()
         self._lock_changed()
         self._kind_changed()
+        self._prompt_sensitive()
+
+    def _prompt_sensitive(self) -> None:
+        flat = self.a_none.get_active()
+        self.p_on.set_sensitive(not flat)
+        self.p_details.set_sensitive(self.p_on.get_active() and not flat)
+        self.p_note.set_visible(flat and self.p_on.get_active())
 
     def _kind_changed(self) -> None:
         on = not self.focus.get_active()
@@ -778,10 +805,11 @@ class ItemEditor(Gtk.Dialog):
             new["allowance"] = {"type": "none"}
         if self.p_on.get_active():
             new["prompt"] = {
-                "wait_secs": int(self.p_wait.get_value()),
+                "wait_secs": model.join_secs(int(self.p_wait.get_value()), self.p_wait_unit.get_active_id() or "sec"),
                 "ask_intent": self.p_intent.get_active(),
-                "max_minutes": int(self.p_max.get_value()),
+                "max_minutes": max(1, model.join_secs(int(self.p_max.get_value()), self.p_max_unit.get_active_id() or "min") // 60),
                 "per_day": int(self.p_day.get_value()),
+                "cooldown_secs": model.join_secs(int(self.p_cool.get_value()), self.p_cool_unit.get_active_id() or "min"),
             }
         else:
             new.pop("prompt", None)

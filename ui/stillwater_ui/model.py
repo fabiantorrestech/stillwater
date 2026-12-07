@@ -561,3 +561,105 @@ def hud_markup(rows: list[str], cfg: dict[str, Any]) -> str:
             attrs.append(f'foreground="{_hex(cfg.get("text_color"), "#e6ece9")}"')
         out.append(f"<span {' '.join(attrs)}>{escape(r, quote=False)}</span>")
     return "\n".join(out)
+
+
+SECS_UNITS = {"sec": 1, "min": 60, "hours": 3600, "days": 86400}
+SECS_UNIT_NAMES = {"sec": "seconds", "min": "minutes", "hours": "hours", "days": "days"}
+
+
+def split_secs(secs: int, units: tuple[str, ...] = ("sec", "min", "hours", "days")) -> tuple[int, str]:
+    """The largest of `units` that divides `secs` evenly: 7200 → (2, "hours")."""
+    for u in sorted(units, key=lambda u: -SECS_UNITS[u]):
+        if secs >= SECS_UNITS[u] and secs % SECS_UNITS[u] == 0:
+            return secs // SECS_UNITS[u], u
+    smallest = min(units, key=lambda u: SECS_UNITS[u])
+    return secs // SECS_UNITS[smallest], smallest
+
+
+def join_secs(amount: int, unit: str) -> int:
+    return amount * SECS_UNITS.get(unit, 1)
+
+
+def fmt_secs(s: int) -> str:
+    d, rem = divmod(max(0, int(s)), 86400)
+    h, rem = divmod(rem, 3600)
+    m, sec = divmod(rem, 60)
+    if d:
+        return f"{d} d {h} h" if h else f"{d} d"
+    if h:
+        return f"{h} h {m:02d} min" if m else f"{h} h"
+    if m:
+        return f"{m} min {sec:02d} s" if sec else f"{m} min"
+    return f"{sec} s"
+
+
+def _hhmm(t: str) -> int:
+    h, m = t.split(":")
+    return int(h) * 60 + int(m)
+
+
+def week_start(now: datetime) -> datetime:
+    """Local midnight on the Monday of `now`'s week."""
+    local = now.astimezone()
+    monday = local - timedelta(days=local.weekday())
+    return monday.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int, int]]:
+    """When `item` is in force during the week beginning `start` (local
+    Monday midnight): (day 0–6, start minute, end minute) pieces, split at
+    midnight. Turned-off and finished items are never in force."""
+    if not item.get("enabled", True):
+        return []
+    week_end = start + timedelta(days=7)
+    raw: list[tuple[datetime, datetime]] = []
+    s = item.get("schedule", {"type": "always"})
+    if s.get("type") == "weekly":
+        for d in range(-1, 7):  # the day before, for ranges past midnight
+            day = start + timedelta(days=d)
+            for r in s.get(DAYS[d % 7], []):
+                a, b = (_hhmm(x) for x in r.split("-"))
+                t0 = day + timedelta(minutes=a)
+                t1 = day + timedelta(minutes=b if b > a else b + 1440)
+                raw.append((t0, t1))
+    elif s.get("type") == "cycle":
+        t = parse_time(s["start"]).astimezone()
+        work, brk = timedelta(minutes=s["work_minutes"]), timedelta(minutes=s["break_minutes"])
+        for _ in range(int(s.get("rounds", 1))):
+            raw.append((t, t + work))
+            t += work + brk
+    else:
+        raw.append((start, week_end))
+    lo, hi = start, week_end
+    if item.get("ends_at"):
+        hi = min(hi, parse_time(item["ends_at"]).astimezone())
+        if item.get("created_at"):
+            lo = max(lo, parse_time(item["created_at"]).astimezone())
+    out: list[tuple[int, int, int]] = []
+    for t0, t1 in raw:
+        t0, t1 = max(t0, lo), min(t1, hi)
+        while t0 < t1:
+            day = (t0 - start).days
+            midnight = start + timedelta(days=day + 1)
+            piece_end = min(t1, midnight)
+            day_start = start + timedelta(days=day)
+            a = int((t0 - day_start).total_seconds() // 60)
+            b = int((piece_end - day_start).total_seconds() // 60)
+            if 0 <= day < 7 and b > a:
+                out.append((day, a, b))
+            t0 = piece_end
+    return sorted(out)
+
+
+def week_kind(item: dict[str, Any]) -> str:
+    """How an item blocks, for the week view's legend."""
+    a = item.get("allowance", {"type": "none"})
+    if item.get("kind") == "focus":
+        kind = "allow-list"
+    elif a["type"] == "none":
+        kind = "blocked"
+    elif item.get("prompt"):
+        kind = "allowance + prompt"
+    else:
+        kind = "allowance"
+    return kind

@@ -124,8 +124,6 @@ pub struct Daemon {
     preset_dirs: Vec<std::path::PathBuf>,
     /// Bumped whenever presets are reloaded; sent to the watcher.
     presets_rev: u64,
-    /// When each item's gentle-prompt wait started.
-    prompt_opened: BTreeMap<ItemId, Timestamp>,
 }
 
 /// Daemon-side state of the watcher link.
@@ -192,6 +190,9 @@ fn from_secret(e: &SecretError) -> (ErrorCode, String) {
     }
 }
 
+/// After a prompt's wait, how long it stays usable before starting over.
+const PROMPT_GRACE_SECS: i64 = 30 * 60;
+
 fn internal(e: impl std::fmt::Display) -> (ErrorCode, String) {
     (ErrorCode::Internal, e.to_string())
 }
@@ -232,7 +233,6 @@ impl Daemon {
             lists: crate::lists::Lists::disabled(),
             preset_dirs: Vec::new(),
             presets_rev: 0,
-            prompt_opened: BTreeMap::new(),
         })
     }
 
@@ -420,7 +420,7 @@ impl Daemon {
                 intent,
             } => self.start_session(id, minutes, &intent, now),
             Request::EndSession { id } => {
-                self.runtime.usage.sessions.remove(&id);
+                self.runtime.usage.end_session(id, now);
                 self.save_runtime(now);
                 Ok(Reply::Done)
             }
@@ -466,12 +466,17 @@ impl Daemon {
         else {
             return 0;
         };
-        // A wait started long ago (page left open, abandoned) starts over.
-        let stale = |t: &Timestamp| now.duration_since(*t).as_secs() > wait + 300;
-        if self.prompt_opened.get(&id).is_none_or(stale) {
-            self.prompt_opened.insert(id, now);
+        // A wait that ended more than half an hour ago without being used
+        // starts over; a wait still running is kept (leave and come back).
+        let opened = &mut self.runtime.usage.prompt_opened;
+        let stale = |t: &Timestamp| now.duration_since(*t).as_secs() > wait + PROMPT_GRACE_SECS;
+        if opened.get(&id).is_none_or(stale) {
+            opened.insert(id, now);
+            self.save_runtime(now);
         }
         let since = self
+            .runtime
+            .usage
             .prompt_opened
             .get(&id)
             .map_or(0, |t| now.duration_since(*t).as_secs());
@@ -504,6 +509,8 @@ impl Daemon {
             return Err(bad(format!("choose 1 to {} minutes", prompt.max_minutes)));
         }
         let waited = self
+            .runtime
+            .usage
             .prompt_opened
             .get(&id)
             .map(|t| now.duration_since(*t).as_secs());
@@ -525,7 +532,6 @@ impl Daemon {
             },
             today,
         );
-        self.prompt_opened.remove(&id);
         self.save_runtime(now);
         info!(item = %id, minutes, %intent, "prompt session started");
         Ok(Reply::Done)
@@ -2183,7 +2189,12 @@ mod tests {
             ask_intent: true,
             max_minutes: 15,
             per_day: 1,
+            cooldown_secs: 0,
         });
+        i.allowance = stillwater_core::allowance::Allowance::Daily {
+            minutes: 60,
+            period: stillwater_core::allowance::Period::Day,
+        };
         let id = r.create(i);
         r.d.tick();
         assert!(matches!(

@@ -147,15 +147,22 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         (_, AppAction::Close) | (AppAction::Minimize, AppAction::Auto) => Change::Tighten,
         _ => Change::Loosen,
     };
-    // A prompt in front of an allowance adds friction; a prompt in front of
-    // a flat block lets you in.
-    let gives_time = new.allowance != crate::allowance::Allowance::None;
-    let prompt = match (&old.prompt, &new.prompt) {
-        (a, b) if a == b => Change::Neutral,
-        (None, Some(_)) if gives_time => Change::Tighten,
-        (Some(_), None) if !gives_time => Change::Tighten,
-        (Some(a), Some(b)) if b.is_at_most(a) => Change::Tighten,
-        _ => Change::Loosen,
+    // A prompt adds friction in front of an allowance; on an item that
+    // blocks the whole time it does nothing (the stricter rule wins). The
+    // allowance change itself is judged separately.
+    let had_time = old.allowance != crate::allowance::Allowance::None;
+    let has_time = new.allowance != crate::allowance::Allowance::None;
+    let prompt = match (
+        had_time.then_some(&old.prompt),
+        has_time.then_some(&new.prompt),
+    ) {
+        (None, _) | (_, None) => Change::Neutral,
+        (Some(a), Some(b)) => match (a, b) {
+            (a, b) if a == b => Change::Neutral,
+            (None, Some(_)) => Change::Tighten,
+            (Some(a), Some(b)) if b.is_at_most(a) => Change::Tighten,
+            _ => Change::Loosen,
+        },
     };
     flag(old.enabled, new.enabled)
         .join(web)
@@ -261,13 +268,14 @@ mod tests {
             ask_intent: true,
             max_minutes: max,
             per_day: 0,
+            cooldown_secs: 0,
         };
         let mut a = BlockItem::new(ItemId(1), "a");
         let mut b = a.clone();
         b.prompt = Some(p(10, 15));
-        // Flat block: adding a prompt lets you in.
-        assert_eq!(classify_item_update(&a, &b, now), Change::Loosen);
-        assert_eq!(classify_item_update(&b, &a, now), Change::Tighten);
+        // Blocked the whole time: a prompt changes nothing.
+        assert_eq!(classify_item_update(&a, &b, now), Change::Neutral);
+        assert_eq!(classify_item_update(&b, &a, now), Change::Neutral);
         // With an allowance it is extra friction.
         a.allowance = Allowance::Daily {
             minutes: 30,
@@ -280,6 +288,12 @@ mod tests {
         c.prompt = Some(p(30, 10));
         assert_eq!(classify_item_update(&b, &c, now), Change::Tighten);
         assert_eq!(classify_item_update(&c, &b, now), Change::Loosen);
+        let mut d = c.clone();
+        if let Some(p) = d.prompt.as_mut() {
+            p.cooldown_secs = 3600;
+        }
+        assert_eq!(classify_item_update(&c, &d, now), Change::Tighten);
+        assert_eq!(classify_item_update(&d, &c, now), Change::Loosen);
     }
 
     #[test]

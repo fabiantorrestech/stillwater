@@ -553,6 +553,10 @@ pub mod ext {
         /// Shortest intent accepted, in characters.
         #[serde(default)]
         pub min_intent_chars: u32,
+        /// When the wait started (RFC 3339), if it has: the page counts
+        /// down from there, so leaving and coming back keeps your place.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wait_started: Option<String>,
     }
 
     /// What the block page shows.

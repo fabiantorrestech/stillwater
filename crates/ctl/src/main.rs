@@ -64,9 +64,10 @@ enum Cmd {
         /// The allowance period: day | week | month.
         #[arg(long, value_parser = ["day", "week", "month"], requires = "daily")]
         per: Option<String>,
-        /// Gentle prompt instead of a flat block: WAIT/MAX[/PER_DAY], e.g.
-        /// 30s/15m/3 = wait 30 s, then say why, then up to 15 min, 3 times a day.
-        #[arg(long)]
+        /// Gentle prompt in front of an allowance (needs --daily):
+        /// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h = wait 30 s, say
+        /// why, then up to 15 min, 3 times a day, 1 h between visits.
+        #[arg(long, requires = "daily")]
         prompt: Option<String>,
         /// With --prompt: don't ask for an intent.
         #[arg(long, requires = "prompt")]
@@ -588,6 +589,7 @@ fn fmt_status(s: &ItemStatus) -> String {
         ItemStatus::Gated {
             remaining_secs,
             sessions_left,
+            ..
         } => {
             let mut parts = vec!["behind a gentle prompt".to_owned()];
             if let Some(r) = remaining_secs {
@@ -692,11 +694,16 @@ fn print_view(v: &ItemView) {
     }
     if let Some(p) = &i.prompt {
         println!(
-            "    gentle prompt: wait {}s, up to {} per session{}{}",
-            p.wait_secs,
+            "    gentle prompt: wait {}, up to {} per visit{}{}{}",
+            fmt_secs(p.wait_secs),
             fmt_minutes(p.max_minutes as usize),
             if p.per_day > 0 {
                 format!(", {} a day", p.per_day)
+            } else {
+                String::new()
+            },
+            if p.cooldown_secs > 0 {
+                format!(", {} between visits", fmt_secs(p.cooldown_secs))
             } else {
                 String::new()
             },
@@ -720,6 +727,15 @@ fn print_view(v: &ItemView) {
     }
 }
 
+fn fmt_secs(s: u32) -> String {
+    match s {
+        s if s >= 86400 && s % 86400 == 0 => format!("{}d", s / 86400),
+        s if s >= 3600 && s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s >= 60 && s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
 /// "30" (minutes), "45m", "2h".
 fn parse_minutes(s: &str) -> Result<u32> {
     if let Ok(m) = s.parse::<u32>() {
@@ -729,11 +745,11 @@ fn parse_minutes(s: &str) -> Result<u32> {
     u32::try_from(d.as_secs() / 60).map_err(|e| anyhow!("{e}"))
 }
 
-/// WAIT/MAX[/PER_DAY], e.g. 30s/15m/3.
+/// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h.
 fn parse_prompt(s: &str, ask_intent: bool) -> Result<stillwater_core::item::Prompt> {
     let parts: Vec<&str> = s.split('/').collect();
-    if !(2..=3).contains(&parts.len()) {
-        bail!("--prompt wants WAIT/MAX[/PER_DAY], e.g. 30s/15m/3");
+    if !(2..=4).contains(&parts.len()) {
+        bail!("--prompt wants WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h");
     }
     let wait = u32::try_from(parse_duration(parts[0])?.as_secs()).map_err(|e| anyhow!("{e}"))?;
     Ok(stillwater_core::item::Prompt {
@@ -741,6 +757,11 @@ fn parse_prompt(s: &str, ask_intent: bool) -> Result<stillwater_core::item::Prom
         ask_intent,
         max_minutes: parse_minutes(parts[1])?,
         per_day: parts.get(2).map(|n| n.parse()).transpose()?.unwrap_or(0),
+        cooldown_secs: parts
+            .get(3)
+            .map(|d| parse_duration(d).map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX)))
+            .transpose()?
+            .unwrap_or(0),
     })
 }
 

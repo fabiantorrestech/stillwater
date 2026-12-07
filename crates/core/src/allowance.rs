@@ -157,6 +157,12 @@ pub struct UsageLedger {
     /// Sessions started per item on a local day.
     #[serde(default)]
     pub sessions_today: BTreeMap<ItemId, (Date, u32)>,
+    /// When each item's prompt wait started.
+    #[serde(default)]
+    pub prompt_opened: BTreeMap<ItemId, Timestamp>,
+    /// When each item's last session ended (for the cooldown).
+    #[serde(default)]
+    pub last_session_end: BTreeMap<ItemId, Timestamp>,
 }
 
 fn day_start(d: Option<Date>, now: &Zoned) -> Option<Timestamp> {
@@ -185,6 +191,28 @@ impl UsageLedger {
         let n = self.sessions_started(id, today) + 1;
         self.sessions_today.insert(id, (today, n));
         self.sessions.insert(id, session);
+        self.prompt_opened.remove(&id);
+    }
+
+    /// When the item's last session ended, counting one whose time is up
+    /// but that has not been tidied away yet.
+    pub fn session_ended(&self, id: ItemId, now: Timestamp) -> Option<Timestamp> {
+        let expired = self
+            .sessions
+            .get(&id)
+            .map(|s| s.until)
+            .filter(|u| *u <= now);
+        match (expired, self.last_session_end.get(&id).copied()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// End a session now (early or on time) and remember when.
+    pub fn end_session(&mut self, id: ItemId, now: Timestamp) {
+        if let Some(s) = self.sessions.remove(&id) {
+            self.last_session_end.insert(id, s.until.min(now));
+        }
     }
 
     /// Seconds used in the current period (time allowances only).
@@ -278,11 +306,21 @@ impl UsageLedger {
         self.items.retain(|id, _| keep(*id));
         self.sessions.retain(|id, _| keep(*id));
         self.sessions_today.retain(|id, _| keep(*id));
+        self.prompt_opened.retain(|id, _| keep(*id));
+        self.last_session_end.retain(|id, _| keep(*id));
     }
 
     /// Forget sessions that have ended.
     pub fn end_sessions(&mut self, now: Timestamp) {
-        self.sessions.retain(|_, s| s.until > now);
+        let ended: Vec<ItemId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.until <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ended {
+            self.end_session(id, now);
+        }
     }
 }
 

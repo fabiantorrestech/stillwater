@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use jiff::{Timestamp, Zoned};
+use jiff::{SignedDuration, Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
 use crate::allowance::{AllowanceState, UsageLedger};
@@ -137,6 +137,9 @@ pub enum ItemStatus {
         /// Passes left today, if the prompt limits them.
         #[serde(default)]
         sessions_left: Option<u32>,
+        /// When the prompt's wait started, if it has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_started: Option<Timestamp>,
     },
 }
 
@@ -188,6 +191,20 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
             until: item.ends_at,
         };
     }
+    // Cooling down after the last session.
+    if session.is_none()
+        && let Some(p) = &item.prompt
+        && p.cooldown_secs > 0
+        && let Some(ended) = usage.session_ended(item.id, ts)
+        && let Ok(until) = ended.checked_add(SignedDuration::from_secs(i64::from(p.cooldown_secs)))
+        && ts < until
+        && item.allowance != crate::allowance::Allowance::None
+    {
+        return ItemStatus::Blocking {
+            until: Some(item.ends_at.map_or(until, |e| e.min(until))),
+        };
+    }
+    let wait_started = usage.prompt_opened.get(&item.id).copied();
     match usage.state(item.id, &item.allowance, now) {
         AllowanceState::Remaining { secs } => match (&item.prompt, session) {
             (None, _) => ItemStatus::Allowed {
@@ -199,17 +216,12 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
             (Some(_), None) => ItemStatus::Gated {
                 remaining_secs: Some(secs),
                 sessions_left,
+                wait_started,
             },
         },
-        AllowanceState::NoAllowance => match (&item.prompt, session) {
-            (None, _) => ItemStatus::Blocking {
-                until: item.ends_at,
-            },
-            (Some(_), Some(s)) => ItemStatus::Allowed { remaining_secs: s },
-            (Some(_), None) => ItemStatus::Gated {
-                remaining_secs: None,
-                sessions_left,
-            },
+        // Blocked the whole time: a prompt does not let anyone in.
+        AllowanceState::NoAllowance => ItemStatus::Blocking {
+            until: item.ends_at,
         },
         AllowanceState::Exhausted { until } => ItemStatus::Blocking {
             until: match (until, item.ends_at) {
@@ -486,6 +498,7 @@ mod tests {
             ask_intent: true,
             max_minutes: 15,
             per_day: 0,
+            cooldown_secs: 0,
         });
         i.allowance = Allowance::Daily {
             minutes: 30,
@@ -503,7 +516,8 @@ mod tests {
             e.status[&ItemId(1)],
             ItemStatus::Gated {
                 remaining_secs: Some(1800),
-                sessions_left: None
+                sessions_left: None,
+                wait_started: None,
             }
         );
         assert_eq!(
@@ -536,6 +550,25 @@ mod tests {
                 items: vec![ItemId(1)]
             }
         );
+        // A flat block ignores the prompt.
+        let mut flat = s.clone();
+        flat.items[0].allowance = Allowance::None;
+        assert!(evaluate(&flat, &UsageLedger::default(), &now).status[&ItemId(1)].is_blocking());
+        // Cooldown after a session ends.
+        let mut cool = s.clone();
+        if let Some(p) = cool.items[0].prompt.as_mut() {
+            p.cooldown_secs = 600;
+        }
+        let mut u2 = UsageLedger::default();
+        u2.last_session_end.insert(ItemId(1), ts);
+        assert!(evaluate(&cool, &u2, &now).status[&ItemId(1)].is_blocking());
+        let later = now
+            .checked_add(SignedDuration::from_mins(11))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            evaluate(&cool, &u2, &later).status[&ItemId(1)],
+            ItemStatus::Gated { .. }
+        ));
         // Allowance used up: blocked even with a session open.
         u.record(ItemId(1), &s.items[0].allowance, 1800, &now);
         assert!(evaluate(&s, &u, &now).status[&ItemId(1)].is_blocking());

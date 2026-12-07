@@ -76,6 +76,30 @@ class Display(unittest.TestCase):
         self.assertEqual(model.exceptions_text({"web": {"allow": ["a.com", "b.com"]}}), "a.com\nb.com")
         self.assertEqual(model.exceptions_text({"kind": "focus", "web": {"allow": ["a.com"]}}), "")
 
+    def test_week_intervals(self):
+        from datetime import datetime
+        start = datetime(2026, 12, 7).astimezone()  # a Monday, local
+        weekly = {"enabled": True, "schedule": {"type": "weekly", "mon": ["09:00-17:00"], "fri": ["22:00-02:00"]}}
+        self.assertEqual(model.week_intervals(weekly, start), [(0, 540, 1020), (4, 1320, 1440), (5, 0, 120)])
+        # Sunday night spills into nothing (next week); the previous Sunday spills into Monday.
+        sun = {"schedule": {"type": "weekly", "sun": ["23:00-01:00"]}}
+        self.assertEqual(model.week_intervals(sun, start), [(0, 0, 60), (6, 1380, 1440)])
+        always = {"schedule": {"type": "always"}}
+        self.assertEqual(len(model.week_intervals(always, start)), 7)
+        self.assertEqual(model.week_intervals(dict(always, enabled=False), start), [])
+        timed = {"schedule": {"type": "always"}, "created_at": model.iso(start.replace(hour=10)), "ends_at": model.iso(start.replace(hour=12))}
+        self.assertEqual(model.week_intervals(timed, start), [(0, 600, 720)])
+        self.assertEqual(model.week_kind({"allowance": {"type": "daily", "minutes": 5}, "prompt": {"wait_secs": 1}}), "allowance + prompt")
+
+    def test_secs_units(self):
+        self.assertEqual(model.split_secs(7200), (2, "hours"))
+        self.assertEqual(model.split_secs(90), (90, "sec"))
+        self.assertEqual(model.split_secs(172800), (2, "days"))
+        self.assertEqual(model.split_secs(900, ("min", "hours")), (15, "min"))
+        self.assertEqual(model.join_secs(3, "days"), 259200)
+        self.assertEqual(model.fmt_secs(3 * 86400 + 7200), "3 d 2 h")
+        self.assertEqual(model.fmt_secs(65), "1 min 05 s")
+
     def test_minutes_units(self):
         self.assertEqual(model.split_minutes(120), (2, "hours"))
         self.assertEqual(model.split_minutes(90), (90, "min"))
