@@ -49,12 +49,12 @@ enum Cmd {
         /// Websites, apps, keywords or presets (see --help).
         #[arg(required = true)]
         targets: Vec<String>,
-        /// How long, e.g. 45m, 2h, 1d. Without it the block stays until removed.
+        /// How long, e.g. 45m, 2h, 1d. Without it the rule stays until removed.
         #[arg(long = "for")]
         duration: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// none | until | code[:LEN] | cooldown:DURATION | friend | password | restart | schedule; add +hold to never open while the block is in force. Timed blocks default to `until`.
+        /// none | until | code[:LEN] | cooldown:DURATION | friend | password | restart | schedule; add +hold to never open while the rule is in force. Timed rules default to `until`.
         #[arg(long)]
         lock: Option<String>,
         /// Allowed time before blocking, e.g. 30 (minutes), 45m, 2h. Per day
@@ -94,7 +94,7 @@ enum Cmd {
         /// What to do with blocked apps: auto | close | minimize.
         #[arg(long, value_parser = ["auto", "close", "minimize"])]
         apps: Option<String>,
-        /// Turn the block on by itself (it starts off): `signin/30m`,
+        /// Turn the rule on by itself (it starts off): `signin/30m`,
         /// `mon-fri@09:00/2h`. Repeat for several.
         #[arg(long)]
         autostart: Vec<String>,
@@ -102,7 +102,7 @@ enum Cmd {
         #[arg(long)]
         dnd: bool,
         /// Blur images while it is in force (image filter set to work only
-        /// with blocks).
+        /// with rules).
         #[arg(long)]
         blur: bool,
         /// Breaks allowed while it is in force (even locked):
@@ -122,12 +122,12 @@ enum Cmd {
         #[arg(long = "except-on")]
         except_on: Vec<String>,
     },
-    /// Saved networks, for blocks that depend on where you are.
+    /// Saved networks, for rules that depend on where you are.
     #[command(subcommand)]
     Networks(NetworksCmd),
-    /// Set where a block is in force: `where 3 anywhere`,
+    /// Set where a rule is in force: `where 3 anywhere`,
     /// `where 3 only Office`, `where 3 except Home "Home 5G"`. On a locked
-    /// block only changes that keep it in force in more places work.
+    /// rule only changes that keep it in force in more places work.
     Where {
         id: u64,
         #[arg(value_parser = ["anywhere", "only", "except"])]
@@ -139,17 +139,17 @@ enum Cmd {
     /// your own (use them as `preset:NAME`).
     #[command(subcommand)]
     Lists(ListsCmd),
-    /// Save all settings and blocks to a file (or stdout). No secrets.
+    /// Save all settings and rules to a file (or stdout). No secrets.
     Export {
         file: Option<std::path::PathBuf>,
         /// Include saved networks, encrypted with a backup password you
-        /// type. Without it, blocks that use networks will need them
+        /// type. Without it, rules that use networks will need them
         /// picked again after a restore.
         #[arg(long)]
         with_networks: bool,
     },
-    /// Restore a backup made with `export`. Blocks are added; with
-    /// --replace, unlocked existing blocks are removed first. A backup
+    /// Restore a backup made with `export`. Rules are added; with
+    /// --replace, unlocked existing rules are removed first. A backup
     /// with networks asks for its password.
     ImportBackup {
         file: std::path::PathBuf,
@@ -188,7 +188,7 @@ enum Cmd {
     Disable {
         id: u64,
     },
-    /// Gentle-prompt sessions: let yourself in through a block's prompt.
+    /// Gentle-prompt sessions: let yourself in through a rule's prompt.
     #[command(subcommand)]
     Session(SessionCmd),
     /// Time spent per site and app (usage statistics).
@@ -215,7 +215,7 @@ enum Cmd {
         id: u64,
         duration: String,
     },
-    /// Take a break from a block that allows breaks (works while locked).
+    /// Take a break from a rule that allows breaks (works while locked).
     Break {
         id: u64,
     },
@@ -258,7 +258,7 @@ enum Cmd {
         on: bool,
         #[arg(long)]
         off: bool,
-        /// always | blocks (only while a block made with --blur is in force)
+        /// always | blocks (only while a rule made with --blur is in force)
         #[arg(long, value_parser = ["always", "blocks"])]
         when: Option<String>,
         /// local | openai-moderation | anthropic | openai | gemini | openrouter
@@ -376,7 +376,7 @@ enum NetworksCmd {
     },
     /// Give a saved network another name.
     Rename { network: String, label: String },
-    /// Forget a saved network (refused while a locked block needs it).
+    /// Forget a saved network (refused while a locked rule needs it).
     Forget { network: String },
 }
 
@@ -385,7 +385,7 @@ enum ListsCmd {
     /// Show every list, its size and when it was last updated.
     Show,
     /// Add a list of your own (domains or hosts-file format, https only).
-    /// Use it in a block as `preset:custom-NAME`.
+    /// Use it in a rule as `preset:custom-NAME`.
     Add { name: String, url: String },
     /// Remove one of your lists (needs the settings lock open).
     Remove { name: String },
@@ -674,7 +674,7 @@ fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
             }
         }
         other => bail!(
-            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION, friend, password, restart or schedule (add +hold to never open while the block is in force)"
+            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION, friend, password, restart or schedule (add +hold to never open while the rule is in force)"
         ),
     };
     let mut lock = Lock::new(kind)?;
@@ -1389,7 +1389,7 @@ fn unlock(c: &mut Client, target: LockTarget) -> Result<()> {
             }
             LockNeeds::OutsideSchedule => {
                 println!(
-                    "Locked while this block is in force. Try again once its schedule is over."
+                    "Locked while this rule is in force. Try again once its schedule is over."
                 );
             }
             LockNeeds::Code { .. } | LockNeeds::StartCooldown { .. } => {
@@ -1438,7 +1438,7 @@ fn run() -> Result<()> {
             };
             if !cli.json {
                 if s.items.is_empty() {
-                    println!("No items. Try: stillwaterctl block reddit.com --for 1h");
+                    println!("No rules. Try: stillwaterctl block reddit.com --for 1h");
                 }
                 for v in &s.items {
                     print_view(v);
@@ -2149,7 +2149,7 @@ fn run() -> Result<()> {
                 c.call(&Request::ForgetNetwork { id })?;
                 if !cli.json {
                     println!(
-                        "Forgotten. Blocks left without networks are in force everywhere until you pick new ones."
+                        "Forgotten. Rules left without networks are in force everywhere until you pick new ones."
                     );
                 }
             }
@@ -2197,7 +2197,7 @@ fn run() -> Result<()> {
                     std::fs::write(&f, text).with_context(|| format!("writing {}", f.display()))?;
                     if !cli.json {
                         println!(
-                            "Saved {} blocks and the settings to {}.",
+                            "Saved {} rules and the settings to {}.",
                             backup.items.len(),
                             f.display()
                         );
@@ -2237,7 +2237,7 @@ fn run() -> Result<()> {
             };
             if !cli.json {
                 println!(
-                    "Added {} blocks; settings {}.",
+                    "Added {} rules; settings {}.",
                     created.len(),
                     if settings_applied {
                         "restored"

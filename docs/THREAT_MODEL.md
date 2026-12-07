@@ -2,7 +2,7 @@
 
 **Who:** the person using the computer, in a moment of weakness, who knows their own password and has `sudo`.
 
-**Goal:** make undoing a locked block slower and more deliberate than waiting it out.
+**Goal:** make undoing a locked rule slower and more deliberate than waiting it out.
 
 | Attack | Stops it | Notes |
 |---|---|---|
@@ -18,6 +18,10 @@
 | A fake extension client on port 47600 | Port-to-process attestation; the daemon re-identifies the process | |
 | Loosen a locked item over the socket | Every change is classified by the daemon; loosening needs the lock open | |
 | Brute-force the friend password | Argon2id hash; backoff that persists across restarts | |
+| Set a new friend password, then use it to end a device block, nuclear mode or a friend lock | While anything depends on the friend password, changing it needs the current one; a first one can't be set while any of them runs | Works from a text console too |
+| Wait for a recurring locked rule's run to end, then edit or delete it | Rules that start again (sign-in, wake, weekly, a future one-off) stay locked between runs and are never cleaned up | One-off rules are removed a day after they end |
+| `kill -CONT` an app paused behind a gentle prompt | Held apps are checked every second: paused again, and closed the second time | Process start time is checked, so a reused pid is never signalled |
+| Empty one of your own web lists that a locked rule uses | Removing or re-pointing it is refused; entries dropped upstream are kept until the lock opens | |
 | `sudo systemctl stop stillwaterd` | **Nothing, without nuclear mode** | Linux gives root everything |
 | `sudo` during nuclear mode | PAM gate on sudo, su and polkit | |
 | Edit the kernel command line at boot | **Nothing** | Recovery entries can be removed; a GRUB password is not set because it risks blocking normal boot |

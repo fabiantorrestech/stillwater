@@ -137,7 +137,7 @@ impl Places {
         }
         if self.networks.len() > MAX_ITEM_NETWORKS {
             return Err(PolicyError::Item(format!(
-                "at most {MAX_ITEM_NETWORKS} networks per block"
+                "at most {MAX_ITEM_NETWORKS} networks per rule"
             )));
         }
         if let Some(n) = self.networks.iter().find(|n| !n.is_valid()) {

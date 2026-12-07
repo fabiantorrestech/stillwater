@@ -601,7 +601,7 @@ impl Daemon {
                     .and_then(|i| i.prompt.as_ref())
                     .is_none()
                 {
-                    return Err(bad("this block has no gentle prompt"));
+                    return Err(bad("this rule has no gentle prompt"));
                 }
                 if let Some(h) = self.held.get_mut(&id) {
                     h.acked = true;
@@ -618,7 +618,7 @@ impl Daemon {
             Request::StartRound { id } => {
                 let item = self.state.item_mut(id).ok_or_else(|| not_found(id))?;
                 let stillwater_core::Schedule::Cycle(c) = &mut item.schedule else {
-                    return Err(bad("this block is not a Pomodoro"));
+                    return Err(bad("this rule is not a Pomodoro"));
                 };
                 if !c.start_round(now) {
                     return Err(bad("no round is waiting to start"));
@@ -756,14 +756,14 @@ impl Daemon {
         let prompt = item
             .prompt
             .clone()
-            .ok_or_else(|| bad("this block has no gentle prompt"))?;
+            .ok_or_else(|| bad("this rule has no gentle prompt"))?;
         let eval = self.evaluation(now);
         match eval.status.get(&id) {
             Some(stillwater_core::ItemStatus::Gated { .. }) => {}
             Some(stillwater_core::ItemStatus::Allowed { .. }) => {
                 return Err(bad("a session is already open"));
             }
-            _ => return Err(bad("this block is not letting anyone in right now")),
+            _ => return Err(bad("this rule is not letting anyone in right now")),
         }
         let max = stillwater_core::item::MAX_INTENT_CHARS as usize;
         let min = (self.state.settings.min_intent_chars as usize).min(max);
@@ -854,7 +854,7 @@ impl Daemon {
             let ids: Vec<ItemId> = self.state.items.iter().map(|i| i.id).collect();
             for id in ids {
                 if let Err((_, why)) = self.delete_item(id, now) {
-                    skipped.push(format!("kept existing block {id}: {why}"));
+                    skipped.push(format!("kept existing rule {id}: {why}"));
                 }
             }
         }
@@ -1285,7 +1285,7 @@ impl Daemon {
         }
         let change = classify_item_update(&old, &new, now);
         if change == Change::Loosen && old.is_locked(now, &self.tz) {
-            return Err(locked(&format!("item {} ({})", old.id, old.name)));
+            return Err(locked(&format!("rule {} ({})", old.id, old.name)));
         }
         info!(id = %old.id, ?change, "item updated");
         if let Some(slot) = self.state.item_mut(new.id) {
@@ -1299,7 +1299,7 @@ impl Daemon {
         let item = self.state.item(id).ok_or_else(|| not_found(id))?;
         // An item waiting for its next autostart is still guarded.
         if (item.enabled || item.recurs(now)) && item.is_locked(now, &self.tz) {
-            return Err(locked(&format!("item {id} ({})", item.name)));
+            return Err(locked(&format!("rule {id} ({})", item.name)));
         }
         self.state.items.retain(|i| i.id != id);
         self.runtime.usage.retain(|i| i != id);
@@ -1316,7 +1316,7 @@ impl Daemon {
         now: Timestamp,
     ) -> Result<(stillwater_core::item::BreakRule, u32), (ErrorCode, String)> {
         let item = self.state.item(id).ok_or_else(|| not_found(id))?;
-        let rule = item.breaks.ok_or_else(|| bad("this block has no breaks"))?;
+        let rule = item.breaks.ok_or_else(|| bad("this rule has no breaks"))?;
         let today = self.zoned(now).date();
         let taken = match self.runtime.breaks.get(&id) {
             Some((d, n)) if *d == today => *n,
@@ -1339,7 +1339,7 @@ impl Daemon {
         if left == 0 {
             return Err(bad(if rule.earn_every > 0 {
                 format!(
-                    "no breaks left right now; one more is earned for every {} minutes the block is in force",
+                    "no breaks left right now; one more is earned for every {} minutes the rule is in force",
                     rule.earn_every
                 )
             } else {
@@ -1444,7 +1444,7 @@ impl Daemon {
         };
         let item = self.state.item_mut(id).ok_or_else(|| not_found(id))?;
         if item.is_locked(now, &self.tz) {
-            return Err(locked(&format!("item {id} ({})", item.name)));
+            return Err(locked(&format!("rule {id} ({})", item.name)));
         }
         if limit > 0 && taken >= limit {
             return Err(bad(format!(
@@ -1712,7 +1712,7 @@ impl Daemon {
         match self.needs_of(target, now)? {
             Some(LockNeeds::Open { .. }) | None => return Ok(Reply::Done),
             Some(LockNeeds::OutsideSchedule) => {
-                return Err(locked("this block while it is in force"));
+                return Err(locked("this rule while it is in force"));
             }
             _ => {}
         }
@@ -1819,7 +1819,7 @@ impl Daemon {
         // Tamper protection exists to guard the locks: it can't be switched
         // off while one of them is closed.
         if old.block_tamper_tools && !new.block_tamper_tools && self.anything_locked(now) {
-            return Err(locked("tamper protection (a block's lock is closed)"));
+            return Err(locked("tamper protection (a rule's lock is closed)"));
         }
         if new.friend_is_master && !self.friend.is_set() {
             return Err(bad("set a friend password first"));
@@ -2150,7 +2150,7 @@ impl Daemon {
                 self.warn_once(
                     format!("tamper:{what}"),
                     &format!("{what} closed"),
-                    "Tools that could undo blocks stay closed while a lock is closed.",
+                    "Tools that could undo rules stay closed while a lock is closed.",
                 );
                 self.terminate(p.pid, now);
                 continue;
@@ -2890,7 +2890,7 @@ fn between_runs(item: &mut BlockItem, now: Timestamp) {
 }
 
 fn not_found(id: ItemId) -> (ErrorCode, String) {
-    (ErrorCode::NotFound, format!("no item {id}"))
+    (ErrorCode::NotFound, format!("no rule {id}"))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

@@ -774,7 +774,7 @@ impl Daemon {
         if let Some(sealed) = backup.networks.take() {
             if skip {
                 notes.push(
-                    "saved networks: left out; blocks that used them need networks picked again"
+                    "saved networks: left out; rules that used them need networks picked again"
                         .into(),
                 );
             } else {
