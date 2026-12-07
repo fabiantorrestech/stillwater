@@ -50,6 +50,7 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
  "apps":["exe:steam","flatpak:com.discordapp.Discord","class:Slack","title:Netflix"],
  "schedule":{"type":"weekly","mon":["09:00-17:00"],…} | {"type":"always"} | {"type":"cycle","start":"…","work_minutes":25,"break_minutes":5,"rounds":4},
  "allowance":{"type":"none"} | {"type":"unlimited"} | {"type":"daily","minutes":30,"period":"day"|"week"|"month"} | {"type":"rolling","minutes":30,"hours":3} | {"type":"rotate","allowed_minutes":10,"blocked_minutes":50},
+ "allowance_during":{"mon":["13:00-17:00"],…,"dates":{…}},
  "ends_at":"2026-12-07T11:30:00Z",
  "lock":{"kind":{"type":"code","length":32}} | until{at} | cooldown{wait_secs,relock_secs} | friend,
  "reminders":["Go for a walk"],
@@ -60,6 +61,21 @@ Allowances:
 
 - `daily`: `minutes` is 1 to the length of the `period` (1440 a day, 10080 a week, 44640 a month); anything else is refused with `bad_request` ("an allowance can't be more than 24 hours a day").
 - `unlimited`: allowed with no time budget while the block is in force. With a `prompt`, every visit goes through the prompt and ends after its `max_minutes`, with `per_day` and `cooldown_secs` honoured; it is never used up. Without a prompt the block blocks nothing. It is the loosest allowance: changing a locked block to it is a loosening.
+
+Allowance at some times only ("Allow 20 minutes a day, only 13:00–17:00"):
+
+```json
+"allowance":{"type":"daily","minutes":20,"period":"day"},
+"allowance_during":{"mon":["13:00-17:00"],"tue":["13:00-17:00"],"wed":["13:00-17:00"],"thu":["13:00-17:00"],"fri":["13:00-17:00"],
+                    "dates":{"2026-12-24":[]}}
+```
+
+- `allowance_during` (optional; left out = during all of the rule's times, as before) has the shape of a weekly schedule without `type`: weekday keys `mon` … `sun` (missing = `[]`), `"HH:MM-HH:MM"` ranges with overnight ranges, and optional `dates` whose ranges replace that weekday's on that date. Coverage is read exactly like a weekly schedule (below), on the local wall clock.
+- When the rule is in force at a moment `allowance_during` does not cover, it behaves as if its allowance were `none`: blocked the whole time (hosts file, network rules, apps closed); a prompt or an open prompt session does not let anyone in. Where it is covered, the allowance and prompt apply as usual.
+- Time allowances (`daily`, `rolling`) count only time actually allowed, so one budget is shared across all the covered times of the period ("20 minutes a day" = 20 minutes in total across that day's covered times). `rotate` runs its cycle inside the covered times only: outside them it is blocked; inside them it rotates as usual (a blocked phase is wall-clock time and keeps running across a gap).
+- Status: outside the covered times `blocking {until}`, with `until` = when the covered times start again or the rule stops being in force (its schedule or `ends_at`), whichever is first (the covered times are looked for within a week; past that only `ends_at` counts, else `null`). Inside, `gated`/`allowed`/`unlimited` as usual, except that `allowed.remaining_secs` is also capped at the time left until the covered times end while the rule is still in force (it is not capped when the rule itself ends then). `gated.remaining_secs` stays the allowance left. `used_secs` in item views is the period's use, as before.
+- Needs an `allowance` other than `none` and at least one range (in the weekdays or a date); otherwise `bad_request`. At most 48 ranges a day and 366 dates. Dates older than yesterday are dropped like a schedule's.
+- On a locked rule only fewer covered times are allowed (the new times within the old, judged like a schedule but the other way round, date-aware from now on): adding `allowance_during` where there was none, taking times or dates away, or listing a date as `[]` (no allowance that day) tighten; removing it (= all times), adding times, or giving a date more time loosen (`locked`). This comes on top of the allowance's own rule: both must not loosen. When either side's allowance is `none`, only the allowance change counts.
 
 Weekly schedules:
 

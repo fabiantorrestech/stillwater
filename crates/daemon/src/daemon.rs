@@ -1262,7 +1262,7 @@ impl Daemon {
     }
 
     fn create_item(&mut self, mut item: BlockItem, now: Timestamp) -> Res {
-        item.schedule.prune_dates_before(self.dates_kept_from(now));
+        item.prune_dates_before(self.dates_kept_from(now));
         item.validate().map_err(|e| bad(e.to_string()))?;
         self.check_places(&mut item)?;
         if item.ends_at.is_some_and(|e| e <= now) {
@@ -1298,7 +1298,7 @@ impl Daemon {
     }
 
     fn update_item(&mut self, mut new: BlockItem, now: Timestamp) -> Res {
-        new.schedule.prune_dates_before(self.dates_kept_from(now));
+        new.prune_dates_before(self.dates_kept_from(now));
         new.validate().map_err(|e| bad(e.to_string()))?;
         self.check_places(&mut new)?;
         self.check_presets(&new)?;
@@ -2732,7 +2732,7 @@ impl Daemon {
         let keep_from = self.dates_kept_from(now);
         let mut pruned = false;
         for i in &mut self.state.items {
-            pruned |= i.schedule.prune_dates_before(keep_from);
+            pruned |= i.prune_dates_before(keep_from);
         }
         if pruned {
             self.state_rev += 1;
@@ -4486,6 +4486,65 @@ mod tests {
         });
         // ...and going back to unlimited is refused while locked.
         assert_eq!(r.err(R::UpdateItem { item: v }), ErrorCode::Locked);
+    }
+
+    #[test]
+    fn allowance_only_at_some_times() {
+        use stillwater_core::allowance::{Allowance, Period};
+        use stillwater_core::schedule::{TimeRange, WeekSchedule};
+        // Friday 2027-01-15 08:00 UTC.
+        let mut r = Rig::new();
+        let every_day = |s: &str| {
+            let range = s.parse::<TimeRange>().unwrap_or(TimeRange::WHOLE_DAY);
+            Some(WeekSchedule::on_days(&[0, 1, 2, 3, 4, 5, 6], &[range]))
+        };
+        // Limiting "no allowance" to some times makes no sense.
+        let mut none = item("none", &["reddit.com"]);
+        none.allowance_during = every_day("13:00-17:00");
+        assert_eq!(r.err(R::CreateItem { item: none }), ErrorCode::BadRequest);
+        let mut i = item("reddit", &["reddit.com"]);
+        i.allowance = Allowance::Daily {
+            minutes: 20,
+            period: Period::Day,
+        };
+        i.allowance_during = every_day("09:00-17:00");
+        i.lock = Some(Lock {
+            kind: LockKind::Code { length: 8 },
+            state: stillwater_core::LockState::default(),
+            hold_while_active: false,
+        });
+        let id = r.create(i);
+        r.d.tick();
+        // 08:00: blocked (in the hosts file too) until 09:00.
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Blocking {
+                until: r.now().checked_add(SignedDuration::from_hours(1)).ok()
+            }
+        );
+        assert!(r.hosts().contains("reddit.com"));
+        r.advance(3600);
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Allowed {
+                remaining_secs: 1200
+            }
+        );
+        assert!(!r.hosts().contains("reddit.com"));
+        // Locked: fewer times are fine; more, or all times, are not.
+        let v = r.get(id).item;
+        let mut narrower = v.clone();
+        narrower.allowance_during = every_day("13:00-17:00");
+        r.ok(R::UpdateItem {
+            item: narrower.clone(),
+        });
+        assert_eq!(r.err(R::UpdateItem { item: v }), ErrorCode::Locked);
+        let mut all = narrower;
+        all.allowance_during = None;
+        assert_eq!(r.err(R::UpdateItem { item: all }), ErrorCode::Locked);
+        r.d.tick();
+        assert!(r.get(id).status.is_blocking());
+        assert!(r.hosts().contains("reddit.com"));
     }
 
     #[test]

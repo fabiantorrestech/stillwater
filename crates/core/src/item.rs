@@ -9,7 +9,7 @@ use crate::PolicyError;
 use crate::allowance::Allowance;
 use crate::apps::AppPattern;
 use crate::lock::Lock;
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, WeekSchedule};
 use crate::web::{MIN_KEYWORD_LEN, WebPattern};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -121,6 +121,13 @@ pub struct BlockItem {
     pub schedule: Schedule,
     #[serde(default)]
     pub allowance: Allowance,
+    /// The allowance only applies during these times (weekly ranges and
+    /// calendar dates, read like a weekly schedule); at other moments the
+    /// item is in force it blocks the whole time, as with no allowance.
+    /// `None`: during all of the item's times. Needs an allowance other
+    /// than `None`, and at least one range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_during: Option<WeekSchedule>,
     /// The item stops by itself at this time (quick blocks, focus sessions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_at: Option<Timestamp>,
@@ -371,6 +378,7 @@ impl BlockItem {
             apps: BTreeSet::new(),
             schedule: Schedule::Always,
             allowance: Allowance::None,
+            allowance_during: None,
             ends_at: None,
             paused_until: None,
             pause_from: None,
@@ -388,6 +396,35 @@ impl BlockItem {
             breaks: None,
             places: crate::place::Places::default(),
         }
+    }
+
+    /// Whether the allowance applies at `now` (always, unless it is
+    /// limited to some times by `allowance_during`).
+    pub fn allowance_applies(&self, now: &jiff::Zoned) -> bool {
+        self.allowance_during
+            .as_ref()
+            .is_none_or(|w| w.is_active(now))
+    }
+
+    /// The allowance in effect at `now`: `None` outside the times it is
+    /// limited to.
+    pub fn allowance_at(&self, now: &jiff::Zoned) -> &Allowance {
+        if self.allowance_applies(now) {
+            &self.allowance
+        } else {
+            &Allowance::None
+        }
+    }
+
+    /// Drop calendar dates before `keep_from` from the schedule and from
+    /// `allowance_during`. Returns whether anything was dropped.
+    pub fn prune_dates_before(&mut self, keep_from: jiff::civil::Date) -> bool {
+        let a = self.schedule.prune_dates_before(keep_from);
+        let b = self
+            .allowance_during
+            .as_mut()
+            .is_some_and(|w| w.prune_before(keep_from));
+        a || b
     }
 
     /// Finished items (past `ends_at`) no longer enforce anything and may be
@@ -451,6 +488,20 @@ impl BlockItem {
             p.validate()?;
         }
         self.schedule.validate()?;
+        if let Some(w) = &self.allowance_during {
+            if self.allowance == Allowance::None {
+                return Err(PolicyError::Item(
+                    "this rule blocks the whole time, so there is no allowance to limit to some times"
+                        .into(),
+                ));
+            }
+            w.validate()?;
+            if w.is_empty() {
+                return Err(PolicyError::Item(
+                    "pick at least one time for the allowance".into(),
+                ));
+            }
+        }
         if self.autostart.len() > 16 {
             return Err(PolicyError::Item("at most 16 autostart rules".into()));
         }
@@ -883,6 +934,73 @@ mod tests {
         s.items[0].web.presets.insert("adult".into());
         s.migrate(); // already current: untouched
         assert!(s.items[0].web.presets.contains("adult"));
+    }
+
+    #[test]
+    fn allowance_during_json_and_validation() {
+        use crate::allowance::Period;
+        // Absent: all of the rule's times; not written out.
+        let i = BlockItem::new(ItemId(1), "a");
+        let j = serde_json::to_value(&i).unwrap_or_default();
+        assert!(j.get("allowance_during").is_none());
+        // Weekday keys may be left out; dates as in a schedule.
+        let i: BlockItem = serde_json::from_str(
+            r#"{"id":1,"name":"a","allowance":{"type":"daily","minutes":20},
+                "allowance_during":{"mon":["13:00-17:00"],"fri":["13:00-17:00"],
+                                    "dates":{"2026-12-25":[]}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let w = i.allowance_during.clone().unwrap_or_default();
+        assert_eq!(w.mon.len(), 1);
+        assert_eq!(w.tue, Vec::new());
+        assert_eq!(w.dates.len(), 1);
+        assert!(i.validate().is_ok());
+        let back: BlockItem = serde_json::from_value(serde_json::to_value(&i).unwrap_or_default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, i);
+        // Needs an allowance, and at least one range.
+        let mut none = i.clone();
+        none.allowance = Allowance::None;
+        assert!(none.validate().is_err());
+        let mut empty = i.clone();
+        empty.allowance_during = Some(WeekSchedule::default());
+        assert!(empty.validate().is_err());
+        let mut days_off_only = i.clone();
+        days_off_only.allowance_during = Some(WeekSchedule {
+            dates: [(jiff::civil::date(2026, 12, 25), Vec::new())].into(),
+            ..WeekSchedule::default()
+        });
+        assert!(days_off_only.validate().is_err());
+        // Same limits as a schedule.
+        let mut many = i.clone();
+        many.allowance_during = Some(WeekSchedule {
+            mon: vec![crate::schedule::TimeRange::WHOLE_DAY; 49],
+            ..WeekSchedule::default()
+        });
+        assert!(many.validate().is_err());
+        for a in [
+            Allowance::Unlimited,
+            Allowance::Rotate {
+                allowed_minutes: 10,
+                blocked_minutes: 50,
+            },
+            Allowance::Rolling {
+                minutes: 30,
+                hours: 3,
+            },
+            Allowance::Daily {
+                minutes: 60,
+                period: Period::Week,
+            },
+        ] {
+            let mut ok = i.clone();
+            ok.allowance = a;
+            assert!(ok.validate().is_ok());
+        }
+        // Past dates are dropped with the schedule's.
+        let mut old = i;
+        assert!(old.prune_dates_before(jiff::civil::date(2027, 1, 1)));
+        assert!(old.allowance_during.is_some_and(|w| w.dates.is_empty()));
     }
 
     #[test]

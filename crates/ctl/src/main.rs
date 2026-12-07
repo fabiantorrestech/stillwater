@@ -78,6 +78,12 @@ enum Cmd {
         /// Rotate ALLOWED/BLOCKED minutes, e.g. 50/10.
         #[arg(long)]
         rotate: Option<String>,
+        /// The allowance (--daily or --rotate) only applies at these times,
+        /// e.g. "mon-fri 13:00-17:00" (same words as --schedule; repeat to
+        /// add more). The rest of the time the rule is in force it blocks
+        /// the whole time. Without it: all of the rule's times.
+        #[arg(long, value_name = "TIMES")]
+        allow_during: Vec<String>,
         /// Only on these days and times, e.g. "mon-fri 09:00-17:00".
         #[arg(long)]
         schedule: Option<String>,
@@ -165,6 +171,16 @@ enum Cmd {
         date: String,
         /// off | all | routine | HH:MM-HH:MM[,HH:MM-HH:MM…]
         times: String,
+    },
+    /// Limit a rule's allowance to some times:
+    /// `allow-during 3 "mon-fri 13:00-17:00"` (repeat the times to add
+    /// more), or `allow-during 3 all` for all of the rule's times. On a
+    /// locked rule only fewer times work.
+    AllowDuring {
+        id: u64,
+        /// all | the same words as --schedule
+        #[arg(required = true)]
+        times: Vec<String>,
     },
     /// Website lists downloaded from the web: the complete adult list and
     /// your own (use them as `preset:NAME`).
@@ -792,6 +808,28 @@ fn parse_schedule(s: &str) -> Result<Schedule> {
     Ok(Schedule::Weekly(WeekSchedule::on_days(&days, &ranges)))
 }
 
+/// `--allow-during`: one or more `--schedule` specs merged into one set of
+/// weekly times. `None` for none, or for `all` (all of the rule's times).
+fn parse_allow_during(specs: &[String]) -> Result<Option<WeekSchedule>> {
+    if specs.is_empty() || (specs.len() == 1 && specs[0].trim() == "all") {
+        return Ok(None);
+    }
+    let mut out = WeekSchedule::default();
+    for spec in specs {
+        let Schedule::Weekly(w) = parse_schedule(spec)? else {
+            bail!("{spec:?} is not a set of days and times");
+        };
+        for d in 0..7 {
+            for r in w.day(d) {
+                if !out.day(d).contains(r) {
+                    out.day_mut(d).push(*r);
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 fn parse_date(s: &str) -> Result<jiff::civil::Date> {
     s.trim()
         .parse()
@@ -848,10 +886,15 @@ fn schedule_with_dates(
 /// A weekly schedule in a few words: days with the same times together,
 /// then the listed dates.
 fn schedule_lines(s: &Schedule) -> Vec<String> {
-    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let Schedule::Weekly(w) = s else {
         return Vec::new();
     };
+    week_lines("schedule", w)
+}
+
+/// Weekly times in a few words, on lines starting with `label`.
+fn week_lines(label: &str, w: &WeekSchedule) -> Vec<String> {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let times = |r: &[TimeRange]| {
         if r.is_empty() {
             "off".to_owned()
@@ -882,10 +925,15 @@ fn schedule_lines(s: &Schedule) -> Vec<String> {
             .collect::<Vec<_>>()
             .join("; ")
     };
-    let mut out = vec![format!("schedule: {routine}")];
+    let mut out = vec![format!("{label}: {routine}")];
     if !w.dates.is_empty() {
         out.push(format!(
-            "dates: {}",
+            "{}: {}",
+            if label == "schedule" {
+                "dates".to_owned()
+            } else {
+                format!("{label}, dates")
+            },
             w.dates
                 .iter()
                 .map(|(d, r)| format!("{} {} {}", d.strftime("%a"), d, times(r)))
@@ -1117,6 +1165,11 @@ fn print_view(v: &ItemView) {
     }
     if let Some(a) = allowance_line(v) {
         println!("    allowance: {a}");
+    }
+    if let Some(w) = &i.allowance_during {
+        for line in week_lines("allowance only", w) {
+            println!("    {line}");
+        }
     }
     if let Some(b) = &i.breaks {
         println!(
@@ -1659,6 +1712,7 @@ fn run() -> Result<()> {
             prompt,
             no_intent,
             rotate,
+            allow_during,
             schedule,
             off,
             on,
@@ -1734,6 +1788,10 @@ fn run() -> Result<()> {
                     allowed_minutes: a.parse()?,
                     blocked_minutes: b.parse()?,
                 };
+            }
+            item.allowance_during = parse_allow_during(&allow_during)?;
+            if item.allowance_during.is_some() && item.allowance == Allowance::None {
+                bail!("--allow-during needs an allowance (--daily or --rotate)");
             }
             if let Some(s) = schedule_with_dates(schedule.as_deref(), &off, &on)? {
                 item.schedule = s;
@@ -2330,6 +2388,16 @@ fn run() -> Result<()> {
                 print_view(&c.item(id)?);
             }
         }
+        Cmd::AllowDuring { id, times } => {
+            let during = parse_allow_during(&times)?;
+            update(&mut c, id, |i| {
+                i.allowance_during = during;
+                Ok(())
+            })?;
+            if !cli.json {
+                print_view(&c.item(id)?);
+            }
+        }
         Cmd::Day { id, date, times } => {
             let date = parse_date(&date)?;
             let times = parse_day_times(&times)?;
@@ -2556,6 +2624,31 @@ mod tests {
             lines[1],
             "dates: Fri 2026-12-25 off; Thu 2026-12-31 09:00-12:00, 22:00-02:00; Sat 2027-01-02 00:00-24:00"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn allow_during_spec() -> Result<()> {
+        let r = |s: &str| s.parse::<TimeRange>().unwrap_or(TimeRange::WHOLE_DAY);
+        assert_eq!(parse_allow_during(&[])?, None);
+        assert_eq!(parse_allow_during(&["all".into()])?, None);
+        let Some(w) = parse_allow_during(&[
+            "mon-fri 13:00-17:00".into(),
+            "sat 10:00-12:00".into(),
+            "mon 13:00-17:00".into(),
+        ])?
+        else {
+            bail!("expected times")
+        };
+        assert_eq!(w.mon, vec![r("13:00-17:00")]);
+        assert_eq!(w.fri, vec![r("13:00-17:00")]);
+        assert_eq!(w.sat, vec![r("10:00-12:00")]);
+        assert!(w.sun.is_empty() && w.dates.is_empty());
+        assert_eq!(
+            week_lines("allowance only", &w),
+            vec!["allowance only: Mon Tue Wed Thu Fri 13:00-17:00; Sat 10:00-12:00"]
+        );
+        assert!(parse_allow_during(&["mon-fri 1pm-5pm".into()]).is_err());
         Ok(())
     }
 

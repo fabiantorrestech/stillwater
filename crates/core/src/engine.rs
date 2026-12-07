@@ -125,14 +125,18 @@ pub enum ItemStatus {
     /// In force but within its allowance: usage is being counted.
     /// `remaining_secs`: allowance left, or time left in an open prompt
     /// session if that ends sooner (for an unlimited allowance, always the
-    /// session's time left).
+    /// session's time left). With `allowance_during`, also no more than
+    /// the time until those times end (while the item is still in force).
     Allowed {
         remaining_secs: u64,
     },
     /// In force, but its allowance is unlimited and it has no gentle
     /// prompt: nothing is blocked or counted.
     Unlimited,
-    /// Blocking now. `until` is when it stops, if known.
+    /// Blocking now. `until` is when it stops, if known. Outside the
+    /// times an allowance is limited to (`allowance_during`), it is when
+    /// the allowance applies again or the item stops being in force,
+    /// whichever comes first (within a week).
     Blocking {
         until: Option<Timestamp>,
     },
@@ -172,6 +176,14 @@ pub struct Evaluation {
     pub status: BTreeMap<ItemId, ItemStatus>,
 }
 
+/// The sooner of two optional times.
+fn earliest(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemStatus {
     let ts = now.timestamp();
     if !item.enabled {
@@ -191,6 +203,27 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
             starts_in_minutes: item.schedule.minutes_until_active(now),
         };
     }
+    // Outside the times the allowance is limited to: blocked the whole
+    // time (a prompt does not let anyone in), until the allowance applies
+    // again or the item stops being in force.
+    if let Some(w) = &item.allowance_during
+        && !w.is_active(now)
+    {
+        return ItemStatus::Blocking {
+            until: earliest(w.next_covered_or_off(&item.schedule, now), item.ends_at),
+        };
+    }
+    // Inside them: access ends where they do, if the item is still in
+    // force then.
+    let window_left = || {
+        item.allowance_during
+            .as_ref()
+            .and_then(|w| w.next_uncovered_in(&item.schedule, now))
+            .map(|t| u64::try_from(t.duration_since(ts).as_secs()).unwrap_or(0))
+    };
+    let allowed = |secs: u64| ItemStatus::Allowed {
+        remaining_secs: window_left().map_or(secs, |w| w.min(secs)),
+    };
     let session = usage.session_left(item.id, ts);
     let sessions_left = item.prompt.as_ref().filter(|p| p.per_day > 0).map(|p| {
         p.per_day
@@ -218,12 +251,8 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
     let wait_started = usage.prompt_opened.get(&item.id).copied();
     match usage.state(item.id, &item.allowance, now) {
         AllowanceState::Remaining { secs } => match (&item.prompt, session) {
-            (None, _) => ItemStatus::Allowed {
-                remaining_secs: secs,
-            },
-            (Some(_), Some(s)) => ItemStatus::Allowed {
-                remaining_secs: s.min(secs),
-            },
+            (None, _) => allowed(secs),
+            (Some(_), Some(s)) => allowed(s.min(secs)),
             (Some(_), None) => ItemStatus::Gated {
                 remaining_secs: Some(secs),
                 sessions_left,
@@ -234,7 +263,7 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
         // visit goes through it and lasts as long as the session.
         AllowanceState::Unlimited => match (&item.prompt, session) {
             (None, _) => ItemStatus::Unlimited,
-            (Some(_), Some(s)) => ItemStatus::Allowed { remaining_secs: s },
+            (Some(_), Some(s)) => allowed(s),
             (Some(_), None) => ItemStatus::Gated {
                 remaining_secs: None,
                 sessions_left,
@@ -246,10 +275,7 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
             until: item.ends_at,
         },
         AllowanceState::Exhausted { until } => ItemStatus::Blocking {
-            until: match (until, item.ends_at) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            },
+            until: earliest(until, item.ends_at),
         },
     }
 }
@@ -570,6 +596,287 @@ mod tests {
         let mut s = State::default();
         s.items.push(item);
         s
+    }
+
+    /// Reddit blocked Mon–Fri 09:00–12:00 and 13:00–17:00, with an
+    /// allowance limited to 13:00–17:00. 2026-12-07 is a Monday.
+    fn afternoons_only(allowance: Allowance) -> BlockItem {
+        let r = |s: &str| s.parse().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut i = BlockItem::new(ItemId(1), "reddit");
+        i.web.block.insert(wp("reddit.com"));
+        i.apps
+            .insert(AppPattern::parse("exe:steam").unwrap_or(AppPattern::Steam));
+        i.schedule = Schedule::Weekly(WeekSchedule::on_days(
+            &[0, 1, 2, 3, 4],
+            &[r("09:00-12:00"), r("13:00-17:00")],
+        ));
+        i.allowance = allowance;
+        i.allowance_during = Some(WeekSchedule::on_days(&[0, 1, 2, 3, 4], &[r("13:00-17:00")]));
+        i
+    }
+
+    #[test]
+    fn allowance_only_during_some_times() {
+        let id = ItemId(1);
+        let lib = PresetLibrary::new();
+        let pg = page("https://www.reddit.com/r/rust");
+        let steam = ProcInfo {
+            pid: 5,
+            comm: "steam".into(),
+            ..ProcInfo::default()
+        };
+        let mut i = afternoons_only(Allowance::Daily {
+            minutes: 20,
+            period: crate::allowance::Period::Day,
+        });
+        i.prompt = Some(crate::item::Prompt {
+            wait_secs: 10,
+            ask_intent: false,
+            max_minutes: 15,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        let s = state_with(i.clone());
+        let mut u = UsageLedger::default();
+
+        // Morning: blocked the whole time, until the schedule's gap at noon.
+        let morning = at("2026-12-07T10:00");
+        let e = evaluate(&s, &u, &morning);
+        assert_eq!(
+            e.status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-07T12:00").timestamp())
+            }
+        );
+        assert_eq!(
+            page_verdict(&s, &e, &lib, &pg),
+            PageVerdict::Block { item: id }
+        );
+        assert!(hosts_domains(&s, &e, &lib).contains("reddit.com"));
+        assert_eq!(process_verdict(&s, &e, &steam), Some(id));
+        // An open session doesn't let anyone in there either.
+        let ts = morning.timestamp();
+        u.start_session(
+            id,
+            crate::allowance::Session {
+                started: ts,
+                until: ts.checked_add(SignedDuration::from_mins(15)).unwrap_or(ts),
+                intent: String::new(),
+            },
+            morning.date(),
+        );
+        assert!(evaluate(&s, &u, &morning).status[&id].is_blocking());
+        u.end_session(id, ts);
+        // The lunch gap: not in force.
+        assert!(matches!(
+            evaluate(&s, &u, &at("2026-12-07T12:30")).status[&id],
+            ItemStatus::Scheduled { .. }
+        ));
+
+        // Afternoon: the prompt and the allowance apply.
+        let afternoon = at("2026-12-07T13:30");
+        let e = evaluate(&s, &u, &afternoon);
+        assert_eq!(
+            e.status[&id],
+            ItemStatus::Gated {
+                remaining_secs: Some(1200),
+                sessions_left: None,
+                wait_started: None,
+            }
+        );
+        assert!(hosts_domains(&s, &e, &lib).is_empty());
+        // A session late in the afternoon: the rule ends at 17:00 along
+        // with the allowed times, so the session's own time is shown.
+        let late = at("2026-12-07T16:50");
+        let lt = late.timestamp();
+        u.start_session(
+            id,
+            crate::allowance::Session {
+                started: lt,
+                until: lt.checked_add(SignedDuration::from_mins(15)).unwrap_or(lt),
+                intent: String::new(),
+            },
+            late.date(),
+        );
+        let e = evaluate(&s, &u, &late);
+        assert_eq!(
+            e.status[&id],
+            ItemStatus::Allowed {
+                remaining_secs: 900
+            }
+        );
+        assert_eq!(
+            page_verdict(&s, &e, &lib, &pg),
+            PageVerdict::Count { items: vec![id] }
+        );
+        // Used up in the afternoon: blocked until tomorrow.
+        u.record(id, &i.allowance, 1200, &afternoon);
+        assert_eq!(
+            evaluate(&s, &u, &afternoon).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-08T00:00").timestamp())
+            }
+        );
+        // Tomorrow morning: blocked again, budget renewed for the afternoon.
+        let u = UsageLedger::default();
+        assert!(evaluate(&s, &u, &at("2026-12-08T09:30")).status[&id].is_blocking());
+    }
+
+    #[test]
+    fn blocked_until_the_allowed_times() {
+        let (id, u, morning) = (ItemId(1), UsageLedger::default(), at("2026-12-07T10:00"));
+        // Allowed only until 16:00 while the rule runs to 17:00: the time
+        // left stops at 16:00, and it blocks from then to 17:00.
+        let mut early = afternoons_only(Allowance::Daily {
+            minutes: 20,
+            period: crate::allowance::Period::Day,
+        });
+        early.allowance_during = Some(WeekSchedule::on_days(
+            &[0, 1, 2, 3, 4],
+            &["13:00-16:00"
+                .parse()
+                .unwrap_or_else(|e| unreachable!("{e}"))],
+        ));
+        let s_early = state_with(early);
+        assert_eq!(
+            evaluate(&s_early, &u, &at("2026-12-07T15:50")).status[&id],
+            ItemStatus::Allowed {
+                remaining_secs: 600
+            }
+        );
+        assert_eq!(
+            evaluate(&s_early, &u, &at("2026-12-07T16:50")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-07T17:00").timestamp())
+            }
+        );
+        // One stretch 09:00–17:00 with the allowance in the afternoon:
+        // blocked until 13:00, or the end of the rule if sooner.
+        let mut long = afternoons_only(Allowance::Daily {
+            minutes: 20,
+            period: crate::allowance::Period::Day,
+        });
+        long.schedule = Schedule::Weekly(WeekSchedule::on_days(
+            &[0, 1, 2, 3, 4],
+            &["09:00-17:00"
+                .parse()
+                .unwrap_or_else(|e| unreachable!("{e}"))],
+        ));
+        long.ends_at = Some(at("2026-12-07T12:30").timestamp());
+        assert_eq!(
+            evaluate(&state_with(long.clone()), &u, &morning).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-07T12:30").timestamp())
+            }
+        );
+        long.ends_at = None;
+        assert_eq!(
+            evaluate(&state_with(long), &u, &morning).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-07T13:00").timestamp())
+            }
+        );
+    }
+
+    #[test]
+    fn unlimited_and_rotate_only_during_some_times() {
+        let id = ItemId(1);
+        let lib = PresetLibrary::new();
+        let pg = page("https://reddit.com/");
+        let u = UsageLedger::default();
+        let (morning, afternoon) = (at("2026-12-07T10:00"), at("2026-12-07T14:00"));
+
+        // Unlimited, no prompt: free in the afternoon, blocked in the morning.
+        let s = state_with(afternoons_only(Allowance::Unlimited));
+        assert!(evaluate(&s, &u, &morning).status[&id].is_blocking());
+        let e = evaluate(&s, &u, &afternoon);
+        assert_eq!(e.status[&id], ItemStatus::Unlimited);
+        assert_eq!(page_verdict(&s, &e, &lib, &pg), PageVerdict::Allow);
+        // With a prompt: gated in the afternoon.
+        let mut i = afternoons_only(Allowance::Unlimited);
+        i.prompt = Some(crate::item::Prompt {
+            wait_secs: 0,
+            ask_intent: false,
+            max_minutes: 10,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        let s = state_with(i);
+        assert!(evaluate(&s, &u, &morning).status[&id].is_blocking());
+        assert!(matches!(
+            evaluate(&s, &u, &afternoon).status[&id],
+            ItemStatus::Gated {
+                remaining_secs: None,
+                ..
+            }
+        ));
+
+        // Rotate: blocked in the morning; rotates in the afternoon.
+        let rot = Allowance::Rotate {
+            allowed_minutes: 10,
+            blocked_minutes: 50,
+        };
+        let s = state_with(afternoons_only(rot.clone()));
+        assert!(evaluate(&s, &u, &morning).status[&id].is_blocking());
+        assert_eq!(
+            evaluate(&s, &u, &afternoon).status[&id],
+            ItemStatus::Allowed {
+                remaining_secs: 600
+            }
+        );
+        // Close to 17:00 the rule itself ends, so the full turn shows.
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-07T16:57")).status[&id],
+            ItemStatus::Allowed {
+                remaining_secs: 600
+            }
+        );
+        // With the rule running on past the allowed times, the time left
+        // is the time until they end.
+        let mut longer = afternoons_only(rot.clone());
+        longer.schedule = Schedule::Always;
+        assert_eq!(
+            evaluate(&state_with(longer.clone()), &u, &at("2026-12-07T16:57")).status[&id],
+            ItemStatus::Allowed {
+                remaining_secs: 180
+            }
+        );
+        // ... and blocked from then until the allowed times come back.
+        assert_eq!(
+            evaluate(&state_with(longer), &u, &at("2026-12-07T17:00")).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-08T13:00").timestamp())
+            }
+        );
+        let mut used = UsageLedger::default();
+        used.record(id, &rot, 600, &afternoon);
+        assert_eq!(
+            evaluate(&s, &used, &afternoon).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-07T14:50").timestamp())
+            }
+        );
+        assert!(matches!(
+            evaluate(&s, &used, &at("2026-12-07T14:50")).status[&id],
+            ItemStatus::Allowed { .. }
+        ));
+
+        // A day off listed in the allowed times: blocked all day.
+        let mut off = afternoons_only(Allowance::Unlimited);
+        if let Some(w) = off.allowance_during.as_mut() {
+            w.dates.insert(jiff::civil::date(2026, 12, 7), Vec::new());
+        }
+        let s = state_with(off);
+        assert_eq!(
+            evaluate(&s, &u, &afternoon).status[&id],
+            ItemStatus::Blocking {
+                until: Some(at("2026-12-07T17:00").timestamp())
+            }
+        );
+        assert_eq!(
+            evaluate(&s, &u, &at("2026-12-08T14:00")).status[&id],
+            ItemStatus::Unlimited
+        );
     }
 
     #[test]
