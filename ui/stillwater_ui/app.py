@@ -1704,6 +1704,24 @@ def writer_running() -> bool:
     return False
 
 
+def _code_mtime() -> float:
+    """Newest change to this program's files (to notice an update)."""
+    try:
+        return max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py"))
+    except (OSError, ValueError):
+        return 0.0
+
+
+_LOADED_MTIME = _code_mtime()
+
+
+def code_updated() -> bool:
+    """True once a newer version was installed than the one running.
+    The panel icon runs all session long, so without this it would keep
+    showing the old window after `sudo ./install.sh`."""
+    return _code_mtime() > _LOADED_MTIME
+
+
 class StillwaterApp(Gtk.Application):
     def __init__(self) -> None:
         flags = Gio.ApplicationFlags.HANDLES_COMMAND_LINE
@@ -1738,6 +1756,7 @@ class StillwaterApp(Gtk.Application):
             self.hold()
         self.asking: set[int] = set()
         GLib.timeout_add(1000, self._check_app_prompts)
+        GLib.timeout_add_seconds(20, self._check_update)
         from .helper import SessionHelper
 
         self.helper = SessionHelper(self.client)
@@ -1750,13 +1769,33 @@ class StillwaterApp(Gtk.Application):
 
     def do_command_line(self, cmd: Gio.ApplicationCommandLine) -> int:
         args = cmd.get_arguments()[1:]
-        if "--tray" not in args or XApp is None:
+        if "--tray" not in args and code_updated() and not self.asking:
+            # Opened after an update: start the new version and show it.
+            GLib.idle_add(self.restart, True)
+            return 0
+        if "--show" in args:
+            self.show_window()
+        elif "--tray" not in args or XApp is None:
             self.show_window()
         elif self.window is None:
             # Create hidden so the panel status updates.
             self.window = MainWindow(self, self.client)
             self.window.hide()
         return 0
+
+    def _check_update(self) -> bool:
+        # Restart into a newly installed version while nothing is open.
+        busy = self.asking or any(w.is_visible() for w in self.get_windows())
+        if code_updated() and not busy:
+            self.restart(False)
+        return True
+
+    def restart(self, show: bool) -> bool:
+        """Replace this process with the installed version."""
+        argv = [sys.executable, sys.argv[0], "--tray"] + (["--show"] if show else [])
+        print("stillwater-ui: a new version was installed; restarting", file=sys.stderr)
+        os.execv(sys.executable, argv)
+        return False
 
     def show_window(self) -> None:
         if self.window is None:
