@@ -482,3 +482,13 @@ def test_clicks_map_to_slots_and_gaps():
     tue = date(2027, 12, 21)
     assert model.source_at(s, tue, 630) == ("2027-12-21", "10:00-11:00")
     assert model.gap_at(s, tue, 0) == (0, 600)
+
+
+def test_pattern_for_a_browsed_program(tmp_path):
+    assert model.pattern_for_file("/opt/Obsidian-1.5.AppImage") == "exe:Obsidian-1.5.AppImage"
+    d = tmp_path / "x.desktop"
+    d.write_text("[Desktop Entry]\nName=Steam\nExec=/usr/games/steam %U\n")
+    assert model.pattern_for_file(str(d)) == "exe:steam"
+    f = tmp_path / "d.desktop"
+    f.write_text("[Desktop Entry]\nName=Discord\nExec=/usr/bin/flatpak run --branch=stable com.discordapp.Discord\n")
+    assert model.pattern_for_file(str(f)) == "flatpak:com.discordapp.Discord"

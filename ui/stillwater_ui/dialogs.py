@@ -708,6 +708,28 @@ def show_once(parent: Gtk.Window | None, password: str) -> None:
 # ------------------------------------------------------------------ item editor
 
 
+def browse_programs(parent: Gtk.Window | None) -> list[str]:
+    """Choose program files (an AppImage, a script, a program outside the
+    menu, or a .desktop launcher); their app patterns."""
+    fc = Gtk.FileChooserNative.new("Choose a program", parent, Gtk.FileChooserAction.OPEN, "Choose", "Cancel")
+    fc.set_select_multiple(True)
+    for name, pats in (("Programs and launchers", ["*"]), (".desktop launchers", ["*.desktop"]), ("AppImages", ["*.AppImage", "*.appimage"])):
+        f = Gtk.FileFilter()
+        f.set_name(name)
+        for pat in pats:
+            f.add_pattern(pat)
+        fc.add_filter(f)
+    fc.set_current_folder("/usr/bin")
+    out: list[str] = []
+    if fc.run() == Gtk.ResponseType.ACCEPT:
+        for path in fc.get_filenames():
+            pat = model.pattern_for_file(path)
+            if pat and pat not in out:
+                out.append(pat)
+    fc.destroy()
+    return out
+
+
 class AppPicker(Gtk.Dialog):
     """Choose apps from those installed or running. `result()` gives patterns."""
 
@@ -758,10 +780,27 @@ class AppPicker(Gtk.Dialog):
         hint = Gtk.Label(label="Select one or more (Ctrl-click), then Add.", xalign=0, margin=6)
         hint.get_style_context().add_class("dim-label")
         self.get_content_area().add(hint)
+        # Or pick the program file itself (an AppImage, a script, a
+        # program outside the menu, or a .desktop launcher).
+        self.extra: list[str] = []
+        brow = Gtk.Box(spacing=8, margin=6)
+        browse = Gtk.Button(label="Browse for a program…")
+        browse.connect("clicked", lambda _b: self._browse())
+        brow.add(browse)
+        self.extra_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
+        self.extra_label.get_style_context().add_class("dim-label")
+        brow.add(self.extra_label)
+        self.get_content_area().add(brow)
         self.show_all()
 
+    def _browse(self) -> None:
+        for pat in browse_programs(self):
+            if pat not in self.extra:
+                self.extra.append(pat)
+        self.extra_label.set_text("Also adding: " + ", ".join(self.extra) if self.extra else "")
+
     def result(self) -> list[str]:
-        out: list[str] = []
+        out: list[str] = list(self.extra)
         for lb in self.lists:
             for r in lb.get_selected_rows():
                 if r.pattern not in out:  # type: ignore[attr-defined]
@@ -1540,18 +1579,28 @@ class ItemEditor(Gtk.Dialog):
         tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         tbox.add(tf)
         hint = Gtk.Label(
-            label="One per line: reddit.com · youtube.com/shorts · *.example.com · kw:casino · yt:@channel · yt+:@channel (only these) · "
-            + "preset:"
-            + "|".join(presets or ["social"])
-            + " · exe:steam · flatpak:com.discordapp.Discord · class:Slack · title:Netflix",
+            label="One per line, for example:\n"
+            "• reddit.com — a whole site\n"
+            "• youtube.com/shorts — part of a site\n"
+            "• *.example.com — every subdomain\n"
+            "• kw:casino — a word in the address or page title\n"
+            "• yt:@channel — a YouTube channel\n"
+            "• yt+:@channel — only these YouTube channels\n"
+            "• preset:NAME — a ready-made list: " + ", ".join(presets or ["social"]) + "\n"
+            "• exe:steam — a program (by name)\n"
+            "• flatpak:com.discordapp.Discord — a Flatpak app\n"
+            "• class:Slack — windows of a class\n"
+            "• title:Netflix — windows with that in their title",
             xalign=0,
             wrap=True,
             max_width_chars=60,
+            selectable=True,
         )
         hint.get_style_context().add_class("dim-label")
         tbox.add(hint)
         brow = Gtk.Box(spacing=6)
-        for text, cb in (("Add apps…", self._pick_apps), ("Import a list…", self._import), ("Export list…", self._export)):
+        for text, cb in (("Add apps…", self._pick_apps), ("Browse for a program…", self._browse_program),
+                         ("Import a list…", self._import), ("Export list…", self._export)):
             b = Gtk.Button(label=text)
             b.connect("clicked", cb)
             brow.add(b)
@@ -2224,6 +2273,16 @@ class ItemEditor(Gtk.Dialog):
             if new:
                 buf.insert(buf.get_end_iter(), ("\n" if text.strip() else "") + "\n".join(new))
         d.destroy()
+
+    def _browse_program(self, _b: Gtk.Button) -> None:
+        picked = browse_programs(self)
+        if picked:
+            buf = self.targets.get_buffer()
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            have = set(model.split_lines(text))
+            new = [p for p in picked if p not in have]
+            if new:
+                buf.insert(buf.get_end_iter(), ("\n" if text.strip() else "") + "\n".join(new))
 
     def _export(self, _b: Gtk.Button) -> None:
         buf = self.targets.get_buffer()

@@ -175,6 +175,33 @@ def app_pattern_for(comm: str, exe: str | None, flatpak_id: str | None) -> str:
     return f"exe:{name}"
 
 
+def pattern_for_file(path: str) -> str | None:
+    """The app pattern for a program file chosen by browsing: a .desktop
+    launcher gives its program (or Flatpak id); anything else is matched
+    by its file name, like a running program."""
+    p = Path(path)
+    if p.suffix == ".desktop":
+        try:
+            import configparser
+
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            cp.read(p, encoding="utf-8")
+            entry = cp["Desktop Entry"]
+        except (KeyError, OSError, configparser.Error):
+            return None
+        exec_ = entry.get("Exec", "").split()
+        flatpak = None
+        if exec_ and Path(exec_[0]).name == "flatpak":
+            flatpak = next((a for a in exec_[1:] if a.count(".") >= 2 and not a.startswith("-")), None)
+        exe = next((a for a in exec_ if not a.startswith("-") and "=" not in a), None) if exec_ else None
+        if flatpak:
+            return f"flatpak:{flatpak}"
+        return app_pattern_for(p.stem, exe, None) if exe else None
+    if not p.name:
+        return None
+    return f"exe:{p.name}"
+
+
 def running_apps(proc: Path = Path("/proc"), uid: int | None = None) -> list[tuple[str, str]]:
     """(label, pattern) for this user's running programs, most useful first."""
     import os
