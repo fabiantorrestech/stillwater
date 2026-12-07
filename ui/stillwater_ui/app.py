@@ -443,7 +443,7 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(self.empty)
         from .week import WeekView
 
-        self.week = WeekView()
+        self.week = WeekView(on_edit=self.edit_item)
         self.week.set_no_show_all(True)
         self.view_week.connect("toggled", lambda _b: self._show_view())
         box.add(self.week)

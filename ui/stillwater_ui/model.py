@@ -1052,6 +1052,56 @@ def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int
     return sorted(set(out))
 
 
+# Week view colours (by what happens in an interval).
+WEEK_COLOURS = {
+    "blocked": "#3fb6a8",  # teal, as the logo: blocked the whole time
+    "allowance": "#c47a5a",  # terracotta: allowed for a while, with limits
+    "prompt": "#cdb05c",  # muted yellow: allowed behind a gentle prompt
+    "open": "#8a8f94",  # grey outline: allowed, nothing blocked
+}
+WEEK_KIND_TEXT = {
+    "blocked": "Blocked",
+    "allowance": "Allowance (blocked once it's used up)",
+    "prompt": "Allowed behind a gentle prompt",
+    "open": "Allowed, nothing blocked",
+}
+
+
+def _piece_kind(item: dict[str, Any]) -> str:
+    a = item.get("allowance", {"type": "none"})
+    if item.get("kind") == "focus" or a["type"] == "none":
+        return "blocked"
+    if item.get("prompt"):
+        return "prompt"
+    if a["type"] == "unlimited":
+        return "open"
+    return "allowance"
+
+
+def week_pieces(item: dict[str, Any], start: datetime) -> list[tuple[int, int, int, str]]:
+    """Like :func:`week_intervals`, with what happens in each piece
+    ("blocked", "allowance", "prompt", "open"). An allowance limited to
+    some times (`allowance_during`) is blocked the rest of the time."""
+    pieces = week_intervals(item, start)
+    kind = _piece_kind(item)
+    during = item.get("allowance_during")
+    if kind == "blocked" or not during:
+        return [(d, a, b, kind) for d, a, b in pieces]
+    allowed_at = week_intervals({"enabled": True, "schedule": {"type": "weekly", **during}}, start)
+    out: list[tuple[int, int, int, str]] = []
+    for d, a, b in pieces:
+        cuts = sorted((max(a, x), min(b, y)) for dd, x, y in allowed_at if dd == d and x < b and y > a)
+        t = a
+        for x, y in cuts:
+            if x > t:
+                out.append((d, t, x, "blocked"))
+            out.append((d, x, y, kind))
+            t = max(t, y)
+        if t < b:
+            out.append((d, t, b, "blocked"))
+    return out
+
+
 def week_kind(item: dict[str, Any]) -> str:
     """How an item blocks, for the week view's legend."""
     a = item.get("allowance", {"type": "none"})

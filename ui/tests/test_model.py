@@ -428,3 +428,17 @@ def test_first_day_of_the_week(monkeypatch):
     got = model.week_intervals(item, start)
     assert (0, 540, 600) in got  # Sunday is the first column now
     assert (1, 660, 720) in got
+
+
+def test_week_pieces_are_coloured_by_what_happens():
+    start = datetime(2027, 12, 20).astimezone()  # Monday
+    week = {"type": "weekly", **{d: [] for d in model.DAYS}, "mon": ["09:00-17:00"]}
+    blocked = {"enabled": True, "schedule": week, "allowance": {"type": "none"}}
+    assert model.week_pieces(blocked, start) == [(0, 540, 1020, "blocked")]
+    limited = dict(blocked, allowance={"type": "daily", "minutes": 20, "period": "day"},
+                   allowance_during={**{d: [] for d in model.DAYS}, "mon": ["13:00-15:00"]})
+    assert model.week_pieces(limited, start) == [(0, 540, 780, "blocked"), (0, 780, 900, "allowance"), (0, 900, 1020, "blocked")]
+    prompted = dict(limited, prompt={"wait_secs": 30})
+    assert (0, 780, 900, "prompt") in model.week_pieces(prompted, start)
+    open_ = dict(blocked, allowance={"type": "unlimited"})
+    assert model.week_pieces(open_, start) == [(0, 540, 1020, "open")]

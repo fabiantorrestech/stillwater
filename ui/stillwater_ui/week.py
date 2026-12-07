@@ -12,13 +12,12 @@ import cairo
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 from . import model  # noqa: E402
 
-# Distinguishable colours (light and dark themes).
-PALETTE = ["#4e9a8a", "#d08c3a", "#7a6fd0", "#c4556b", "#4f8fd1", "#8aa53a", "#b0679e", "#5aa6a0", "#c9a227", "#8b6d5c"]
 LABEL_W = 56
 HEADER_H = 34
 HOUR_H = 22
@@ -30,8 +29,9 @@ def _rgb(hex_: str) -> tuple[float, float, float]:
 
 
 class WeekView(Gtk.Box):
-    def __init__(self) -> None:
+    def __init__(self, on_edit: Any = None) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.on_edit = on_edit  # called with an item to edit it, if given
         nav = Gtk.Box(spacing=6)
         self.prev = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
         self.next = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
@@ -45,33 +45,41 @@ class WeekView(Gtk.Box):
         self.add(nav)
         self.area = Gtk.DrawingArea(hexpand=True)
         self.area.connect("draw", self._draw)
+        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.area.connect("button-press-event", self._clicked)
+        self.area.set_has_tooltip(True)
+        self.area.connect("query-tooltip", self._tooltip)
         self.add(self.area)
-        self.legend = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12)
+        key = Gtk.Box(spacing=14)
+        for k in ("blocked", "allowance", "prompt", "open"):
+            box = Gtk.Box(spacing=6)
+            sw = Gtk.DrawingArea()
+            sw.set_size_request(14, 14)
+            sw.connect("draw", lambda _w, cr, c=model.WEEK_COLOURS[k]: (cr.set_source_rgb(*_rgb(c)), cr.paint()))
+            box.add(sw)
+            box.add(Gtk.Label(label=model.WEEK_KIND_TEXT[k], xalign=0))
+            key.add(box)
+        self.add(key)
+        self.legend = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=2, column_spacing=12)
         self.add(self.legend)
         note = Gtk.Label(
-            label="Solid: blocked. Striped: allowance (blocks once the time is used up). Dotted outline: behind a gentle prompt. "
-            "Allow-list rules (Monk mode) are shown as blocked. Turned-off rules are not shown.",
+            label="Each rule has its own lane in every day, in the order listed. Click (or point at) an interval to see "
+            "which rule it is and its times. Turned-off rules only show their autostart times.",
             xalign=0, wrap=True,
         )
         note.get_style_context().add_class("dim-label")
         self.add(note)
         self.offset = 0
         self.items: list[dict[str, Any]] = []
+        self._hits: list[tuple[float, float, float, float, dict[str, Any], int, int, int, str]] = []
 
     def set_items(self, items: list[dict[str, Any]]) -> None:
         # Turned-off rules only show their autostart times.
         self.items = [i for i in items if i.get("enabled", True) or i.get("autostart")]
         for c in self.legend.get_children():
             self.legend.remove(c)
-        for n, item in enumerate(self.items):
-            box = Gtk.Box(spacing=6)
-            swatch = Gtk.DrawingArea()
-            swatch.set_size_request(14, 14)
-            colour = PALETTE[n % len(PALETTE)]
-            swatch.connect("draw", lambda _w, cr, c=colour: (cr.set_source_rgb(*_rgb(c)), cr.paint()))
-            box.add(swatch)
-            box.add(Gtk.Label(label=f"{item['name']} ({model.week_kind(item)})", xalign=0, ellipsize=Pango.EllipsizeMode.END))
-            self.legend.add(box)
+        for n, item in enumerate(self.items, 1):
+            self.legend.add(Gtk.Label(label=f"{n}. {item['name']}", xalign=0, ellipsize=Pango.EllipsizeMode.END))
         self.legend.show_all()
         self._resize()
         self.area.queue_draw()
@@ -85,6 +93,55 @@ class WeekView(Gtk.Box):
 
     def _resize(self) -> None:
         self.area.set_size_request(560, HEADER_H + 24 * HOUR_H + 4)
+
+    def _hit(self, x: float, y: float) -> tuple[Any, ...] | None:
+        for h in self._hits:
+            if h[0] <= x <= h[0] + h[2] and h[1] <= y <= h[1] + max(h[3], 4):
+                return h
+        return None
+
+    def _describe(self, h: tuple[Any, ...]) -> str:
+        _x, _y, _w, _h, item, d, a, b, kind = h
+        start = model.week_start(datetime.now().astimezone()) + timedelta(weeks=self.offset, days=d)
+        when = f"{start:%a %d %b}, {model.fmt_hm(a)}–{model.fmt_hm(b % 1440 if b < 1440 else 0)}"
+        return f"{item['name']}\n{model.WEEK_KIND_TEXT[kind]}\n{when}"
+
+    def _tooltip(self, _w: Gtk.Widget, x: int, y: int, _kb: bool, tip: Gtk.Tooltip) -> bool:
+        h = self._hit(x, y)
+        if h is None:
+            return False
+        tip.set_text(self._describe(h))
+        return True
+
+    def _clicked(self, _w: Gtk.Widget, ev: Any) -> bool:
+        h = self._hit(ev.x, ev.y)
+        if h is None:
+            return False
+        item = h[4]
+        pop = Gtk.Popover(relative_to=self.area)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(h[0]), int(h[1]), int(max(h[2], 4)), int(max(h[3], 4))
+        pop.set_pointing_to(rect)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=10)
+        head = Gtk.Label(xalign=0)
+        head.set_markup(f"<b>{GLib.markup_escape_text(item['name'])}</b>")
+        box.add(head)
+        box.add(Gtk.Label(label=self._describe(h).split("\n", 1)[1], xalign=0))
+        when = model.schedule_text(item)
+        exp = Gtk.Expander(label="When (intervals)")
+        lab = Gtk.Label(label=(when or "Always").replace(" · ", "\n"), xalign=0, wrap=True, max_width_chars=50)
+        lab.set_margin_start(12)
+        exp.add(lab)
+        exp.set_expanded(True)
+        box.add(exp)
+        if self.on_edit and item.get("id"):
+            b = Gtk.Button(label="Edit rule…", halign=Gtk.Align.START)
+            b.connect("clicked", lambda _b: (pop.popdown(), self.on_edit(item)))
+            box.add(b)
+        pop.add(box)
+        box.show_all()
+        pop.popup()
+        return True
 
     def _draw(self, w: Gtk.DrawingArea, cr: cairo.Context) -> bool:
         ctx = w.get_style_context()
@@ -136,39 +193,33 @@ class WeekView(Gtk.Box):
                 else:
                     label = f"{h % 12 or 12} {'AM' if h < 12 else 'PM'}"
                 text(4, y - 6, label, 0.6)
-        # Blocks.
+        # Lane numbers (as in the list below) under each day, when they fit.
+        if lane_w >= 10 and len(self.items) > 1:
+            layout.set_font_description(Pango.FontDescription("Sans 6"))
+            for d in range(7):
+                for lane in range(len(self.items)):
+                    x0 = LABEL_W + d * col_w + DAY_PAD + lane * lane_w
+                    text(x0, HEADER_H - 12, str(lane + 1), 0.55, centre=lane_w)
+            layout.set_font_description(Pango.FontDescription("Sans 8"))
+        # Intervals: coloured by what happens in them, one lane per rule.
+        self._hits = []
         for lane, item in enumerate(self.items):
-            colour = _rgb(PALETTE[lane % len(PALETTE)])
-            kind = model.week_kind(item)
-            for d, a, b in model.week_intervals(item, start):
+            for d, a, b, kind in model.week_pieces(item, start):
+                colour = _rgb(model.WEEK_COLOURS[kind])
                 x0 = LABEL_W + d * col_w + DAY_PAD + lane * lane_w + 1
                 lw = lane_w - 2
                 y0, y1 = ymin(a), ymin(b)
                 hgt = max(2.0, y1 - y0)
-                cr.rectangle(x0, y0, lw, hgt)
-                if kind.startswith("allowance"):
-                    cr.set_source_rgba(*colour, 0.25)
-                    cr.fill_preserve()
-                    cr.save()
-                    cr.clip()
+                self._hits.append((x0, y0, lw, hgt, item, d, a, b, kind))
+                if kind == "open":
                     cr.set_source_rgba(*colour, 0.9)
-                    cr.set_line_width(2)
-                    for sy in range(int(y0) - int(lw), int(y0 + hgt) + int(lw), 7):
-                        cr.move_to(x0, sy + lw)
-                        cr.line_to(x0 + lw, sy)
-                    cr.stroke()
-                    cr.restore()
-                    cr.new_path()
-                else:
-                    cr.set_source_rgba(*colour, 0.9)
-                    cr.fill()
-                if "prompt" in kind:
-                    cr.set_dash([2, 2])
-                    cr.set_source_rgba(*colour, 1)
                     cr.set_line_width(1)
                     cr.rectangle(x0 + 0.5, y0 + 0.5, lw - 1, hgt - 1)
                     cr.stroke()
-                    cr.set_dash([])
+                    continue
+                cr.rectangle(x0, y0, lw, hgt)
+                cr.set_source_rgba(*colour, 0.92)
+                cr.fill()
         # Now.
         if self.offset == 0:
             mins = (now - start).total_seconds() / 60

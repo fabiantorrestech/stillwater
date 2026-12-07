@@ -1474,7 +1474,7 @@ class ItemEditor(Gtk.Dialog):
             sbox.set_sensitive(False)
             sbox.add(Gtk.Label(label=model.schedule_text(item or {}), xalign=0))
         gap()
-        g.attach(label("When"), 0, row, 1, 1)
+        g.attach(label("When (intervals)"), 0, row, 1, 1)
         g.attach(sbox, 1, row, 1, 1)
         row += 1
 
