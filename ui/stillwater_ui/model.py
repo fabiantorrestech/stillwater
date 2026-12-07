@@ -459,6 +459,8 @@ def status_text(status: dict[str, Any], now: datetime) -> str:
     if kind == "scheduled":
         m = status.get("starts_in_minutes")
         return f"Starts in {fmt_minutes(m)}" if m is not None else "Not scheduled"
+    if kind == "unlimited":
+        return "Allowed — no time limit"
     if kind == "allowed":
         if status.get("remaining_secs") is None:
             return "Allowed"

@@ -379,3 +379,5 @@ def test_focus_session_stacks_lists_and_rules():
         {"item": {"id": 4, "kind": "blocker", "ends_at": "2030-01-01T00:00:00Z", "name": "Quick"}},
     ]
     assert [r["id"] for r in model.stackable_rules(views)] == [1]
+def test_unlimited_status():
+    assert model.status_text({"type": "unlimited"}, datetime.now(timezone.utc)) == "Allowed — no time limit"

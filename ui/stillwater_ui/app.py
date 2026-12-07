@@ -130,7 +130,7 @@ class ItemRow(Gtk.ListBoxRow):
         ctx = self.status.get_style_context()
         for c in ("sw-status-blocking", "sw-status-allowed", "sw-status-idle"):
             ctx.remove_class(c)
-        ctx.add_class({"blocking": "sw-status-blocking", "gated": "sw-status-blocking", "allowed": "sw-status-allowed"}.get(st["type"], "sw-status-idle"))
+        ctx.add_class({"blocking": "sw-status-blocking", "gated": "sw-status-blocking", "allowed": "sw-status-allowed", "unlimited": "sw-status-allowed"}.get(st["type"], "sw-status-idle"))
         cycle = view.get("cycle")
         self.start_round.set_visible(bool(cycle and cycle["phase"] == "waiting"))
         self.brk.set_visible(bool(view["item"].get("breaks")) and st["type"] in ("blocking", "gated"))
