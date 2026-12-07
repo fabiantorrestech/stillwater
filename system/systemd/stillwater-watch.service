@@ -1,0 +1,36 @@
+[Unit]
+Description=Stillwater watcher (windows, idle time, browser extension link)
+Documentation=file:///usr/local/share/doc/stillwater/README.md
+After=stillwaterd.service
+Wants=stillwaterd.service
+PartOf=stillwaterd.service
+# Keep restarting however often it is killed.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=stillwater
+Group=stillwater
+ExecStart=/usr/local/libexec/stillwater/stillwater-watch
+# stillwaterd copies the session's X cookie here for this user.
+Environment=XAUTHORITY=/run/stillwater/xauth
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes
+# No PrivateTmp: the X server socket lives in /tmp/.X11-unix.
+ReadOnlyPaths=/tmp
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

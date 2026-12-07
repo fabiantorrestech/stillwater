@@ -1,0 +1,8 @@
+{
+  "name": "Social media",
+  "description": "Feeds and messaging-for-scrolling sites.",
+  "targets": [
+    "preset:social"
+  ],
+  "focus": false
+}

@@ -1,0 +1,4 @@
+/* Injected at document_start while the image filter is on, so pictures are
+   blurred from the first paint. The content script marks judged images
+   and sets data-sw-noblur on <html> if the filter turns out to be off. */
+html:not([data-sw-noblur]) img:not([data-sw-ok]):not([data-sw-small]) { filter: blur(28px) !important; }

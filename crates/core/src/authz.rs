@@ -1,0 +1,414 @@
+//! The "can only tighten" rule.
+//!
+//! Every change to an item or to the settings is classified. A change that
+//! might let the user reach something they could not reach before is a
+//! `Loosen`; anything the classifier cannot prove harmless is also `Loosen`.
+//! Loosening needs the relevant lock open; tightening never does.
+
+use std::collections::BTreeSet;
+
+use jiff::Timestamp;
+
+use crate::item::{BlockItem, ItemKind, PrivateWindows, Settings};
+use crate::lock::Lock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    Neutral,
+    Tighten,
+    Loosen,
+}
+
+impl Change {
+    fn join(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
+/// Adding to a "more blocked" set tightens; removing loosens.
+fn grow_set<T: Ord>(old: &BTreeSet<T>, new: &BTreeSet<T>) -> Change {
+    if old == new {
+        Change::Neutral
+    } else if new.is_superset(old) {
+        Change::Tighten
+    } else {
+        Change::Loosen
+    }
+}
+
+/// Adding to an exception set loosens; removing tightens.
+fn shrink_set<T: Ord>(old: &BTreeSet<T>, new: &BTreeSet<T>) -> Change {
+    if old == new {
+        Change::Neutral
+    } else if new.is_subset(old) {
+        Change::Tighten
+    } else {
+        Change::Loosen
+    }
+}
+
+fn flag(old: bool, new: bool) -> Change {
+    match (old, new) {
+        (a, b) if a == b => Change::Neutral,
+        (false, true) => Change::Tighten,
+        _ => Change::Loosen,
+    }
+}
+
+fn opt_time_later_is_tighter(old: Option<Timestamp>, new: Option<Timestamp>) -> Change {
+    // `None` means "never ends", the tightest.
+    match (old, new) {
+        (a, b) if a == b => Change::Neutral,
+        (_, None) => Change::Tighten,
+        (None, Some(_)) => Change::Loosen,
+        (Some(a), Some(b)) => {
+            if b >= a {
+                Change::Tighten
+            } else {
+                Change::Loosen
+            }
+        }
+    }
+}
+
+fn lock_change(old: Option<&Lock>, new: Option<&Lock>) -> Change {
+    match (old, new) {
+        (None, None) => Change::Neutral,
+        (None, Some(_)) => Change::Tighten,
+        (Some(_), None) => Change::Loosen,
+        (Some(a), Some(b)) => {
+            if a.kind == b.kind {
+                Change::Neutral
+            } else if Lock::is_at_least_as_strong(&b.kind, &a.kind) {
+                Change::Tighten
+            } else {
+                Change::Loosen
+            }
+        }
+    }
+}
+
+/// Classify replacing `old` by `new` (same id). Lock *state* is ignored: the
+/// daemon carries it over and clients cannot set it.
+pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) -> Change {
+    if old.kind != new.kind {
+        return Change::Loosen;
+    }
+    let web = match new.kind {
+        ItemKind::Blocker => grow_set(&old.web.block, &new.web.block)
+            .join(shrink_set(&old.web.allow, &new.web.allow))
+            .join(grow_set(&old.web.keywords, &new.web.keywords))
+            .join(grow_set(&old.web.presets, &new.web.presets))
+            .join(grow_set(
+                &old.web.youtube_channels,
+                &new.web.youtube_channels,
+            )),
+        // Focus items only use the allowlist.
+        ItemKind::Focus => shrink_set(&old.web.allow, &new.web.allow),
+    };
+    let schedule = if old.schedule == new.schedule {
+        Change::Neutral
+    } else if new.schedule.is_superset_of(&old.schedule) {
+        Change::Tighten
+    } else {
+        Change::Loosen
+    };
+    let allowance = if old.allowance == new.allowance {
+        Change::Neutral
+    } else if new.allowance.is_at_most(&old.allowance) {
+        Change::Tighten
+    } else {
+        Change::Loosen
+    };
+    let paused = {
+        let old_p = old.paused_until.filter(|p| *p > now);
+        let new_p = new.paused_until.filter(|p| *p > now);
+        match (old_p, new_p) {
+            (a, b) if a == b => Change::Neutral,
+            (_, None) => Change::Tighten,
+            (None, Some(_)) => Change::Loosen,
+            (Some(a), Some(b)) => {
+                if b <= a {
+                    Change::Tighten
+                } else {
+                    Change::Loosen
+                }
+            }
+        }
+    };
+    flag(old.enabled, new.enabled)
+        .join(web)
+        .join(grow_set(&old.apps, &new.apps))
+        .join(schedule)
+        .join(allowance)
+        .join(opt_time_later_is_tighter(old.ends_at, new.ends_at))
+        .join(paused)
+        .join(lock_change(old.lock.as_ref(), new.lock.as_ref()))
+}
+
+fn image_filter_change(old: &crate::item::ImageFilter, new: &crate::item::ImageFilter) -> Change {
+    if old == new {
+        return Change::Neutral;
+    }
+    if !old.enabled {
+        // Anything about a filter that was off only tightens.
+        return Change::Tighten;
+    }
+    if !new.enabled {
+        return Change::Loosen;
+    }
+    // Same backend and model: lower threshold, battery pause off and a
+    // bigger cloud budget each blur more.
+    let same_source = old.backend == new.backend && old.model == new.model;
+    let tighter = same_source
+        && new.threshold <= old.threshold
+        && (old.pause_on_battery || !new.pause_on_battery)
+        && (old.daily_cloud_limit != 0
+            && (new.daily_cloud_limit == 0 || new.daily_cloud_limit >= old.daily_cloud_limit)
+            || old.daily_cloud_limit == new.daily_cloud_limit);
+    if tighter {
+        Change::Tighten
+    } else {
+        Change::Loosen
+    }
+}
+
+/// Classify a settings change. The protection lock's own state is ignored.
+pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
+    let private = match (old.private_windows, new.private_windows) {
+        (a, b) if a == b => Change::Neutral,
+        (PrivateWindows::WithExtension, PrivateWindows::Disabled) => Change::Tighten,
+        _ => Change::Loosen,
+    };
+    let warn = if old.warn_before_block_minutes == new.warn_before_block_minutes {
+        Change::Neutral
+    } else {
+        Change::Tighten
+    };
+    lock_change(old.protection_lock.as_ref(), new.protection_lock.as_ref())
+        // An extra way to open every lock is a loosening.
+        .join(flag(new.friend_is_master, old.friend_is_master))
+        .join(flag(old.extension_enforcement, new.extension_enforcement))
+        .join(private)
+        .join(flag(old.block_file_urls, new.block_file_urls))
+        .join(flag(old.safe_search, new.safe_search))
+        .join(flag(old.family_dns, new.family_dns))
+        .join(grow_set(&old.packs, &new.packs))
+        .join(image_filter_change(&old.image_filter, &new.image_filter))
+        .join(warn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allowance::Allowance;
+    use crate::engine::{PageVerdict, PresetLibrary, evaluate, page_verdict};
+    use crate::item::{ItemId, State};
+    use crate::schedule::{Schedule, TimeRange, WeekSchedule};
+    use crate::web::{Page, WebPattern};
+    use crate::{AppPattern, UsageLedger};
+    use jiff::Zoned;
+    use jiff::tz::TimeZone;
+    use proptest::prelude::*;
+
+    fn wp(s: &str) -> WebPattern {
+        WebPattern::parse(s).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+    fn now() -> Timestamp {
+        Timestamp::from_second(1_800_000_000).unwrap_or(Timestamp::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn clock_style_is_neutral() {
+        let a = Settings::default();
+        let b = Settings {
+            clock_24h: true,
+            ..Settings::default()
+        };
+        assert_eq!(classify_settings_update(&a, &b), Change::Neutral);
+        assert_eq!(classify_settings_update(&b, &a), Change::Neutral);
+    }
+
+    #[test]
+    fn time_patterns() {
+        let t: Timestamp = "2026-12-07T13:05:00Z"
+            .parse()
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        let z = t.to_zoned(TimeZone::UTC);
+        assert_eq!(
+            z.strftime(crate::item::time_pattern(false)).to_string(),
+            "1:05 PM"
+        );
+        assert_eq!(
+            z.strftime(crate::item::time_pattern(true)).to_string(),
+            "13:05"
+        );
+    }
+
+    #[test]
+    fn examples() {
+        let mut a = BlockItem::new(ItemId(1), "x");
+        a.web.block.insert(wp("reddit.com"));
+        let mut b = a.clone();
+        b.web.block.insert(wp("x.com"));
+        assert_eq!(classify_item_update(&a, &b, now()), Change::Tighten);
+        assert_eq!(classify_item_update(&b, &a, now()), Change::Loosen);
+        let mut c = a.clone();
+        c.enabled = false;
+        assert_eq!(classify_item_update(&a, &c, now()), Change::Loosen);
+        let mut d = a.clone();
+        d.name = "renamed".into();
+        assert_eq!(classify_item_update(&a, &d, now()), Change::Neutral);
+        let mut e = a.clone();
+        e.kind = ItemKind::Focus;
+        assert_eq!(classify_item_update(&a, &e, now()), Change::Loosen);
+        let mut f = a.clone();
+        f.allowance = Allowance::Daily { minutes: 30 };
+        assert_eq!(classify_item_update(&a, &f, now()), Change::Loosen);
+        assert_eq!(classify_item_update(&f, &a, now()), Change::Tighten);
+    }
+
+    #[test]
+    fn settings() {
+        let a = Settings::default();
+        let mut b = a.clone();
+        b.extension_enforcement = true;
+        assert_eq!(classify_settings_update(&a, &b), Change::Tighten);
+        assert_eq!(classify_settings_update(&b, &a), Change::Loosen);
+        let mut c = a.clone();
+        c.friend_is_master = true;
+        assert_eq!(classify_settings_update(&a, &c), Change::Loosen);
+    }
+
+    // ---- Soundness property: a non-loosening change never unblocks anything.
+
+    const DOMAINS: [&str; 5] = [
+        "reddit.com",
+        "x.com",
+        "youtube.com",
+        "youtube.com/shorts",
+        "news.ycombinator.com",
+    ];
+    const URLS: [&str; 6] = [
+        "https://reddit.com/r/rust",
+        "https://old.reddit.com/",
+        "https://x.com/home",
+        "https://www.youtube.com/shorts/1",
+        "https://www.youtube.com/watch?v=1",
+        "https://news.ycombinator.com/",
+    ];
+    const KEYWORDS: [&str; 2] = ["shorts", "rust"];
+    const APPS: [&str; 3] = ["exe:steam", "exe:discord", "flatpak:org.telegram.desktop"];
+
+    fn subset<T: Clone + Ord>(pool: &[T], mask: u8) -> BTreeSet<T> {
+        pool.iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    fn arb_item() -> impl Strategy<Value = BlockItem> {
+        (
+            any::<u8>(),
+            any::<u8>(),
+            any::<u8>(),
+            any::<u8>(),
+            any::<bool>(),
+            any::<bool>(),
+            0u8..4,
+            0u8..3,
+            any::<bool>(),
+        )
+            .prop_map(
+                |(block, allow, kw, apps, enabled, focus, sched, allowance, ends)| {
+                    let pats: Vec<WebPattern> = DOMAINS.iter().map(|d| wp(d)).collect();
+                    let apps_pool: Vec<AppPattern> = APPS
+                        .iter()
+                        .filter_map(|a| AppPattern::parse(a).ok())
+                        .collect();
+                    let kws: Vec<String> = KEYWORDS.iter().map(|s| (*s).to_owned()).collect();
+                    let mut i = BlockItem::new(ItemId(1), "p");
+                    i.kind = if focus {
+                        ItemKind::Focus
+                    } else {
+                        ItemKind::Blocker
+                    };
+                    i.enabled = enabled;
+                    i.web.block = subset(&pats, block);
+                    i.web.allow = subset(&pats, allow);
+                    i.web.keywords = subset(&kws, kw);
+                    i.apps = subset(&apps_pool, apps);
+                    let r = |s: &str| s.parse::<TimeRange>().unwrap_or(TimeRange::WHOLE_DAY);
+                    i.schedule = match sched {
+                        0 => Schedule::Always,
+                        1 => Schedule::Weekly(WeekSchedule::on_days(
+                            &[0, 1, 2, 3, 4],
+                            &[r("09:00-17:00")],
+                        )),
+                        2 => Schedule::Weekly(WeekSchedule::on_days(&[0], &[r("22:00-07:00")])),
+                        _ => Schedule::Weekly(WeekSchedule::on_days(&[0, 1], &[r("08:00-18:00")])),
+                    };
+                    i.allowance = match allowance {
+                        0 => Allowance::None,
+                        1 => Allowance::Daily { minutes: 5 },
+                        _ => Allowance::Daily { minutes: 30 },
+                    };
+                    if ends {
+                        i.ends_at = now().checked_add(jiff::SignedDuration::from_hours(48)).ok();
+                    }
+                    i
+                },
+            )
+    }
+
+    fn blocked_set(item: &BlockItem, used_secs: u64) -> BTreeSet<(usize, usize)> {
+        let mut out = BTreeSet::new();
+        let mut state = State::default();
+        state.items.push(item.clone());
+        let lib = PresetLibrary::new();
+        // Sample instants across a week starting Monday 2026-12-07.
+        for (ti, hour) in [0i64, 9, 12, 23, 33, 60, 150].iter().enumerate() {
+            let base: jiff::civil::DateTime = "2026-12-07T00:00".parse().unwrap_or_default();
+            let z: Zoned = base
+                .to_zoned(TimeZone::UTC)
+                .and_then(|z| z.checked_add(jiff::SignedDuration::from_hours(*hour)))
+                .unwrap_or_else(|_| Zoned::now());
+            let mut usage = UsageLedger::default();
+            usage.record(item.id, &item.allowance, used_secs, &z);
+            let eval = evaluate(&state, &usage, &z);
+            for (ui, u) in URLS.iter().enumerate() {
+                let p = Page::parse(u, Some("Rust shorts")).unwrap_or_else(|| unreachable!());
+                if matches!(
+                    page_verdict(&state, &eval, &lib, &p),
+                    PageVerdict::Block { .. }
+                ) {
+                    out.insert((ti, ui));
+                }
+            }
+            for (_, rule) in crate::engine::blocking_app_rules(&state, &eval) {
+                out.insert((
+                    ti,
+                    100 + APPS
+                        .iter()
+                        .position(|a| *a == rule.to_string())
+                        .unwrap_or(99),
+                ));
+            }
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+        #[test]
+        fn tightening_never_unblocks(old in arb_item(), new in arb_item(), used in prop_oneof![Just(0u64), Just(400u64), Just(4000u64)]) {
+            let c = classify_item_update(&old, &new, now());
+            if c != Change::Loosen {
+                let before = blocked_set(&old, used);
+                let after = blocked_set(&new, used);
+                prop_assert!(before.is_subset(&after), "classified {:?} but unblocked {:?}", c, before.difference(&after).collect::<Vec<_>>());
+            }
+        }
+    }
+}

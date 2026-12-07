@@ -1,0 +1,42 @@
+[Unit]
+Description=Stillwater image classifier (blur filter)
+Documentation=file:///usr/local/share/doc/stillwater/README.md
+After=stillwaterd.service
+PartOf=stillwaterd.service
+# Keep restarting however often it is killed.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=stillwater
+Group=stillwater
+ExecStart=/usr/local/libexec/stillwater/stillwater-vision
+# The API key for cloud backends, if any (root-only file, empty when unset).
+LoadCredential=api-key:/etc/stillwater/vision-api-key
+StateDirectory=stillwater-vision
+StateDirectoryMode=0700
+RuntimeDirectory=stillwater-vision
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=2
+# Keep the classifier gentle on the CPU and the battery.
+Nice=10
+CPUWeight=20
+CPUQuota=100%
+MemoryMax=600M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

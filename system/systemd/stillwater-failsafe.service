@@ -1,0 +1,6 @@
+[Unit]
+Description=Stillwater nuclear-mode failsafe (clears an expired admin gate)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/stillwater/admin-gate --expire

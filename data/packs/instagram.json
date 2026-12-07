@@ -1,0 +1,15 @@
+{
+  "id": "instagram",
+  "name": "Instagram: no Reels or Explore",
+  "hosts": [
+    "instagram.com"
+  ],
+  "description": "Hides Reels and Explore; opening them goes to your inbox instead.",
+  "css": "a[href='/reels/'], a[href^='/reels/'], a[href='/explore/'], div:has(> a[href^='/reels/']) { display: none !important; }",
+  "redirects": [
+    {
+      "from": "^/(reels|explore)(/|$)",
+      "to": "/direct/inbox/"
+    }
+  ]
+}

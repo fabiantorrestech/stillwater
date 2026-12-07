@@ -1,0 +1,7 @@
+/target
+*.swp
+__pycache__/
+/extension/dist/
+extension/stillwater-firefox-signed.xpi
+/keys/
+.pytest_cache/

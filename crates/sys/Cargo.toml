@@ -1,0 +1,21 @@
+[package]
+name = "stillwater-sys"
+description = "System backends for Stillwater (hosts file, processes, clocks, files), each behind a trait with a fake for tests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+stillwater-core.workspace = true
+jiff.workspace = true
+libc.workspace = true
+nix.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

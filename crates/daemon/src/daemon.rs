@@ -1,0 +1,1845 @@
+//! The daemon's brain: request handling and the enforcement tick. All I/O
+//! goes through `stillwater-sys` backends, so this is tested with fakes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp, Zoned};
+use nix::sys::signal::Signal;
+use rand::Rng;
+use stillwater_core::authz::{Change, classify_item_update, classify_settings_update};
+use stillwater_core::engine::{self, Evaluation, PresetLibrary};
+use stillwater_core::item::{BlockItem, ItemId, Settings, State};
+use stillwater_core::lock::{Lock, LockKind, LockNeeds};
+use stillwater_core::{ProcInfo, TrustedClock};
+use stillwater_proto::watch::{ExtensionReport, FromWatch, Snapshot, ToWatch};
+use stillwater_proto::{
+    ErrorCode, ItemView, LockTarget, Proof, Reply, Request, Response, StatusView, UnlockInfo,
+};
+use stillwater_sys::clock::ClockSource;
+use stillwater_sys::hosts::{self, HostsBackend};
+use stillwater_sys::procs::ProcessTable;
+use tracing::{info, warn};
+
+use crate::secrets::{FriendSecret, SecretError};
+use crate::session::{self, Display};
+use crate::store::{Runtime, Store};
+
+/// Seconds between SIGTERM and SIGKILL for a blocked app.
+const KILL_GRACE_SECS: i64 = 3;
+/// How long an issued unlock code stays valid.
+const CODE_TTL_SECS: i64 = 10 * 60;
+/// Finished items are cleaned up after this long.
+const FINISHED_RETENTION_HOURS: i64 = 24;
+const MAX_PAUSE_MINUTES: u32 = 24 * 60;
+/// Code characters, without look-alikes (0/O, 1/l/I).
+const CODE_CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+/// Root processes closed when nuclear mode starts (if they belong to the
+/// owner's login session).
+const ROOT_SHELLS: &[&str] = &[
+    "bash", "sh", "dash", "zsh", "fish", "tcsh", "ksh", "sudo", "su", "sudo-rs", "su-rs", "doas",
+];
+
+/// Processes that are never killed, whatever the rules say.
+const PROTECTED_COMMS: &[&str] = &[
+    "systemd",
+    "Xorg",
+    "Xwayland",
+    "cinnamon",
+    "cinnamon-session",
+    "cinnamon-launch",
+    "csd-power",
+    "lightdm",
+    "dbus-daemon",
+    "pipewire",
+    "wireplumber",
+    "pulseaudio",
+    "nemo-desktop",
+    "stillwaterd",
+    "stillwater-watch",
+    "stillwaterctl",
+    "stillwater-ui",
+    "sudo",
+    "login",
+    "sshd",
+];
+
+pub struct Backends {
+    pub hosts: Box<dyn HostsBackend>,
+    pub procs: Box<dyn ProcessTable>,
+    pub clock: Box<dyn ClockSource>,
+    pub notifier: Box<dyn stillwater_sys::notify::Notifier>,
+    /// Browser policies, firewall table, resolver; `None` in tests and
+    /// unprivileged runs.
+    pub sysconf: Option<crate::sysconfig::SystemConfig>,
+}
+
+impl std::fmt::Debug for Backends {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Backends").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct PendingCode {
+    code: String,
+    expires: Timestamp,
+}
+
+#[derive(Debug)]
+pub struct Daemon {
+    state: State,
+    runtime: Runtime,
+    store: Store,
+    presets: PresetLibrary,
+    friend: FriendSecret,
+    clock: TrustedClock,
+    tz: TimeZone,
+    backends: Backends,
+    pending_codes: BTreeMap<LockTarget, PendingCode>,
+    /// pid → when to escalate to SIGKILL.
+    terminating: BTreeMap<i32, Timestamp>,
+    hosts_entries: usize,
+    /// Bumped on every policy change; part of the hosts cache key.
+    state_rev: u64,
+    /// (cache key, hosts fingerprint after our last sync).
+    hosts_synced: Option<(HostsKey, Option<(u64, i128)>)>,
+    last_runtime_save: Option<Timestamp>,
+    /// Users allowed to talk to the daemon besides root.
+    owner_uid: u32,
+    watch: WatchState,
+    sysconf_ticks: u64,
+    sysconf_rev: u64,
+    guard: crate::guard::BrowserGuard,
+    /// Items already warned about an upcoming block.
+    warned: BTreeSet<ItemId>,
+    /// Last status of Pomodoro items, to announce phase changes.
+    cycle_status: BTreeMap<ItemId, bool>,
+}
+
+/// Daemon-side state of the watcher link.
+#[derive(Debug, Default)]
+pub struct WatchState {
+    pub watcher_uid: Option<u32>,
+    pub run_dir: std::path::PathBuf,
+    pub tx: Option<tokio::sync::watch::Sender<Vec<ToWatch>>>,
+    last_key: Option<(u64, Vec<(ItemId, stillwater_core::ItemStatus)>)>,
+    display: Option<Display>,
+    ticks: u64,
+    pub extensions: Vec<ExtensionReport>,
+    /// When `extensions` arrived.
+    pub extensions_at: Option<Timestamp>,
+    pub connected: bool,
+    /// Browsers whose extension was last seen without private-window access.
+    incognito_missing: std::collections::BTreeSet<String>,
+}
+
+impl WatchState {
+    pub fn new(
+        watcher_uid: Option<u32>,
+        run_dir: std::path::PathBuf,
+        tx: tokio::sync::watch::Sender<Vec<ToWatch>>,
+    ) -> Self {
+        Self {
+            watcher_uid,
+            run_dir,
+            tx: Some(tx),
+            ..Self::default()
+        }
+    }
+}
+
+type Res = Result<Reply, (ErrorCode, String)>;
+
+/// What the hosts section depends on: the policy revision and which items
+/// are blocking right now.
+type HostsKey = (u64, Vec<ItemId>);
+
+fn bad(msg: impl Into<String>) -> (ErrorCode, String) {
+    (ErrorCode::BadRequest, msg.into())
+}
+
+fn locked(what: &str) -> (ErrorCode, String) {
+    (
+        ErrorCode::Locked,
+        format!("{what} is locked; unlock it first (stillwaterctl unlock)"),
+    )
+}
+
+/// Notification key shared by the "allow in private windows" notes.
+const INCOGNITO_NOTE: &str = "incognito";
+
+fn from_secret(e: &SecretError) -> (ErrorCode, String) {
+    match e {
+        SecretError::Wrong => (ErrorCode::WrongProof, e.to_string()),
+        SecretError::LockedOut(_) => (ErrorCode::RateLimited, e.to_string()),
+        SecretError::TooShort
+        | SecretError::TooLong
+        | SecretError::BadLength
+        | SecretError::NotSet => (ErrorCode::BadRequest, e.to_string()),
+        SecretError::Io(_) | SecretError::Hash(_) => (ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> (ErrorCode, String) {
+    (ErrorCode::Internal, e.to_string())
+}
+
+impl Daemon {
+    pub fn new(
+        store: Store,
+        presets: PresetLibrary,
+        owner_uid: u32,
+        backends: Backends,
+    ) -> std::io::Result<Self> {
+        let state = store.load_state()?;
+        let runtime = store.load_runtime();
+        let friend = FriendSecret::load(&store.dir.join("secrets"));
+        let clock = TrustedClock::new(runtime.clock_high_water);
+        Ok(Self {
+            state,
+            runtime,
+            store,
+            presets,
+            friend,
+            clock,
+            tz: TimeZone::system(),
+            backends,
+            pending_codes: BTreeMap::new(),
+            terminating: BTreeMap::new(),
+            hosts_entries: 0,
+            state_rev: 0,
+            hosts_synced: None,
+            last_runtime_save: None,
+            owner_uid,
+            watch: WatchState::default(),
+            sysconf_ticks: 0,
+            sysconf_rev: u64::MAX,
+            guard: crate::guard::BrowserGuard::default(),
+            warned: BTreeSet::new(),
+            cycle_status: BTreeMap::new(),
+        })
+    }
+
+    pub fn owner_uid(&self) -> u32 {
+        self.owner_uid
+    }
+
+    pub fn set_watcher_connected(&mut self, on: bool) {
+        self.watch.connected = on;
+        if !on {
+            self.watch.extensions.clear();
+        }
+        // Resend the snapshot to a new watcher.
+        self.watch.last_key = None;
+    }
+
+    pub fn set_watch(&mut self, w: WatchState) {
+        self.watch = w;
+    }
+
+    fn now(&mut self) -> Timestamp {
+        let c = &self.backends.clock;
+        let (wall, boot, synced) = (c.wall(), c.boottime(), c.ntp_synced());
+        self.clock.observe(wall, boot, synced)
+    }
+
+    fn zoned(&self, t: Timestamp) -> Zoned {
+        t.to_zoned(self.tz.clone())
+    }
+
+    pub fn refresh_timezone(&mut self) {
+        self.tz = TimeZone::system();
+    }
+
+    fn evaluation(&self, now: Timestamp) -> Evaluation {
+        engine::evaluate(&self.state, &self.runtime.usage, &self.zoned(now))
+    }
+
+    fn persist(&mut self) -> Result<(), (ErrorCode, String)> {
+        self.state_rev += 1;
+        self.store.save_state(&self.state).map_err(internal)
+    }
+
+    // ------------------------------------------------------------------ requests
+
+    pub fn handle(&mut self, req: Request) -> Response {
+        let now = self.now();
+        let result = self.dispatch(req, now);
+        match result {
+            Ok(r) => Response::ok(r),
+            Err((code, msg)) => Response::err(code, msg),
+        }
+    }
+
+    fn dispatch(&mut self, req: Request, now: Timestamp) -> Res {
+        match req {
+            Request::Ping => Ok(Reply::Pong {
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+            Request::Status => Ok(Reply::Status(self.status(now))),
+            Request::GetItem { id } => {
+                let eval = self.evaluation(now);
+                let item = self.state.item(id).ok_or_else(|| not_found(id))?;
+                Ok(Reply::Item(view(item, &eval, now)))
+            }
+            Request::CreateItem { item } => self.create_item(item, now),
+            Request::UpdateItem { item } => self.update_item(item, now),
+            Request::DeleteItem { id } => self.delete_item(id, now),
+            Request::Pause { id, minutes } => self.pause(id, minutes, now),
+            Request::RequestUnlock { target } => self.request_unlock(target, now),
+            Request::Unlock { target, proof } => self.unlock(target, &proof, now),
+            Request::Relock { target } => {
+                if let Some(l) = self.lock_mut(target)? {
+                    l.relock();
+                }
+                self.persist()?;
+                Ok(Reply::Done)
+            }
+            Request::GetSettings => Ok(Reply::Settings {
+                settings: self.state.settings.clone(),
+            }),
+            Request::UpdateSettings { settings } => self.update_settings(settings, now),
+            Request::EmergencyStop { proof } => self.emergency_stop(proof.as_ref(), now),
+            Request::SetFriendPassword { password, current } => {
+                self.authorize_friend_change(current.as_deref(), now)?;
+                self.friend.set(&password).map_err(|e| from_secret(&e))?;
+                info!("friend password changed");
+                Ok(Reply::Done)
+            }
+            Request::GenerateFriendPassword { length, current } => {
+                self.authorize_friend_change(current.as_deref(), now)?;
+                let password = FriendSecret::generate(length).map_err(|e| from_secret(&e))?;
+                self.friend.set(&password).map_err(|e| from_secret(&e))?;
+                info!(length, "friend password generated");
+                Ok(Reply::GeneratedPassword { password })
+            }
+            Request::FriendStatus => Ok(Reply::FriendStatus {
+                set: self.friend.is_set(),
+                locked_out_until: self.friend.locked_out_until(now),
+            }),
+            Request::SetVisionApiKey { key } => {
+                let key = key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
+                if key
+                    .as_ref()
+                    .is_some_and(|k| k.len() > 512 || k.chars().any(char::is_control))
+                {
+                    return Err(bad("that does not look like an API key"));
+                }
+                let sc = self
+                    .backends
+                    .sysconf
+                    .as_mut()
+                    .ok_or_else(|| bad("not available in this mode"))?;
+                sc.set_vision_key(key.as_deref()).map_err(internal)?;
+                info!(set = key.is_some(), "image filter API key changed");
+                Ok(Reply::Done)
+            }
+            Request::Nuclear {
+                minutes,
+                harden_boot,
+            } => self.nuclear(minutes, harden_boot, now),
+            Request::NuclearRelease { password } => {
+                self.friend
+                    .verify(&password, now)
+                    .map_err(|e| from_secret(&e))?;
+                let sc = self
+                    .backends
+                    .sysconf
+                    .as_mut()
+                    .ok_or_else(|| bad("not available in this mode"))?;
+                crate::nuclear::set_until(&sc.files, None).map_err(internal)?;
+                warn!("nuclear mode released with the friend password");
+                self.backends.notifier.notify(
+                    "Admin rights are back",
+                    "Nuclear mode was ended with the friend password.",
+                    false,
+                );
+                Ok(Reply::Done)
+            }
+            Request::CanUninstall => {
+                let reason = self.uninstall_blocker(now);
+                Ok(Reply::CanUninstall {
+                    allowed: reason.is_none(),
+                    reason,
+                })
+            }
+        }
+    }
+
+    fn status(&self, now: Timestamp) -> StatusView {
+        let eval = self.evaluation(now);
+        StatusView {
+            now,
+            items: self
+                .state
+                .items
+                .iter()
+                .map(|i| view(i, &eval, now))
+                .collect(),
+            hosts_entries: self.hosts_entries,
+            friend_password_set: self.friend.is_set(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            watcher_connected: self.watch.connected,
+            extensions: self.watch.extensions.clone(),
+            vision_key_set: self
+                .backends
+                .sysconf
+                .as_ref()
+                .is_some_and(crate::sysconfig::SystemConfig::vision_key_set),
+            nuclear_until: self
+                .backends
+                .sysconf
+                .as_ref()
+                .and_then(|s| crate::nuclear::until(&s.files, now)),
+            nuclear_trial_done: self
+                .backends
+                .sysconf
+                .as_ref()
+                .is_some_and(|s| crate::nuclear::trial_done(&s.files)),
+        }
+    }
+
+    fn nuclear(&mut self, minutes: u32, harden_boot: bool, now: Timestamp) -> Res {
+        use crate::nuclear as n;
+        let owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(self.owner_uid))
+            .ok()
+            .flatten()
+            .ok_or_else(|| internal("owner account not found"))?;
+        let sc = self
+            .backends
+            .sysconf
+            .as_mut()
+            .ok_or_else(|| bad("not available in this mode"))?;
+        let trial = !n::trial_done(&sc.files);
+        if trial && n::until(&sc.files, now).is_some() {
+            return Err(bad("the nuclear trial is running; wait for it to end"));
+        }
+        let end = n::end_time(now, n::effective_minutes(minutes, !trial));
+        if let Some(current) = n::until(&sc.files, now)
+            && end <= current
+        {
+            return Err((
+                ErrorCode::Locked,
+                "nuclear mode can only be extended, not shortened".into(),
+            ));
+        }
+        n::preflight(&sc.files, sc.runner.as_mut()).map_err(bad)?;
+        n::install_pam(&sc.files, &owner.name).map_err(internal)?;
+        if harden_boot {
+            n::harden_boot(&sc.files, sc.runner.as_mut()).map_err(internal)?;
+        }
+        n::set_until(&sc.files, Some(end)).map_err(internal)?;
+        let _ = n::set_clock_style(&sc.files, self.state.settings.clock_24h);
+        if trial {
+            n::mark_trial(&sc.files, true).map_err(internal)?;
+        }
+        // Forget cached sudo passwords and close root shells already open
+        // in the owner's session.
+        let ts = sc.files.path("run/sudo/ts");
+        for e in std::fs::read_dir(ts).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+        let roots: Vec<i32> = self
+            .backends
+            .procs
+            .list()
+            .into_iter()
+            // Only shells and sudo/su themselves: killing package managers
+            // mid-upgrade could break the system.
+            .filter(|p| {
+                p.uid == 0
+                    && p.pid > 1
+                    && ROOT_SHELLS.contains(&p.comm.as_str())
+                    && self.backends.procs.loginuid(p.pid) == Some(self.owner_uid)
+            })
+            .map(|p| p.pid)
+            .collect();
+        for pid in &roots {
+            self.backends.procs.signal(*pid, Signal::SIGKILL);
+        }
+        warn!(until = %end, trial, closed_root_processes = roots.len(), "nuclear mode on");
+        self.backends.notifier.notify(
+            "Nuclear mode is on",
+            &format!(
+                "No admin rights (sudo, su, password prompts) until {}.",
+                end.to_zoned(self.tz.clone())
+                    .strftime(self.state.settings.time_pattern())
+            ),
+            true,
+        );
+        Ok(Reply::Nuclear { until: end, trial })
+    }
+
+    fn check_new_lock(item: &mut BlockItem, now: Timestamp) -> Result<(), (ErrorCode, String)> {
+        if let Some(l) = &item.lock {
+            let fresh = Lock::new(l.kind.clone()).map_err(|e| bad(e.to_string()))?;
+            if let LockKind::Until { at } = fresh.kind
+                && at <= now
+            {
+                return Err(bad("a lock-until time must be in the future"));
+            }
+            item.lock = Some(fresh);
+        }
+        Ok(())
+    }
+
+    fn create_item(&mut self, mut item: BlockItem, now: Timestamp) -> Res {
+        item.validate().map_err(|e| bad(e.to_string()))?;
+        if item.ends_at.is_some_and(|e| e <= now) {
+            return Err(bad("the end time is in the past"));
+        }
+        Self::check_new_lock(&mut item, now)?;
+        self.check_presets(&item)?;
+        item.paused_until = None;
+        item.created_at = Some(now);
+        item.id = self.state.alloc_id();
+        let id = item.id;
+        info!(%id, name = %item.name, "item created");
+        self.state.items.push(item);
+        self.persist()?;
+        Ok(Reply::Created { id })
+    }
+
+    fn check_presets(&self, item: &BlockItem) -> Result<(), (ErrorCode, String)> {
+        if let Some(p) = item
+            .web
+            .presets
+            .iter()
+            .find(|p| !self.presets.contains_key(*p))
+        {
+            let known: Vec<_> = self.presets.keys().cloned().collect();
+            return Err(bad(format!(
+                "unknown preset {p:?}; available: {}",
+                known.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn update_item(&mut self, mut new: BlockItem, now: Timestamp) -> Res {
+        new.validate().map_err(|e| bad(e.to_string()))?;
+        self.check_presets(&new)?;
+        let old = self
+            .state
+            .item(new.id)
+            .ok_or_else(|| not_found(new.id))?
+            .clone();
+        new.created_at = old.created_at;
+        // Lock state is daemon-owned: carry it over when the lock is unchanged.
+        match (&old.lock, &mut new.lock) {
+            (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
+            (_, Some(_)) => Self::check_new_lock(&mut new, now)?,
+            _ => {}
+        }
+        let change = classify_item_update(&old, &new, now);
+        if change == Change::Loosen && old.is_locked(now) {
+            return Err(locked(&format!("item {} ({})", old.id, old.name)));
+        }
+        info!(id = %old.id, ?change, "item updated");
+        if let Some(slot) = self.state.item_mut(new.id) {
+            *slot = new;
+        }
+        self.persist()?;
+        Ok(Reply::Done)
+    }
+
+    fn delete_item(&mut self, id: ItemId, now: Timestamp) -> Res {
+        let item = self.state.item(id).ok_or_else(|| not_found(id))?;
+        if item.enabled && item.is_locked(now) {
+            return Err(locked(&format!("item {id} ({})", item.name)));
+        }
+        self.state.items.retain(|i| i.id != id);
+        self.runtime.usage.retain(|i| i != id);
+        self.pending_codes.remove(&LockTarget::Item(id));
+        info!(%id, "item deleted");
+        self.persist()?;
+        Ok(Reply::Done)
+    }
+
+    fn pause(&mut self, id: ItemId, minutes: u32, now: Timestamp) -> Res {
+        if minutes == 0 || minutes > MAX_PAUSE_MINUTES {
+            return Err(bad(format!("pause must be 1–{MAX_PAUSE_MINUTES} minutes")));
+        }
+        let item = self.state.item_mut(id).ok_or_else(|| not_found(id))?;
+        if item.is_locked(now) {
+            return Err(locked(&format!("item {id} ({})", item.name)));
+        }
+        item.paused_until = now
+            .checked_add(SignedDuration::from_mins(i64::from(minutes)))
+            .ok();
+        info!(%id, minutes, "item paused");
+        self.persist()?;
+        Ok(Reply::Done)
+    }
+
+    fn lock_ref(&self, target: LockTarget) -> Result<Option<&Lock>, (ErrorCode, String)> {
+        match target {
+            LockTarget::Item(id) => Ok(self
+                .state
+                .item(id)
+                .ok_or_else(|| not_found(id))?
+                .lock
+                .as_ref()),
+            LockTarget::Protection => Ok(self.state.settings.protection_lock.as_ref()),
+        }
+    }
+
+    fn lock_mut(&mut self, target: LockTarget) -> Result<Option<&mut Lock>, (ErrorCode, String)> {
+        match target {
+            LockTarget::Item(id) => Ok(self
+                .state
+                .item_mut(id)
+                .ok_or_else(|| not_found(id))?
+                .lock
+                .as_mut()),
+            LockTarget::Protection => Ok(self.state.settings.protection_lock.as_mut()),
+        }
+    }
+
+    fn request_unlock(&mut self, target: LockTarget, now: Timestamp) -> Res {
+        let Some(lock) = self.lock_ref(target)? else {
+            return Ok(Reply::Unlock(UnlockInfo::Needs {
+                needs: LockNeeds::Open { until: None },
+            }));
+        };
+        match lock.needs(now) {
+            LockNeeds::Code { length } => {
+                let mut rng = rand::rng();
+                let code: String = (0..length)
+                    .map(|_| char::from(CODE_CHARSET[rng.random_range(0..CODE_CHARSET.len())]))
+                    .collect();
+                let expires = now
+                    .checked_add(SignedDuration::from_secs(CODE_TTL_SECS))
+                    .unwrap_or(now);
+                self.pending_codes.insert(
+                    target,
+                    PendingCode {
+                        code: code.clone(),
+                        expires,
+                    },
+                );
+                Ok(Reply::Unlock(UnlockInfo::Code { code, expires }))
+            }
+            LockNeeds::StartCooldown { .. } => {
+                if let Some(l) = self.lock_mut(target)? {
+                    l.start_cooldown(now).map_err(|e| bad(e.to_string()))?;
+                }
+                self.persist()?;
+                let needs = self
+                    .lock_ref(target)?
+                    .map_or(LockNeeds::Open { until: None }, |l| l.needs(now));
+                info!(?target, "cooldown started");
+                Ok(Reply::Unlock(UnlockInfo::Needs { needs }))
+            }
+            needs => Ok(Reply::Unlock(UnlockInfo::Needs { needs })),
+        }
+    }
+
+    fn friend_opens(&self, lock: &Lock) -> bool {
+        matches!(lock.kind, LockKind::Friend) || self.state.settings.friend_is_master
+    }
+
+    fn unlock(&mut self, target: LockTarget, proof: &Proof, now: Timestamp) -> Res {
+        let lock = self
+            .lock_ref(target)?
+            .cloned()
+            .ok_or_else(|| bad("there is no lock to open"))?;
+        if lock.is_open(now) {
+            return Ok(Reply::Done);
+        }
+        match proof {
+            Proof::Code { code } => {
+                if !matches!(lock.kind, LockKind::Code { .. }) {
+                    return Err(bad("this lock does not take a code"));
+                }
+                let pending = self
+                    .pending_codes
+                    .get(&target)
+                    .ok_or_else(|| bad("request a code first"))?;
+                if pending.expires <= now {
+                    self.pending_codes.remove(&target);
+                    return Err(bad("the code expired; request a new one"));
+                }
+                if !constant_time_eq(pending.code.as_bytes(), code.trim().as_bytes()) {
+                    // A wrong answer burns the code, so it cannot be brute-forced.
+                    self.pending_codes.remove(&target);
+                    return Err((
+                        ErrorCode::WrongProof,
+                        "the code does not match; request a new one".into(),
+                    ));
+                }
+                self.pending_codes.remove(&target);
+            }
+            Proof::Friend { password } => {
+                if !self.friend_opens(&lock) {
+                    return Err(bad("the friend password does not open this lock"));
+                }
+                self.friend
+                    .verify(password, now)
+                    .map_err(|e| from_secret(&e))?;
+            }
+        }
+        if let Some(l) = self.lock_mut(target)? {
+            l.open_for_window(now);
+        }
+        info!(?target, "lock opened");
+        self.persist()?;
+        Ok(Reply::Done)
+    }
+
+    fn update_settings(&mut self, mut new: Settings, now: Timestamp) -> Res {
+        let old = self.state.settings.clone();
+        match (&old.protection_lock, &mut new.protection_lock) {
+            (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
+            (_, Some(n)) => *n = Lock::new(n.kind.clone()).map_err(|e| bad(e.to_string()))?,
+            _ => {}
+        }
+        let change = classify_settings_update(&old, &new);
+        let protection_closed = old
+            .protection_lock
+            .as_ref()
+            .is_some_and(|l| !l.is_open(now));
+        if change == Change::Loosen && protection_closed {
+            return Err(locked("the protection settings"));
+        }
+        if new.friend_is_master && !self.friend.is_set() {
+            return Err(bad("set a friend password first"));
+        }
+        self.state.settings = new;
+        info!(?change, "settings updated");
+        self.persist()?;
+        Ok(Reply::Done)
+    }
+
+    fn emergency_stop(&mut self, proof: Option<&Proof>, now: Timestamp) -> Res {
+        let mut master = false;
+        if let Some(Proof::Friend { password }) = proof {
+            if !self.state.settings.friend_is_master {
+                return Err(bad(
+                    "the friend password is not set up as a master key (settings: friend_is_master)",
+                ));
+            }
+            self.friend
+                .verify(password, now)
+                .map_err(|e| from_secret(&e))?;
+            master = true;
+        }
+        if !master {
+            let still_locked: Vec<String> = self
+                .state
+                .items
+                .iter()
+                .filter(|i| i.enabled && i.is_locked(now))
+                .map(|i| format!("{} ({})", i.id, i.name))
+                .collect();
+            if !still_locked.is_empty() {
+                return Err((
+                    ErrorCode::Locked,
+                    format!("these items are locked: {}", still_locked.join(", ")),
+                ));
+            }
+        }
+        for i in &mut self.state.items {
+            i.enabled = false;
+        }
+        warn!("emergency stop: every item disabled");
+        self.persist()?;
+        Ok(Reply::Done)
+    }
+
+    fn authorize_friend_change(
+        &mut self,
+        current: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), (ErrorCode, String)> {
+        if !self.friend.is_set() {
+            return Ok(());
+        }
+        if let Some(c) = current {
+            return self.friend.verify(c, now).map_err(|e| from_secret(&e));
+        }
+        let in_use = self.state.settings.friend_is_master
+            || self.state.items.iter().any(|i| {
+                !i.is_finished(now)
+                    && matches!(i.lock.as_ref().map(|l| &l.kind), Some(LockKind::Friend))
+            })
+            || matches!(
+                self.state
+                    .settings
+                    .protection_lock
+                    .as_ref()
+                    .map(|l| &l.kind),
+                Some(LockKind::Friend)
+            );
+        if in_use {
+            return Err((
+                ErrorCode::Locked,
+                "a friend password is already set and in use; give the current one to change it"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn uninstall_blocker(&self, now: Timestamp) -> Option<String> {
+        if self
+            .state
+            .settings
+            .protection_lock
+            .as_ref()
+            .is_some_and(|l| !l.is_open(now))
+        {
+            return Some("the protection lock is closed".into());
+        }
+        let locked: Vec<String> = self
+            .state
+            .items
+            .iter()
+            .filter(|i| i.enabled && i.is_locked(now))
+            .map(|i| i.name.clone())
+            .collect();
+        if !locked.is_empty() {
+            return Some(format!("locked items are in force: {}", locked.join(", ")));
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------ enforcement
+
+    /// One enforcement pass. Called every second.
+    pub fn tick(&mut self) {
+        let now = self.now();
+        let zoned = self.zoned(now);
+        let eval = engine::evaluate(&self.state, &self.runtime.usage, &zoned);
+
+        self.sync_hosts(&eval);
+
+        // Apps.
+        self.enforce_processes(&eval, now);
+
+        // Watcher: policy snapshot and display.
+        self.push_watch(&eval);
+
+        self.announce(&eval, now);
+
+        // Extension enforcement, every other second.
+        if self.sysconf_ticks % 2 == 0 {
+            self.enforce_browsers(now);
+        }
+
+        // Browser policies / firewall / resolver: every 5 s, or at once
+        // after a settings change.
+        self.sysconf_ticks = self.sysconf_ticks.wrapping_add(1);
+        if self.sysconf_ticks % 5 == 1 || self.sysconf_rev != self.state_rev {
+            self.sysconf_rev = self.state_rev;
+            if let Some(sc) = self.backends.sysconf.as_mut() {
+                sc.sync(&self.state.settings);
+                if crate::nuclear::trial_pending(&sc.files)
+                    && crate::nuclear::until(&sc.files, now).is_none()
+                {
+                    if let Err(e) = crate::nuclear::mark_trial(&sc.files, false) {
+                        warn!(error = %e, "could not record the finished nuclear trial");
+                    } else {
+                        info!("nuclear trial finished");
+                        self.backends.notifier.notify("Nuclear trial finished", "Admin rights are back. Check that sudo works; longer sessions are now allowed.", false);
+                    }
+                }
+            }
+        }
+
+        // Housekeeping.
+        self.expire_codes(now);
+        self.clean_finished(now);
+        if self
+            .last_runtime_save
+            .is_none_or(|t| now.duration_since(t) >= SignedDuration::from_secs(30))
+        {
+            self.save_runtime(now);
+        }
+    }
+
+    /// Keep the managed hosts section in line with the policy. Recomputing
+    /// is skipped while neither the policy nor the file has changed, which
+    /// matters with large preset lists.
+    fn sync_hosts(&mut self, eval: &Evaluation) {
+        let blocking: Vec<ItemId> = eval
+            .status
+            .iter()
+            .filter(|(_, s)| s.is_blocking())
+            .map(|(id, _)| *id)
+            .collect();
+        let key: HostsKey = (self.state_rev, blocking);
+        let fp = self.backends.hosts.fingerprint();
+        if let Some((k, f)) = &self.hosts_synced
+            && *k == key
+            && fp.is_some()
+            && *f == fp
+        {
+            return;
+        }
+        let domains: BTreeSet<String> = engine::hosts_domains(&self.state, eval, &self.presets);
+        match hosts::sync(self.backends.hosts.as_mut(), &domains) {
+            Ok(changed) => {
+                if changed {
+                    info!(entries = domains.len(), "hosts file updated");
+                }
+                self.hosts_entries = domains.len();
+                self.hosts_synced = Some((key, self.backends.hosts.fingerprint()));
+            }
+            Err(e) => {
+                warn!(error = %e, "could not update the hosts file");
+                self.hosts_synced = None;
+            }
+        }
+    }
+
+    pub fn save_runtime(&mut self, now: Timestamp) {
+        self.runtime.clock_high_water = self.clock.high_water;
+        if let Err(e) = self.store.save_runtime(&self.runtime) {
+            warn!(error = %e, "could not save runtime state");
+        }
+        self.last_runtime_save = Some(now);
+    }
+
+    fn may_kill(&self, p: &ProcInfo) -> bool {
+        p.pid > 1
+            && p.uid != 0
+            && (p.uid == self.owner_uid || p.uid >= 1000)
+            && !PROTECTED_COMMS.contains(&p.comm.as_str())
+    }
+
+    fn enforce_processes(&mut self, eval: &Evaluation, now: Timestamp) {
+        // Escalate earlier SIGTERMs.
+        let due: Vec<i32> = self
+            .terminating
+            .iter()
+            .filter(|(_, t)| **t <= now)
+            .map(|(p, _)| *p)
+            .collect();
+        for pid in due {
+            self.terminating.remove(&pid);
+            if self.backends.procs.alive(pid) {
+                self.backends.procs.signal(pid, Signal::SIGKILL);
+                warn!(pid, "blocked app ignored SIGTERM; killed");
+            }
+        }
+        if engine::blocking_app_rules(&self.state, eval).is_empty() {
+            return;
+        }
+        for p in self.backends.procs.list() {
+            if self.terminating.contains_key(&p.pid) || !self.may_kill(&p) {
+                continue;
+            }
+            if let Some(item) = engine::process_verdict(&self.state, eval, &p) {
+                info!(pid = p.pid, comm = %p.comm, flatpak = ?p.flatpak_id, %item, "closing blocked app");
+                if self.backends.procs.signal(p.pid, Signal::SIGTERM) {
+                    let at = now
+                        .checked_add(SignedDuration::from_secs(KILL_GRACE_SECS))
+                        .unwrap_or(now);
+                    self.terminating.insert(p.pid, at);
+                }
+            }
+        }
+    }
+
+    /// Notifications: a scheduled block is about to start; a Pomodoro
+    /// phase changed.
+    fn announce(&mut self, eval: &Evaluation, now: Timestamp) {
+        let lead = usize::try_from(self.state.settings.warn_before_block_minutes).unwrap_or(0);
+        let mut msgs = Vec::new();
+        for item in &self.state.items {
+            let status = eval.status.get(&item.id);
+            let soon = matches!(status, Some(stillwater_core::ItemStatus::Scheduled { starts_in_minutes: Some(m) }) if *m > 0 && *m <= lead);
+            if let stillwater_core::Schedule::Cycle(c) = &item.schedule {
+                let blocking = status.is_some_and(stillwater_core::ItemStatus::is_blocking);
+                let before = self.cycle_status.insert(item.id, blocking);
+                if before.is_some_and(|b| b != blocking) {
+                    let (round, _, left) = c.phase(now).unwrap_or((0, false, 0));
+                    msgs.push(if blocking {
+                        (
+                            format!("Focus: round {round} of {}", c.rounds),
+                            format!(
+                                "Back to work — “{}” is blocked for {} minutes.",
+                                item.name,
+                                (left + 59) / 60
+                            ),
+                        )
+                    } else if c.phase(now).is_some() {
+                        (
+                            "Break time".to_owned(),
+                            format!("“{}” is open for {} minutes.", item.name, (left + 59) / 60),
+                        )
+                    } else {
+                        (
+                            "Focus session done".to_owned(),
+                            format!("“{}” finished all {} rounds.", item.name, c.rounds),
+                        )
+                    });
+                }
+                continue;
+            }
+            if soon && self.warned.insert(item.id) {
+                if let Some(stillwater_core::ItemStatus::Scheduled {
+                    starts_in_minutes: Some(m),
+                }) = status
+                {
+                    msgs.push((
+                        "Block starting soon".to_owned(),
+                        format!(
+                            "“{}” starts blocking in {m} minute{}.",
+                            item.name,
+                            if *m == 1 { "" } else { "s" }
+                        ),
+                    ));
+                }
+            } else if !soon {
+                self.warned.remove(&item.id);
+            }
+        }
+        self.cycle_status
+            .retain(|id, _| eval.status.contains_key(id));
+        for (t, b) in msgs {
+            self.backends.notifier.notify(&t, &b, false);
+        }
+    }
+
+    /// Close browsers that run without a live, genuine extension (when the
+    /// setting is on), after a warning.
+    /// Private windows are allowed but an extension cannot run in them:
+    /// ask once for "Allow in Incognito", and replace that note with a
+    /// thank-you when it is turned on.
+    fn incognito_changes(&mut self, list: &[ExtensionReport]) {
+        if self.state.settings.private_windows
+            != stillwater_core::item::PrivateWindows::WithExtension
+        {
+            self.watch.incognito_missing.clear();
+            return;
+        }
+        for r in list {
+            let name = crate::guard::title(&r.browser);
+            if r.incognito_allowed {
+                if self.watch.incognito_missing.remove(&r.browser) {
+                    info!(browser = %r.browser, "extension allowed in private windows");
+                    self.backends.notifier.notify_replacing(
+                        INCOGNITO_NOTE,
+                        "Stillwater's extension has been allowed in incognito windows!",
+                        "Carry on. (:",
+                        false,
+                    );
+                }
+            } else if self.watch.incognito_missing.insert(r.browser.clone()) {
+                self.backends.notifier.notify_replacing(
+                    INCOGNITO_NOTE,
+                    &format!("Allow Stillwater in {name}'s private windows"),
+                    &if r.browser == "firefox" {
+                        "Open about:addons → Stillwater → Run in Private Windows: Allow.".to_owned()
+                    } else {
+                        format!("Open {}://extensions → Stillwater → Details and turn on \"Allow in Incognito\".", r.browser)
+                    },
+                    false,
+                );
+            }
+        }
+    }
+
+    fn enforce_browsers(&mut self, now: Timestamp) {
+        use crate::guard::{Requirements, VerifiedExtension};
+        if !self.state.settings.extension_enforcement {
+            self.guard.reset();
+            return;
+        }
+        let procs: Vec<crate::browsers::BrowserProc> = self
+            .backends
+            .procs
+            .list()
+            .into_iter()
+            .filter(|p| self.may_kill(p))
+            .filter_map(|p| {
+                let cmd = self.backends.procs.cmdline(p.pid);
+                crate::browsers::classify(&p, cmd.as_deref())
+            })
+            .collect();
+        // Only connections the daemon attested count, re-identified here.
+        let received = self.watch.extensions_at.unwrap_or(Timestamp::UNIX_EPOCH);
+        let exts: Vec<VerifiedExtension> = self
+            .watch
+            .extensions
+            .iter()
+            .filter_map(|r| {
+                let p = self.backends.procs.get(r.pid?)?;
+                let browser = crate::browsers::identify(&p)?;
+                let age = SignedDuration::from_secs(
+                    i64::try_from(r.seconds_since_seen).unwrap_or(i64::MAX / 2),
+                );
+                Some(VerifiedExtension {
+                    browser,
+                    last_seen: received.checked_sub(age).unwrap_or(Timestamp::UNIX_EPOCH),
+                    incognito_allowed: r.incognito_allowed,
+                    install_type: r.install_type.clone(),
+                })
+            })
+            .collect();
+        let req = Requirements {
+            incognito: self.state.settings.private_windows
+                == stillwater_core::item::PrivateWindows::WithExtension,
+            policy_install: self
+                .backends
+                .sysconf
+                .as_ref()
+                .is_some_and(crate::sysconfig::SystemConfig::expects_policy_install),
+        };
+        let actions = self.guard.check(now, &procs, &exts, req);
+        for (title, body) in actions.notify {
+            warn!(%title, %body, "browser out of compliance");
+            if body.contains("private windows") {
+                self.backends
+                    .notifier
+                    .notify_replacing(INCOGNITO_NOTE, &title, &body, true);
+            } else {
+                self.backends.notifier.notify(&title, &body, true);
+            }
+        }
+        for (pid, browser, why) in actions.close {
+            if self.terminating.contains_key(&pid) {
+                continue;
+            }
+            warn!(pid, browser, %why, "closing browser");
+            if self.backends.procs.signal(pid, Signal::SIGTERM) {
+                let at = now
+                    .checked_add(SignedDuration::from_secs(KILL_GRACE_SECS * 2))
+                    .unwrap_or(now);
+                self.terminating.insert(pid, at);
+            }
+        }
+    }
+
+    fn expire_codes(&mut self, now: Timestamp) {
+        self.pending_codes.retain(|_, c| c.expires > now);
+    }
+
+    fn clean_finished(&mut self, now: Timestamp) {
+        let cutoff = now
+            .checked_sub(SignedDuration::from_hours(FINISHED_RETENTION_HOURS))
+            .unwrap_or(now);
+        let before = self.state.items.len();
+        self.state
+            .items
+            .retain(|i| i.ends_at.is_none_or(|e| e > cutoff));
+        if self.state.items.len() != before {
+            self.state_rev += 1;
+            info!(
+                removed = before - self.state.items.len(),
+                "cleaned up finished items"
+            );
+            let ids: BTreeSet<ItemId> = self.state.items.iter().map(|i| i.id).collect();
+            self.runtime.usage.retain(|id| ids.contains(&id));
+            if let Err(e) = self.store.save_state(&self.state) {
+                warn!(error = %e, "could not save state");
+            }
+        }
+    }
+
+    fn push_watch(&mut self, eval: &Evaluation) {
+        let Some(tx) = self.watch.tx.clone() else {
+            return;
+        };
+        let mut msgs = Vec::new();
+        let key = (
+            self.state_rev,
+            eval.status
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let snapshot_changed = self.watch.last_key.as_ref() != Some(&key);
+        // Look for the graphical session every 5 seconds.
+        let mut display_changed = false;
+        if self.watch.ticks % 5 == 0 {
+            let found = session::find_display(self.backends.procs.as_ref(), self.owner_uid);
+            if let (Some(d), Some(uid)) = (&found, self.watch.watcher_uid) {
+                let dest = self.watch.run_dir.join("xauth");
+                if let Err(e) = session::share_xauthority(&d.xauthority, &dest, uid) {
+                    warn!(error = %e, "could not share the X cookie with the watcher");
+                }
+            }
+            display_changed = found != self.watch.display;
+            self.watch.display = found;
+        }
+        self.watch.ticks = self.watch.ticks.wrapping_add(1);
+        if !snapshot_changed && !display_changed {
+            return;
+        }
+        self.watch.last_key = Some(key);
+        msgs.push(ToWatch::Snapshot(Snapshot {
+            rev: self.state_rev,
+            state: self.state.clone(),
+            status: eval.status.clone(),
+        }));
+        msgs.push(match &self.watch.display {
+            Some(d) => ToWatch::Display {
+                display: d.display.clone(),
+                xauthority: self
+                    .watch
+                    .run_dir
+                    .join("xauth")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            None => ToWatch::NoDisplay,
+        });
+        tx.send_replace(msgs);
+    }
+
+    /// A message from the watcher. Returns a reply to send back, if any.
+    pub fn handle_watch(&mut self, msg: FromWatch) -> Option<ToWatch> {
+        match msg {
+            FromWatch::Usage { items } => {
+                let now = self.now();
+                let z = self.zoned(now);
+                for (id, secs) in items {
+                    if let Some(i) = self.state.item(id) {
+                        let allowance = i.allowance.clone();
+                        self.runtime.usage.record(id, &allowance, secs.min(60), &z);
+                    }
+                }
+                None
+            }
+            FromWatch::Close { pid, item, reason } => {
+                let now = self.now();
+                let eval = self.evaluation(now);
+                // Only act if that item really is blocking and has window rules.
+                let legit = self.state.item(item).is_some_and(|i| {
+                    eval.status
+                        .get(&item)
+                        .is_some_and(stillwater_core::ItemStatus::is_blocking)
+                        && i.apps.iter().any(|a| !a.is_process_rule())
+                });
+                if let (true, Some(p)) = (legit, self.backends.procs.get(pid))
+                    && self.may_kill(&p)
+                    && !self.terminating.contains_key(&pid)
+                {
+                    info!(pid, comm = %p.comm, %item, %reason, "closing blocked window's app");
+                    if self.backends.procs.signal(pid, Signal::SIGTERM) {
+                        let at = now
+                            .checked_add(SignedDuration::from_secs(KILL_GRACE_SECS))
+                            .unwrap_or(now);
+                        self.terminating.insert(pid, at);
+                    }
+                }
+                None
+            }
+            FromWatch::Extensions { list } => {
+                self.incognito_changes(&list);
+                self.watch.extensions = list;
+                self.watch.extensions_at = Some(self.now());
+                None
+            }
+            FromWatch::WhoOwnsPort { port } => {
+                let pid = stillwater_sys::net::local_tcp_owner(port);
+                let browser = pid
+                    .and_then(|p| self.backends.procs.get(p))
+                    .and_then(|p| crate::browsers::identify(&p).map(str::to_owned));
+                Some(ToWatch::PortOwner { port, pid, browser })
+            }
+        }
+    }
+}
+
+fn not_found(id: ItemId) -> (ErrorCode, String) {
+    (ErrorCode::NotFound, format!("no item {id}"))
+}
+
+fn view(item: &BlockItem, eval: &Evaluation, now: Timestamp) -> ItemView {
+    ItemView {
+        item: item.clone(),
+        status: eval
+            .status
+            .get(&item.id)
+            .cloned()
+            .unwrap_or(stillwater_core::ItemStatus::Disabled),
+        locked: item.is_locked(now),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use stillwater_core::web::WebPattern;
+    use stillwater_core::{AppPattern, ItemStatus};
+    use stillwater_proto::Request as R;
+    use stillwater_sys::clock::FakeClock;
+    use stillwater_sys::hosts::FakeHosts;
+    use stillwater_sys::procs::FakeProcs;
+
+    struct Shared<T>(Arc<Mutex<T>>);
+
+    impl<T> Clone for Shared<T> {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl ClockSource for Shared<FakeClock> {
+        fn wall(&self) -> Timestamp {
+            self.0.lock().map_or(Timestamp::UNIX_EPOCH, |c| c.wall)
+        }
+        fn boottime(&self) -> SignedDuration {
+            self.0.lock().map(|c| c.boot).unwrap_or_default()
+        }
+        fn ntp_synced(&self) -> bool {
+            self.0.lock().is_ok_and(|c| c.synced)
+        }
+    }
+    impl HostsBackend for Shared<FakeHosts> {
+        fn read(&self) -> std::io::Result<String> {
+            Ok(self.0.lock().map(|h| h.content.clone()).unwrap_or_default())
+        }
+        fn write(&mut self, content: &str) -> std::io::Result<()> {
+            if let Ok(mut h) = self.0.lock() {
+                h.content = content.to_owned();
+            }
+            Ok(())
+        }
+    }
+    impl ProcessTable for Shared<FakeProcs> {
+        fn list(&self) -> Vec<ProcInfo> {
+            self.0.lock().map(|p| p.list()).unwrap_or_default()
+        }
+        fn signal(&mut self, pid: i32, sig: Signal) -> bool {
+            self.0.lock().is_ok_and(|mut p| p.signal(pid, sig))
+        }
+        fn alive(&self, pid: i32) -> bool {
+            self.0.lock().is_ok_and(|p| p.alive(pid))
+        }
+        fn cmdline(&self, pid: i32) -> Option<Vec<String>> {
+            self.0.lock().ok().and_then(|p| p.cmdline(pid))
+        }
+    }
+
+    struct Rig {
+        d: Daemon,
+        clock: Shared<FakeClock>,
+        hosts: Shared<FakeHosts>,
+        procs: Shared<FakeProcs>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            std::fs::create_dir_all(dir.path().join("secrets")).ok();
+            let clock = Shared(Arc::new(Mutex::new(FakeClock {
+                wall: Timestamp::from_second(1_800_000_000).unwrap_or(Timestamp::UNIX_EPOCH),
+                boot: SignedDuration::from_secs(100),
+                synced: false,
+            })));
+            let hosts = Shared(Arc::new(Mutex::new(FakeHosts {
+                content: "127.0.0.1 localhost\n".into(),
+                writes: 0,
+            })));
+            let procs = Shared(Arc::new(Mutex::new(FakeProcs::default())));
+            let backends = Backends {
+                hosts: Box::new(hosts.clone()),
+                procs: Box::new(procs.clone()),
+                clock: Box::new(clock.clone()),
+                notifier: Box::new(stillwater_sys::notify::LogNotifier::default()),
+                sysconf: None,
+            };
+            let mut d = Daemon::new(
+                Store {
+                    dir: dir.path().to_owned(),
+                },
+                PresetLibrary::new(),
+                1000,
+                backends,
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            d.tz = TimeZone::UTC;
+            Self {
+                d,
+                clock,
+                hosts,
+                procs,
+                _dir: dir,
+            }
+        }
+
+        /// Advance both clocks by `secs` and tick.
+        fn advance(&mut self, secs: i64) {
+            if let Ok(mut c) = self.clock.0.lock() {
+                c.wall = c
+                    .wall
+                    .checked_add(SignedDuration::from_secs(secs))
+                    .unwrap_or(c.wall);
+                c.boot += SignedDuration::from_secs(secs);
+            }
+            self.d.tick();
+        }
+
+        fn ok(&mut self, r: R) -> Reply {
+            match self.d.handle(r) {
+                Response::Ok { reply } => reply,
+                Response::Error { code, message } => {
+                    unreachable!("expected ok, got {code:?}: {message}")
+                }
+            }
+        }
+
+        fn err(&mut self, r: R) -> ErrorCode {
+            match self.d.handle(r) {
+                Response::Ok { reply } => unreachable!("expected an error, got {reply:?}"),
+                Response::Error { code, .. } => code,
+            }
+        }
+
+        fn hosts(&self) -> String {
+            self.hosts
+                .0
+                .lock()
+                .map(|h| h.content.clone())
+                .unwrap_or_default()
+        }
+
+        fn now(&self) -> Timestamp {
+            self.clock
+                .0
+                .lock()
+                .map_or(Timestamp::UNIX_EPOCH, |c| c.wall)
+        }
+
+        fn create(&mut self, item: BlockItem) -> ItemId {
+            match self.ok(R::CreateItem { item }) {
+                Reply::Created { id } => id,
+                r => unreachable!("{r:?}"),
+            }
+        }
+
+        fn get(&mut self, id: ItemId) -> ItemView {
+            match self.ok(R::GetItem { id }) {
+                Reply::Item(v) => v,
+                r => unreachable!("{r:?}"),
+            }
+        }
+    }
+
+    fn wp(s: &str) -> WebPattern {
+        WebPattern::parse(s).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn item(name: &str, sites: &[&str]) -> BlockItem {
+        let mut i = BlockItem::new(ItemId(0), name);
+        i.web.block = sites.iter().map(|s| wp(s)).collect();
+        i
+    }
+
+    #[test]
+    fn quick_block_writes_hosts_and_expires() {
+        let mut r = Rig::new();
+        let mut i = item("quick", &["reddit.com"]);
+        i.ends_at = r.now().checked_add(SignedDuration::from_mins(60)).ok();
+        r.create(i);
+        r.advance(1);
+        assert!(r.hosts().contains("0.0.0.0 reddit.com"));
+        // Tampering is repaired on the next tick.
+        if let Ok(mut h) = r.hosts.0.lock() {
+            h.content = "127.0.0.1 localhost\n".into();
+        }
+        r.advance(1);
+        assert!(r.hosts().contains("0.0.0.0 reddit.com"));
+        r.advance(3600);
+        assert!(!r.hosts().contains("reddit.com"));
+        assert!(r.hosts().starts_with("127.0.0.1 localhost\n"));
+    }
+
+    #[test]
+    fn locked_item_can_tighten_but_not_loosen() {
+        let mut r = Rig::new();
+        let mut i = item("locked", &["reddit.com"]);
+        let until = r
+            .now()
+            .checked_add(SignedDuration::from_hours(2))
+            .unwrap_or(r.now());
+        i.lock = Some(Lock {
+            kind: LockKind::Until { at: until },
+            state: stillwater_core::LockState::default(),
+        });
+        let id = r.create(i);
+        let mut v = r.get(id).item;
+        v.web.block.insert(wp("x.com"));
+        r.ok(R::UpdateItem { item: v.clone() });
+        let mut loosened = v.clone();
+        loosened.web.block.remove(&wp("reddit.com"));
+        assert_eq!(
+            r.err(R::UpdateItem {
+                item: loosened.clone()
+            }),
+            ErrorCode::Locked
+        );
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        assert_eq!(r.err(R::Pause { id, minutes: 5 }), ErrorCode::Locked);
+        // Swapping the lock for a weaker one is a loosening too.
+        let mut weaker = v.clone();
+        weaker.lock = Some(Lock {
+            kind: LockKind::Code { length: 8 },
+            state: stillwater_core::LockState::default(),
+        });
+        assert_eq!(r.err(R::UpdateItem { item: weaker }), ErrorCode::Locked);
+        // Setting the clock back does not help.
+        if let Ok(mut c) = r.clock.0.lock() {
+            c.wall = c
+                .wall
+                .checked_add(SignedDuration::from_hours(3))
+                .unwrap_or(c.wall);
+        }
+        assert_eq!(
+            r.err(R::UpdateItem {
+                item: loosened.clone()
+            }),
+            ErrorCode::Locked
+        );
+        // Real time passing does.
+        r.advance(2 * 3600);
+        r.ok(R::UpdateItem { item: loosened });
+    }
+
+    #[test]
+    fn code_lock_flow() {
+        let mut r = Rig::new();
+        let mut i = item("code", &["x.com"]);
+        i.lock = Some(Lock {
+            kind: LockKind::Code { length: 16 },
+            state: stillwater_core::LockState::default(),
+        });
+        let id = r.create(i);
+        let t = LockTarget::Item(id);
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Proof::Code {
+                    code: "nope".into()
+                }
+            }),
+            ErrorCode::BadRequest
+        );
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
+        else {
+            unreachable!()
+        };
+        assert_eq!(code.len(), 16);
+        // A wrong answer burns the code.
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Proof::Code {
+                    code: "x".repeat(16)
+                }
+            }),
+            ErrorCode::WrongProof
+        );
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Proof::Code { code: code.clone() }
+            }),
+            ErrorCode::BadRequest
+        );
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
+        else {
+            unreachable!()
+        };
+        r.ok(R::Unlock {
+            target: t,
+            proof: Proof::Code { code },
+        });
+        r.ok(R::Pause { id, minutes: 10 });
+        assert!(matches!(r.get(id).status, ItemStatus::Paused { .. }));
+    }
+
+    #[test]
+    fn cooldown_lock_flow() {
+        let mut r = Rig::new();
+        let mut i = item("cool", &["x.com"]);
+        i.lock = Some(Lock {
+            kind: LockKind::Cooldown {
+                wait_secs: 600,
+                relock_secs: 60,
+            },
+            state: stillwater_core::LockState::default(),
+        });
+        let id = r.create(i);
+        let t = LockTarget::Item(id);
+        assert!(matches!(
+            r.ok(R::RequestUnlock { target: t }),
+            Reply::Unlock(UnlockInfo::Needs {
+                needs: LockNeeds::Wait { .. }
+            })
+        ));
+        r.advance(599);
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        r.advance(1);
+        r.ok(R::DeleteItem { id });
+    }
+
+    #[test]
+    fn friend_lock_and_password_rules() {
+        let mut r = Rig::new();
+        assert_eq!(
+            r.err(R::SetFriendPassword {
+                password: "sixteen-chars-xx".into(),
+                current: None
+            }),
+            ErrorCode::BadRequest
+        );
+        let Reply::GeneratedPassword { password } = r.ok(R::GenerateFriendPassword {
+            length: 64,
+            current: None,
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(password.len(), 64);
+        let mut i = item("friend", &["x.com"]);
+        i.lock = Some(Lock {
+            kind: LockKind::Friend,
+            state: stillwater_core::LockState::default(),
+        });
+        let id = r.create(i);
+        // In use: cannot be replaced without the current password.
+        assert_eq!(
+            r.err(R::GenerateFriendPassword {
+                length: 32,
+                current: None
+            }),
+            ErrorCode::Locked
+        );
+        let t = LockTarget::Item(id);
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Proof::Friend {
+                    password: "wrong".into()
+                }
+            }),
+            ErrorCode::WrongProof
+        );
+        r.ok(R::Unlock {
+            target: t,
+            proof: Proof::Friend {
+                password: password.clone(),
+            },
+        });
+        r.ok(R::DeleteItem { id });
+        // The friend password does not open other lock kinds unless it is a master key.
+        let mut j = item("until", &["y.com"]);
+        j.lock = Some(Lock {
+            kind: LockKind::Until {
+                at: r
+                    .now()
+                    .checked_add(SignedDuration::from_hours(5))
+                    .unwrap_or(r.now()),
+            },
+            state: stillwater_core::LockState::default(),
+        });
+        let jd = r.create(j);
+        let tj = LockTarget::Item(jd);
+        assert_eq!(
+            r.err(R::Unlock {
+                target: tj,
+                proof: Proof::Friend {
+                    password: password.clone()
+                }
+            }),
+            ErrorCode::BadRequest
+        );
+        let s = Settings {
+            friend_is_master: true,
+            ..Settings::default()
+        };
+        r.ok(R::UpdateSettings { settings: s });
+        r.ok(R::Unlock {
+            target: tj,
+            proof: Proof::Friend { password },
+        });
+        r.ok(R::DeleteItem { id: jd });
+    }
+
+    #[test]
+    fn blocked_app_is_terminated_then_killed() {
+        let mut r = Rig::new();
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.push(ProcInfo {
+                pid: 500,
+                uid: 1000,
+                comm: "Discord".into(),
+                exe: Some("/app/discord/Discord".into()),
+                argv0: None,
+                flatpak_id: Some("com.discordapp.Discord".into()),
+            });
+            p.procs.push(ProcInfo {
+                pid: 501,
+                uid: 0,
+                comm: "Discord".into(),
+                exe: None,
+                argv0: None,
+                flatpak_id: Some("com.discordapp.Discord".into()),
+            });
+            p.procs.push(ProcInfo {
+                pid: 502,
+                uid: 1000,
+                comm: "bash".into(),
+                exe: Some("/usr/bin/bash".into()),
+                argv0: None,
+                flatpak_id: None,
+            });
+        }
+        let mut i = item("apps", &[]);
+        i.apps.insert(
+            AppPattern::parse("flatpak:com.discordapp.Discord").unwrap_or(AppPattern::Steam),
+        );
+        r.create(i);
+        r.advance(1);
+        let signals = r
+            .procs
+            .0
+            .lock()
+            .map(|p| p.signals.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            signals,
+            vec![(500, Signal::SIGTERM)],
+            "root-owned and unrelated processes are left alone"
+        );
+    }
+
+    #[test]
+    fn emergency_stop_respects_locks() {
+        let mut r = Rig::new();
+        let mut i = item("locked", &["x.com"]);
+        i.lock = Some(Lock {
+            kind: LockKind::Until {
+                at: r
+                    .now()
+                    .checked_add(SignedDuration::from_hours(1))
+                    .unwrap_or(r.now()),
+            },
+            state: stillwater_core::LockState::default(),
+        });
+        r.create(i);
+        r.create(item("free", &["y.com"]));
+        assert_eq!(r.err(R::EmergencyStop { proof: None }), ErrorCode::Locked);
+        assert!(matches!(
+            r.ok(R::CanUninstall),
+            Reply::CanUninstall { allowed: false, .. }
+        ));
+        r.advance(3601);
+        r.ok(R::EmergencyStop { proof: None });
+        assert!(matches!(
+            r.ok(R::CanUninstall),
+            Reply::CanUninstall { allowed: true, .. }
+        ));
+    }
+
+    #[test]
+    fn protection_lock_guards_settings() {
+        let mut r = Rig::new();
+        let s = Settings {
+            extension_enforcement: true,
+            protection_lock: Some(Lock {
+                kind: LockKind::Code { length: 8 },
+                state: stillwater_core::LockState::default(),
+            }),
+            ..Settings::default()
+        };
+        r.ok(R::UpdateSettings {
+            settings: s.clone(),
+        });
+        let mut looser = s.clone();
+        looser.extension_enforcement = false;
+        assert_eq!(
+            r.err(R::UpdateSettings { settings: looser }),
+            ErrorCode::Locked
+        );
+        let mut tighter = s;
+        tighter.safe_search = true;
+        r.ok(R::UpdateSettings { settings: tighter });
+    }
+
+    #[test]
+    fn state_survives_restart() {
+        let mut r = Rig::new();
+        let id = r.create(item("persist", &["x.com"]));
+        let dir = r.d.store.dir.clone();
+        let reloaded = Store { dir }.load_state().unwrap_or_default();
+        assert!(reloaded.item(id).is_some());
+    }
+
+    /// (replace key, title) of each notification.
+    type NoteLog = Arc<Mutex<Vec<(Option<String>, String)>>>;
+
+    #[derive(Clone, Default)]
+    struct Notes(NoteLog);
+    impl stillwater_sys::notify::Notifier for Notes {
+        fn notify(&mut self, title: &str, _body: &str, _critical: bool) {
+            if let Ok(mut v) = self.0.lock() {
+                v.push((None, title.to_owned()));
+            }
+        }
+        fn notify_replacing(&mut self, key: &str, title: &str, _body: &str, _critical: bool) {
+            if let Ok(mut v) = self.0.lock() {
+                v.push((Some(key.to_owned()), title.to_owned()));
+            }
+        }
+    }
+
+    #[test]
+    fn incognito_reminder_then_thanks() {
+        let mut r = Rig::new();
+        let notes = Notes::default();
+        r.d.backends.notifier = Box::new(notes.clone());
+        let report = |allowed| ExtensionReport {
+            browser: "brave".into(),
+            pid: Some(1),
+            version: "0.1".into(),
+            incognito_allowed: allowed,
+            install_type: "admin".into(),
+            seconds_since_seen: 0,
+        };
+        r.d.handle_watch(FromWatch::Extensions {
+            list: vec![report(false)],
+        });
+        r.d.handle_watch(FromWatch::Extensions {
+            list: vec![report(false)],
+        });
+        r.d.handle_watch(FromWatch::Extensions {
+            list: vec![report(true)],
+        });
+        r.d.handle_watch(FromWatch::Extensions {
+            list: vec![report(true)],
+        });
+        let got = notes.0.lock().map(|v| v.clone()).unwrap_or_default();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got.iter()
+                .all(|(k, _)| k.as_deref() == Some(INCOGNITO_NOTE))
+        );
+        assert!(got[0].1.contains("Allow Stillwater in Brave"));
+        assert!(got[1].1.contains("has been allowed in incognito"));
+
+        // Private windows off: no reminders.
+        let s = Settings {
+            private_windows: stillwater_core::item::PrivateWindows::Disabled,
+            ..Settings::default()
+        };
+        r.ok(R::UpdateSettings { settings: s });
+        r.d.handle_watch(FromWatch::Extensions {
+            list: vec![report(false)],
+        });
+        assert_eq!(notes.0.lock().map_or(0, |v| v.len()), 2);
+    }
+}

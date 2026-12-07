@@ -1,0 +1,12 @@
+# Shopping
+amazon.com
+amazon.co.uk
+ebay.com
+etsy.com
+aliexpress.com
+temu.com
+shein.com
+walmart.com
+target.com
+bestbuy.com
+wish.com

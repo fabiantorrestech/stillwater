@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Stillwater",
+  "short_name": "Stillwater",
+  "version": "0.1.4",
+  "description": "Enforces your Stillwater focus blocks in this browser. Talks only to the Stillwater service on this computer.",
+  "permissions": ["tabs", "storage", "alarms", "declarativeNetRequestWithHostAccess", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "incognito": "spanning",
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "web_accessible_resources": [{ "resources": ["pages/block.html", "pages/style.css", "pages/block.js"], "matches": ["<all_urls>"] }],
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "run_at": "document_start", "all_frames": false }
+  ]
+}

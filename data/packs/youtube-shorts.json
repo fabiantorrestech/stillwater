@@ -1,0 +1,15 @@
+{
+  "id": "youtube-shorts",
+  "name": "YouTube: no Shorts",
+  "hosts": [
+    "youtube.com"
+  ],
+  "description": "Hides Shorts shelves and tabs; opening a Short plays it as a normal video.",
+  "css": "ytd-reel-shelf-renderer, ytd-rich-shelf-renderer[is-shorts], ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2, ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts]), ytd-guide-entry-renderer:has(a[title='Shorts']), ytd-mini-guide-entry-renderer[aria-label='Shorts'], yt-tab-shape[tab-title='Shorts'], ytd-video-renderer:has(a[href^='/shorts/']), grid-shelf-view-model:has(ytm-shorts-lockup-view-model), ytd-reel-video-renderer { display: none !important; }",
+  "redirects": [
+    {
+      "from": "^/shorts/([A-Za-z0-9_-]+)",
+      "to": "/watch?v=$1"
+    }
+  ]
+}

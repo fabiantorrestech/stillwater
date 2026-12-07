@@ -1,0 +1,178 @@
+//! The watcher's view of the policy and the decisions it makes from it.
+
+use serde_json::{Value, json};
+use stillwater_core::engine::{self, Evaluation, PageVerdict, PresetLibrary};
+use stillwater_core::item::{ItemId, ItemKind, State};
+use stillwater_core::web::{Page, WebPattern};
+use stillwater_proto::ext::BlockPage;
+use stillwater_proto::watch::Snapshot;
+
+#[derive(Debug, Default)]
+pub struct Policy {
+    pub rev: u64,
+    pub state: State,
+    pub eval: Evaluation,
+    pub presets: PresetLibrary,
+    pub have_snapshot: bool,
+    /// Doom-scroll packs by id (`data/packs/*.json`).
+    pub packs: std::collections::BTreeMap<String, Value>,
+}
+
+/// Rule priorities: a blocker's redirect beats a focus item's allow, which
+/// beats the focus item's catch-all.
+const PRI_FOCUS_ALL: u32 = 1;
+const PRI_FOCUS_ALLOW: u32 = 2;
+const PRI_BLOCKER: u32 = 3;
+/// Rule ids: blocker = item id * 10 + 1, focus = item id * 10 + 2/3.
+const BLOCK_PAGE: &str = "/pages/block.html";
+
+impl Policy {
+    pub fn apply(&mut self, s: Snapshot) {
+        self.rev = s.rev;
+        self.state = s.state;
+        self.eval = Evaluation { status: s.status };
+        self.have_snapshot = true;
+    }
+
+    pub fn verdict(&self, url: &str, title: Option<&str>, channel: Option<String>) -> PageVerdict {
+        if !self.have_snapshot {
+            return PageVerdict::Allow;
+        }
+        match Page::parse(url, title) {
+            Some(p) => engine::page_verdict(
+                &self.state,
+                &self.eval,
+                &self.presets,
+                &p.with_channel(channel),
+            ),
+            None => PageVerdict::Allow,
+        }
+    }
+
+    pub fn block_page(&self, id: ItemId) -> Option<BlockPage> {
+        let item = self.state.item(id)?;
+        let until = match self.eval.status.get(&id) {
+            Some(stillwater_core::ItemStatus::Blocking { until }) => until.map(|t| t.to_string()),
+            _ => None,
+        };
+        Some(BlockPage {
+            item: id.0,
+            name: item.name.clone(),
+            reminders: item.reminders.clone(),
+            until,
+        })
+    }
+
+    /// Network rules for the extension: plain domains of blocking items, so
+    /// blocking keeps working if the watcher is unreachable. Everything more
+    /// detailed (paths, keywords, titles, allowances) is decided per page.
+    pub fn dnr_rules(&self) -> Vec<Value> {
+        let mut rules = Vec::new();
+        for item in &self.state.items {
+            if !self
+                .eval
+                .status
+                .get(&item.id)
+                .is_some_and(stillwater_core::ItemStatus::is_blocking)
+            {
+                continue;
+            }
+            let base = item.id.0 * 10;
+            let redirect = json!({ "type": "redirect", "redirect": { "extensionPath": format!("{BLOCK_PAGE}?item={}", item.id.0) } });
+            let allow_domains: Vec<&str> = item
+                .web
+                .allow
+                .iter()
+                .filter_map(WebPattern::whole_domain)
+                .collect();
+            match item.kind {
+                ItemKind::Blocker => {
+                    let domains: Vec<&str> = item
+                        .web
+                        .block
+                        .iter()
+                        .filter_map(WebPattern::whole_domain)
+                        .collect();
+                    if domains.is_empty() {
+                        continue;
+                    }
+                    let mut cond = json!({ "requestDomains": domains, "resourceTypes": ["main_frame", "sub_frame"] });
+                    if !allow_domains.is_empty() {
+                        cond["excludedRequestDomains"] = json!(allow_domains);
+                    }
+                    rules.push(json!({ "id": base + 1, "priority": PRI_BLOCKER, "action": redirect, "condition": cond }));
+                }
+                ItemKind::Focus => {
+                    rules.push(json!({
+                        "id": base + 2, "priority": PRI_FOCUS_ALL, "action": redirect,
+                        "condition": { "regexFilter": "^https?://", "resourceTypes": ["main_frame"] }
+                    }));
+                    if !allow_domains.is_empty() {
+                        rules.push(json!({
+                            "id": base + 3, "priority": PRI_FOCUS_ALLOW, "action": { "type": "allow" },
+                            "condition": { "requestDomains": allow_domains, "resourceTypes": ["main_frame"] }
+                        }));
+                    }
+                }
+            }
+        }
+        rules
+    }
+
+    /// Content features the extension applies inside pages.
+    pub fn features(&self) -> Value {
+        let s = &self.state.settings;
+        let packs: Vec<&Value> = s.packs.iter().filter_map(|id| self.packs.get(id)).collect();
+        json!({ "safe_search": s.safe_search, "block_file_urls": s.block_file_urls, "packs": packs, "image_filter": s.image_filter.enabled, "clock_24h": s.clock_24h, "private_windows": s.private_windows })
+    }
+
+    pub fn fail_closed(&self) -> bool {
+        self.state.settings.extension_enforcement
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stillwater_core::item::BlockItem;
+
+    #[test]
+    fn dnr_rules_for_blocker_and_focus() {
+        let mut s = State::default();
+        let mut b = BlockItem::new(ItemId(1), "b");
+        b.web
+            .block
+            .insert(WebPattern::parse("reddit.com").unwrap_or_else(|e| unreachable!("{e}")));
+        b.web.block.insert(
+            WebPattern::parse("youtube.com/shorts").unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        let mut f = BlockItem::new(ItemId(2), "f");
+        f.kind = ItemKind::Focus;
+        f.web
+            .allow
+            .insert(WebPattern::parse("docs.rs").unwrap_or_else(|e| unreachable!("{e}")));
+        s.items = vec![b, f];
+        let mut status = std::collections::BTreeMap::new();
+        status.insert(
+            ItemId(1),
+            stillwater_core::ItemStatus::Blocking { until: None },
+        );
+        status.insert(
+            ItemId(2),
+            stillwater_core::ItemStatus::Blocking { until: None },
+        );
+        let mut p = Policy::default();
+        p.apply(Snapshot {
+            rev: 1,
+            state: s,
+            status,
+        });
+        let rules = p.dnr_rules();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[0]["condition"]["requestDomains"],
+            json!(["reddit.com"])
+        );
+        assert_eq!(rules[2]["action"]["type"], "allow");
+    }
+}

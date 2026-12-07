@@ -1,0 +1,75 @@
+#!/bin/sh
+# Stillwater nuclear mode: the admin gate.
+#
+# Called by pam_exec from /etc/pam.d/{sudo,sudo-i,su,su-l,polkit-1}:
+#     auth requisite pam_exec.so quiet stdout /usr/local/libexec/stillwater/admin-gate --user NAME
+# Exit 0 allows, anything else denies. It denies only while the time in
+# the "until" file is in the future and the request comes from or for
+# NAME. It needs no daemon: when the time passes, admin rights come back
+# by themselves. A time more than 24 h 30 min ahead is treated as broken
+# and ignored, so a bad file can never lock you out for long.
+#
+#     admin-gate --expire        remove a stale "until" file (failsafe timer)
+#     admin-gate --self-test     check the logic without touching anything
+PATH=/usr/bin:/bin
+export PATH
+UNTIL_FILE=/var/lib/stillwater-gate/until
+CAP=88200
+
+# deny_now FILE USER PAMUSER PAMRUSER NOW -> 0 if access must be denied
+deny_now() {
+  [ -r "$1" ] || return 1
+  until=$(head -c 32 "$1" | tr -dc 0-9)
+  [ -n "$until" ] || return 1
+  [ "$until" -gt "$5" ] || return 1
+  [ $((until - $5)) -le "$CAP" ] || return 1
+  [ "$3" = "$2" ] || [ "$4" = "$2" ] || return 1
+  return 0
+}
+
+case "${1:-}" in
+  --user)
+    user="${2:-}"
+    [ -n "$user" ] || exit 0
+    now=$(date +%s)
+    if deny_now "$UNTIL_FILE" "$user" "${PAM_USER:-}" "${PAM_RUSER:-}" "$now"; then
+      until=$(head -c 32 "$UNTIL_FILE" | tr -dc 0-9)
+      fmt='+%-I:%M %p on %a %d %b'
+      [ -e /var/lib/stillwater-gate/clock-24h ] && fmt='+%H:%M on %a %d %b'
+      echo "Stillwater nuclear mode is on: admin rights are off until $(date -d "@$until" "$fmt")."
+      exit 1
+    fi
+    exit 0
+    ;;
+  --expire)
+    now=$(date +%s)
+    if [ -f "$UNTIL_FILE" ]; then
+      until=$(head -c 32 "$UNTIL_FILE" | tr -dc 0-9)
+      if [ -z "$until" ] || [ "$until" -le "$now" ] || [ $((until - now)) -gt "$CAP" ]; then
+        rm -f "$UNTIL_FILE"
+      fi
+    fi
+    exit 0
+    ;;
+  --self-test)
+    d=$(mktemp -d) || exit 1
+    f="$d/until"
+    fail() { echo "self-test failed: $1"; rm -rf "$d"; exit 1; }
+    now=1000000
+    deny_now "$f" me root me $now && fail "no file must allow"
+    echo $((now + 600)) > "$f"
+    deny_now "$f" me root me $now || fail "sudo by user must be denied"
+    deny_now "$f" me me "" $now || fail "polkit for user must be denied"
+    deny_now "$f" me root other $now && fail "other users must be allowed"
+    deny_now "$f" me root me $((now + 601)) && fail "expired must allow"
+    echo $((now + CAP + 1)) > "$f"
+    deny_now "$f" me root me $now && fail "beyond the cap must allow"
+    echo garbage > "$f"
+    deny_now "$f" me root me $now && fail "garbage must allow"
+    rm -rf "$d"
+    echo ok
+    exit 0
+    ;;
+esac
+# Unknown use: never block.
+exit 0

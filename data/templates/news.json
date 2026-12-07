@@ -1,0 +1,8 @@
+{
+  "name": "News",
+  "description": "News sites and aggregators.",
+  "targets": [
+    "preset:news"
+  ],
+  "focus": false
+}

@@ -1,0 +1,35 @@
+[package]
+name = "stillwater-daemon"
+description = "stillwaterd: Stillwater's root daemon, the only process with authority over blocking."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "stillwaterd"
+path = "src/main.rs"
+
+[dependencies]
+stillwater-core.workspace = true
+stillwater-proto.workspace = true
+stillwater-sys.workspace = true
+anyhow.workspace = true
+argon2.workspace = true
+clap.workspace = true
+jiff.workspace = true
+nix.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-journald.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

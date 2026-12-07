@@ -1,0 +1,12 @@
+{
+  "name": "Deep work",
+  "description": "Only documentation and work tools; every other website is blocked.",
+  "targets": [
+    "docs.rs",
+    "developer.mozilla.org",
+    "stackoverflow.com",
+    "github.com",
+    "docs.python.org"
+  ],
+  "focus": true
+}

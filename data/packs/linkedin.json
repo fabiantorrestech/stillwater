@@ -1,0 +1,10 @@
+{
+  "id": "linkedin",
+  "name": "LinkedIn: no feed",
+  "hosts": [
+    "linkedin.com"
+  ],
+  "description": "Hides the main feed. Profiles, jobs and messages still work.",
+  "css": "main.scaffold-layout__main div.scaffold-finite-scroll, .feed-shared-update-v2, div[data-finite-scroll-hotkey-context='FEED'] { display: none !important; }",
+  "redirects": []
+}

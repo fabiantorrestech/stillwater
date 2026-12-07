@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finish setting up Stillwater</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <div class="mark">Stillwater</div>
+  <p id="off" class="ok" hidden>Private windows are turned off by Stillwater (Settings → Private windows), so Brave hides the <strong>Allow in Incognito</strong> switch. Nothing to do here. If you choose to allow private windows, come back to this page.</p>
+  <div id="steps">
+  <h1>One more step</h1>
+  <p>Stillwater must also run in private windows, or they would be a way around your blocks.</p>
+  <ol>
+    <li>Open <code id="ext-url">brave://extensions</code> in a new tab.</li>
+    <li>Find <strong>Stillwater</strong> and click <strong>Details</strong>.</li>
+    <li>Turn on <strong>Allow in Incognito</strong> (Brave also shows <strong>Allow in Private window with Tor</strong>: turn it on too if present).</li>
+  </ol>
+  <p>Status: <span id="status">checking…</span></p>
+  </div>
+  <p class="foot">Firefox: Stillwater is allowed in private windows automatically once installed by policy. Otherwise open <code>about:addons</code> → Stillwater → <strong>Run in Private Windows: Allow</strong>.</p>
+</main>
+<script src="setup.js"></script>
+</body>
+</html>

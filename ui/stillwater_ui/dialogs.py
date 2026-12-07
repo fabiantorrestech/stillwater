@@ -1,0 +1,504 @@
+"""Dialogs: item editor, unlock flow, friend password."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+from . import model  # noqa: E402
+from .client import Client, DaemonError  # noqa: E402
+
+
+def message(parent: Gtk.Window | None, title: str, text: str = "", kind: Gtk.MessageType = Gtk.MessageType.INFO) -> None:
+    d = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=kind, buttons=Gtk.ButtonsType.OK, text=title)
+    if text:
+        d.format_secondary_text(text)
+    d.run()
+    d.destroy()
+
+
+def error(parent: Gtk.Window | None, e: Exception) -> None:
+    if isinstance(e, DaemonError):
+        message(parent, model.ERROR_HINTS.get(e.code, "Stillwater refused"), e.message, Gtk.MessageType.WARNING)
+    else:
+        message(parent, "Something went wrong", str(e), Gtk.MessageType.ERROR)
+
+
+def confirm(parent: Gtk.Window | None, title: str, text: str, ok: str = "Continue") -> bool:
+    d = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text=title)
+    d.format_secondary_text(text)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, ok, Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.CANCEL)
+    r = d.run()
+    d.destroy()
+    return r == Gtk.ResponseType.OK
+
+
+def ask_secret(parent: Gtk.Window | None, title: str, prompt: str) -> str | None:
+    d = Gtk.Dialog(title=title, transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    box = d.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(12)
+    box.add(Gtk.Label(label=prompt, xalign=0, wrap=True))
+    e = Gtk.Entry(visibility=False, activates_default=True, width_chars=40)
+    box.add(e)
+    d.show_all()
+    r = d.run()
+    text = e.get_text()
+    d.destroy()
+    return text if r == Gtk.ResponseType.OK and text else None
+
+
+# ------------------------------------------------------------------ durations
+
+
+class DurationPicker(Gtk.Box):
+    """Ready-made lengths (10 minutes … 1 day) plus a custom amount."""
+
+    def __init__(self, default: str = "1h") -> None:
+        super().__init__(spacing=6)
+        self.choice = Gtk.ComboBoxText()
+        for cid, label, _m in model.LOCK_DURATIONS:
+            self.choice.append(cid, label)
+        self.choice.append("custom", "Custom…")
+        self.amount = Gtk.SpinButton.new_with_range(1, 720, 1)
+        self.amount.set_value(3)
+        self.unit = Gtk.ComboBoxText()
+        for u in model.UNIT_MINUTES:
+            self.unit.append(u, u)
+        self.unit.set_active_id("hours")
+        self.custom = Gtk.Box(spacing=6)
+        self.custom.add(self.amount)
+        self.custom.add(self.unit)
+        self.amount.show()
+        self.unit.show()
+        self.custom.set_no_show_all(True)
+        self.add(self.choice)
+        self.add(self.custom)
+        self.choice.connect("changed", lambda _w: self._sync())
+        self.choice.set_active_id(default)
+
+    def _sync(self) -> None:
+        self.custom.set_visible(self.choice.get_active_id() == "custom")
+
+    def minutes(self) -> int:
+        return model.duration_minutes(self.choice.get_active_id() or "1h", self.amount.get_value(), self.unit.get_active_id() or "hours")
+
+
+# ------------------------------------------------------------------ unlocking
+
+
+def run_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any]) -> bool:
+    """Walk the user through opening a lock. True when it is open."""
+    try:
+        info = client.request_unlock(target)
+    except DaemonError as e:
+        error(parent, e)
+        return False
+    if info.get("kind") == "code":
+        return _type_code(parent, client, target, info["code"])
+    needs = info.get("needs", {})
+    t = needs.get("type")
+    if t == "open":
+        return True
+    if t == "friend":
+        pw = ask_secret(parent, "Friend password", "This lock opens with the friend password. Ask the person who holds it to type it in.")
+        if not pw:
+            return False
+        try:
+            client.unlock(target, {"type": "friend", "password": pw})
+            return True
+        except DaemonError as e:
+            error(parent, e)
+            return False
+    if t == "start_cooldown":
+        message(parent, "Cooldown started", f"This lock opens in {model.fmt_minutes(needs['wait_secs'] // 60)}. Come back then.")
+        return False
+    if t == "wait":
+        until = model.parse_time(needs["until"])
+        message(parent, "Still cooling down", f"This lock opens at {model.fmt_clock(until, datetime.now(timezone.utc))}.")
+        return False
+    message(parent, "This lock cannot be opened now", str(needs))
+    return False
+
+
+def _type_code(parent: Gtk.Window | None, client: Client, target: dict[str, Any], code: str) -> bool:
+    d = Gtk.Dialog(title="Type the code", transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Unlock", Gtk.ResponseType.OK)
+    box = d.get_content_area()
+    box.set_spacing(10)
+    box.set_border_width(14)
+    box.add(Gtk.Label(label="Type this code exactly to open the lock. Copy and paste are off on purpose.", xalign=0, wrap=True, max_width_chars=60))
+    shown = Gtk.Label(selectable=False, wrap=True, max_width_chars=48, xalign=0)
+    # Spaces between groups make it readable; they are not part of the code.
+    grouped = " ".join(code[i : i + 4] for i in range(0, len(code), 4))
+    shown.set_markup(f"<span font_family='monospace' size='large'>{GLib.markup_escape_text(grouped)}</span>")
+    box.add(shown)
+    e = Gtk.Entry(activates_default=True, width_chars=50)
+    # Block paste.
+    e.connect("paste-clipboard", lambda w: w.stop_emission_by_name("paste-clipboard"))
+    e.connect("drag-data-received", lambda w, *a: w.stop_emission_by_name("drag-data-received"))
+    box.add(e)
+    d.set_default_response(Gtk.ResponseType.OK)
+    d.show_all()
+    while True:
+        r = d.run()
+        if r != Gtk.ResponseType.OK:
+            d.destroy()
+            return False
+        typed = e.get_text().replace(" ", "")
+        try:
+            client.unlock(target, {"type": "code", "code": typed})
+            d.destroy()
+            return True
+        except DaemonError as err:
+            d.destroy()
+            error(parent, err)
+            return False
+
+
+def with_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any], action: Callable[[], Any]) -> bool:
+    """Run `action`; if a lock refuses it, offer to open the lock and retry."""
+    try:
+        action()
+        return True
+    except DaemonError as e:
+        if e.code != "locked":
+            error(parent, e)
+            return False
+    if not confirm(parent, "This is locked", "This change loosens a locked block. Open the lock to continue?", "Open lock…"):
+        return False
+    if not run_unlock(parent, client, target):
+        return False
+    try:
+        action()
+        return True
+    except DaemonError as e:
+        error(parent, e)
+        return False
+
+
+# ------------------------------------------------------------------ friend password
+
+
+def friend_password(parent: Gtk.Window | None, client: Client) -> None:
+    try:
+        st = client.friend_status()
+    except DaemonError as e:
+        error(parent, e)
+        return
+    d = Gtk.Dialog(title="Friend password", transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+    box = d.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(14)
+    box.add(
+        Gtk.Label(
+            label="Give this password to someone you trust and do not keep a copy. Friend locks open only with it.",
+            xalign=0,
+            wrap=True,
+            max_width_chars=60,
+        )
+    )
+    gen = Gtk.RadioButton.new_with_label(None, "Generate a random password")
+    own = Gtk.RadioButton.new_with_label_from_widget(gen, "Use my own (at least 17 characters)")
+    length = Gtk.ComboBoxText()
+    for n in ("32", "64", "128"):
+        length.append(n, f"{n} characters")
+    length.set_active_id("32")
+    row = Gtk.Box(spacing=8)
+    row.add(gen)
+    row.add(length)
+    box.add(row)
+    box.add(own)
+    p1 = Gtk.Entry(visibility=False, placeholder_text="Password", sensitive=False)
+    p2 = Gtk.Entry(visibility=False, placeholder_text="Again", sensitive=False)
+    box.add(p1)
+    box.add(p2)
+    current = None
+    cur = Gtk.Entry(visibility=False, placeholder_text="Current friend password")
+    if st.get("set"):
+        box.add(Gtk.Label(label="A friend password is already set. Replacing it needs the current one.", xalign=0, wrap=True))
+        box.add(cur)
+
+    def toggled(_w: Gtk.Widget) -> None:
+        mine = own.get_active()
+        p1.set_sensitive(mine)
+        p2.set_sensitive(mine)
+        length.set_sensitive(not mine)
+
+    own.connect("toggled", toggled)
+    d.show_all()
+    while d.run() == Gtk.ResponseType.OK:
+        current = cur.get_text() or None
+        try:
+            if own.get_active():
+                if p1.get_text() != p2.get_text():
+                    message(d, "The passwords differ")
+                    continue
+                if len(p1.get_text()) < 17:
+                    message(d, "Too short", "Use at least 17 characters.")
+                    continue
+                client.set_friend_password(p1.get_text(), current)
+                message(d, "Friend password set")
+            else:
+                pw = client.generate_friend_password(int(length.get_active_id() or "32"), current)
+                show_once(d, pw)
+            break
+        except DaemonError as e:
+            error(d, e)
+    d.destroy()
+
+
+def show_once(parent: Gtk.Window | None, password: str) -> None:
+    d = Gtk.Dialog(title="Your friend password", transient_for=parent, modal=True)
+    d.add_buttons("I have handed it over", Gtk.ResponseType.OK)
+    box = d.get_content_area()
+    box.set_spacing(10)
+    box.set_border_width(14)
+    box.add(Gtk.Label(label="This is shown once. Send it to your friend now; Stillwater keeps only a hash.", xalign=0, wrap=True, max_width_chars=60))
+    lbl = Gtk.Label(selectable=True, wrap=True, max_width_chars=48, xalign=0)
+    lbl.set_line_wrap_mode(Pango.WrapMode.CHAR)
+    lbl.set_markup(f"<span font_family='monospace'>{GLib.markup_escape_text(password)}</span>")
+    box.add(lbl)
+    copy = Gtk.Button(label="Copy")
+    copy.connect("clicked", lambda _b: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(password, -1))
+    box.add(copy)
+    d.show_all()
+    d.run()
+    Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("", -1)
+    d.destroy()
+
+
+# ------------------------------------------------------------------ item editor
+
+
+class ItemEditor(Gtk.Dialog):
+    """Create or edit a block. `result()` gives the item to send."""
+
+    def __init__(self, parent: Gtk.Window | None, item: dict[str, Any] | None = None, presets: list[str] | None = None) -> None:
+        super().__init__(title="Edit block" if item else "New block", transient_for=parent, modal=True)
+        self.set_default_size(560, 640)
+        self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+        self.item = item
+        area = self.get_content_area()
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        area.pack_start(scroll, True, True, 0)
+        g = Gtk.Grid(column_spacing=12, row_spacing=10, margin=16)
+        scroll.add(g)
+        row = 0
+
+        def label(text: str) -> Gtk.Label:
+            lab = Gtk.Label(label=text, xalign=1, yalign=0)
+            lab.get_style_context().add_class("dim-label")
+            return lab
+
+        self.name = Gtk.Entry(hexpand=True, text=(item or {}).get("name", ""))
+        g.attach(label("Name"), 0, row, 1, 1)
+        g.attach(self.name, 1, row, 1, 1)
+        row += 1
+
+        self.focus = Gtk.CheckButton(label="Monk mode: block every website except those listed")
+        self.focus.set_active((item or {}).get("kind") == "focus")
+        g.attach(self.focus, 1, row, 1, 1)
+        row += 1
+
+        self.targets = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True, top_margin=6, bottom_margin=6, left_margin=6)
+        if item:
+            self.targets.get_buffer().set_text(model.join_targets(item, allowlist=item.get("kind") == "focus"))
+        tf = Gtk.Frame()
+        ts = Gtk.ScrolledWindow(min_content_height=150)
+        ts.add(self.targets)
+        tf.add(ts)
+        g.attach(label("Block"), 0, row, 1, 1)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        tbox.add(tf)
+        hint = Gtk.Label(
+            label="One per line: reddit.com · youtube.com/shorts · *.example.com · kw:casino · yt:@channel · "
+            + "preset:"
+            + "|".join(presets or ["social"])
+            + " · exe:steam · flatpak:com.discordapp.Discord · class:Slack · title:Netflix",
+            xalign=0,
+            wrap=True,
+            max_width_chars=60,
+        )
+        hint.get_style_context().add_class("dim-label")
+        tbox.add(hint)
+        imp = Gtk.Button(label="Import a list…", halign=Gtk.Align.START)
+        imp.connect("clicked", self._import)
+        tbox.add(imp)
+        g.attach(tbox, 1, row, 1, 1)
+        row += 1
+
+        # Schedule
+        sched = (item or {}).get("schedule", {"type": "always"})
+        self.always = Gtk.RadioButton.new_with_label(None, "Always")
+        self.weekly = Gtk.RadioButton.new_with_label_from_widget(self.always, "Only on")
+        self.days = {d: Gtk.ToggleButton(label=d.title()) for d in model.DAYS}
+        self.ranges = Gtk.Entry(text="09:00-17:00", width_chars=24, tooltip_text="Comma-separated, e.g. 09:00-12:00,13:00-17:00")
+        if sched.get("type") == "weekly":
+            self.weekly.set_active(True)
+            on = [d for d in model.DAYS if sched.get(d)]
+            for d in on:
+                self.days[d].set_active(True)
+            if on:
+                self.ranges.set_text(",".join(sched[on[0]]))
+        else:
+            for d in model.DAYS[:5]:
+                self.days[d].set_active(True)
+        sbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sbox.add(self.always)
+        wrow = Gtk.Box(spacing=4)
+        wrow.add(self.weekly)
+        for b in self.days.values():
+            wrow.add(b)
+        sbox.add(wrow)
+        rrow = Gtk.Box(spacing=6)
+        rrow.add(Gtk.Label(label="between"))
+        rrow.add(self.ranges)
+        sbox.add(rrow)
+        self._cycle = sched if sched.get("type") == "cycle" else None
+        if self._cycle:
+            sbox.set_sensitive(False)
+            sbox.add(Gtk.Label(label=model.schedule_text(item or {}), xalign=0))
+        g.attach(label("When"), 0, row, 1, 1)
+        g.attach(sbox, 1, row, 1, 1)
+        row += 1
+
+        # Allowance
+        allow = (item or {}).get("allowance", {"type": "none"})
+        self.a_none = Gtk.RadioButton.new_with_label(None, "Blocked the whole time")
+        self.a_daily = Gtk.RadioButton.new_with_label_from_widget(self.a_none, "Allow")
+        self.daily_min = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.daily_min.set_value(allow.get("minutes", 30))
+        self.a_rot = Gtk.RadioButton.new_with_label_from_widget(self.a_none, "Rotate:")
+        self.rot_on = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.rot_on.set_value(allow.get("allowed_minutes", 10))
+        self.rot_off = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.rot_off.set_value(allow.get("blocked_minutes", 50))
+        {"daily": self.a_daily, "rotate": self.a_rot}.get(allow["type"], self.a_none).set_active(True)
+        abox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        abox.add(self.a_none)
+        r1 = Gtk.Box(spacing=6)
+        for w in (self.a_daily, self.daily_min, Gtk.Label(label="minutes a day, then block")):
+            r1.add(w)
+        abox.add(r1)
+        r2 = Gtk.Box(spacing=6)
+        for w in (self.a_rot, self.rot_on, Gtk.Label(label="min allowed, then"), self.rot_off, Gtk.Label(label="min blocked")):
+            r2.add(w)
+        abox.add(r2)
+        g.attach(label("Allowance"), 0, row, 1, 1)
+        g.attach(abox, 1, row, 1, 1)
+        row += 1
+
+        # Lock
+        lock = (item or {}).get("lock")
+        kind = lock["kind"]["type"] if lock else "none"
+        self.lock = Gtk.ComboBoxText()
+        for k, t in (("none", "No lock"), ("code", "Random code to type"), ("cooldown", "Cooldown (wait before unlocking)"), ("friend", "Friend password")):
+            self.lock.append(k, t)
+        if kind == "until":
+            self.lock.append("until", model.lock_text(lock))
+        self.lock.set_active_id(kind)
+        self.code_len = Gtk.SpinButton.new_with_range(8, 512, 8)
+        self.code_len.set_value(lock["kind"].get("length", 32) if lock and kind == "code" else 32)
+        self.wait = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.wait.set_value(lock["kind"]["wait_secs"] // 60 if lock and kind == "cooldown" else 30)
+        lbox = Gtk.Box(spacing=6)
+        lbox.add(self.lock)
+        self.code_box = Gtk.Box(spacing=6)
+        self.code_box.add(self.code_len)
+        self.code_box.add(Gtk.Label(label="characters"))
+        self.wait_box = Gtk.Box(spacing=6)
+        self.wait_box.add(self.wait)
+        self.wait_box.add(Gtk.Label(label="minutes"))
+        lbox.add(self.code_box)
+        lbox.add(self.wait_box)
+        self.lock.connect("changed", lambda _w: self._lock_changed())
+        g.attach(label("Lock"), 0, row, 1, 1)
+        g.attach(lbox, 1, row, 1, 1)
+        row += 1
+        lh = Gtk.Label(
+            label="A lock stops you loosening this block (removing sites, pausing, deleting) until it is opened. You can always add more.",
+            xalign=0,
+            wrap=True,
+            max_width_chars=60,
+        )
+        lh.get_style_context().add_class("dim-label")
+        g.attach(lh, 1, row, 1, 1)
+        row += 1
+
+        self.reminders = Gtk.Entry(hexpand=True, placeholder_text="e.g. Read a chapter; Go for a walk", text="; ".join((item or {}).get("reminders", [])))
+        g.attach(label("Block page"), 0, row, 1, 1)
+        g.attach(self.reminders, 1, row, 1, 1)
+        self.show_all()
+        self._lock_changed()
+
+    def _lock_changed(self) -> None:
+        k = self.lock.get_active_id()
+        self.code_box.set_visible(k == "code")
+        self.wait_box.set_visible(k == "cooldown")
+
+    def _import(self, _b: Gtk.Button) -> None:
+        fc = Gtk.FileChooserNative.new("Import a blocklist", self, Gtk.FileChooserAction.OPEN, "Import", "Cancel")
+        if fc.run() == Gtk.ResponseType.ACCEPT:
+            try:
+                text = Path(fc.get_filename()).read_text(errors="replace")
+            except OSError as e:
+                message(self, "Could not read the file", str(e), Gtk.MessageType.ERROR)
+                return
+            domains = model.read_blocklist(text)
+            buf = self.targets.get_buffer()
+            buf.insert(buf.get_end_iter(), ("\n" if buf.get_char_count() else "") + "\n".join(domains))
+            message(self, f"Imported {len(domains)} domains")
+        fc.destroy()
+
+    def result(self) -> dict[str, Any]:
+        buf = self.targets.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        targets = model.split_targets(text)
+        name = self.name.get_text().strip() or (", ".join((targets.web + targets.presets)[:3]) or "Block")
+        new = model.new_item(name, targets, focus=self.focus.get_active())
+        if self.item:
+            # Keep fields this editor does not show.
+            base = dict(self.item)
+            base.update({k: new[k] for k in ("name", "kind", "web", "apps")})
+            new = base
+        if self._cycle:
+            new["schedule"] = self._cycle
+        elif self.weekly.get_active():
+            days = [d for d, b in self.days.items() if b.get_active()]
+            if not days:
+                raise ValueError("pick at least one day")
+            new["schedule"] = model.weekly(days, [r.strip() for r in self.ranges.get_text().split(",") if r.strip()])
+        else:
+            new["schedule"] = {"type": "always"}
+        if self.a_daily.get_active():
+            new["allowance"] = {"type": "daily", "minutes": int(self.daily_min.get_value())}
+        elif self.a_rot.get_active():
+            new["allowance"] = {"type": "rotate", "allowed_minutes": int(self.rot_on.get_value()), "blocked_minutes": int(self.rot_off.get_value())}
+        else:
+            new["allowance"] = {"type": "none"}
+        k = self.lock.get_active_id() or "none"
+        old = (self.item or {}).get("lock")
+        if k == "until" and old:
+            new["lock"] = old
+        else:
+            lk = model.lock_kind(k, length=int(self.code_len.get_value()), wait_minutes=int(self.wait.get_value()))
+            if old and lk and old["kind"] == lk["kind"]:
+                lk = old
+            if lk is None:
+                new.pop("lock", None)
+            else:
+                new["lock"] = lk
+        new["reminders"] = [r.strip() for r in self.reminders.get_text().split(";") if r.strip()]
+        return new

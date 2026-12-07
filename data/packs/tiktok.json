@@ -1,0 +1,15 @@
+{
+  "id": "tiktok",
+  "name": "TikTok: no For You",
+  "hosts": [
+    "tiktok.com"
+  ],
+  "description": "Hides the For You feed; opening it goes to your messages.",
+  "css": "[data-e2e='recommend-list-item-container'], #main-content-homepage_hot, div[class*='DivOneColumnContainer'] { display: none !important; }",
+  "redirects": [
+    {
+      "from": "^/(foryou)?/?$",
+      "to": "/messages"
+    }
+  ]
+}

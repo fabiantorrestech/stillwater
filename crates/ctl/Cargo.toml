@@ -1,0 +1,24 @@
+[package]
+name = "stillwater-ctl"
+description = "stillwaterctl: command-line control for Stillwater."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "stillwaterctl"
+path = "src/main.rs"
+
+[dependencies]
+stillwater-core.workspace = true
+stillwater-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+humantime.workspace = true
+jiff.workspace = true
+rpassword.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

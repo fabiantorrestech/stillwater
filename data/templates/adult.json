@@ -1,0 +1,11 @@
+{
+  "name": "Adult content",
+  "description": "A large adult-site list (≈77,000 domains), plus keywords.",
+  "targets": [
+    "preset:adult",
+    "kw:porn",
+    "kw:xxx",
+    "kw:nsfw"
+  ],
+  "focus": false
+}

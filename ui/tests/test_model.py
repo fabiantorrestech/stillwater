@@ -1,0 +1,106 @@
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from stillwater_ui import model  # noqa: E402
+
+NOW = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+
+
+class Targets(unittest.TestCase):
+    def test_split_and_join_round_trip(self):
+        text = "reddit.com\nkw:casino\npreset:social, yt:@MrBeast\nexe:steam\nsteam\n# note\n\nflatpak:com.discordapp.Discord"
+        t = model.split_targets(text)
+        self.assertEqual(t.web, ["reddit.com"])
+        self.assertEqual(t.keywords, ["casino"])
+        self.assertEqual(t.presets, ["social"])
+        self.assertEqual(t.channels, ["@MrBeast"])
+        self.assertEqual(t.apps, ["exe:steam", "steam", "flatpak:com.discordapp.Discord"])
+        item = model.new_item("x", t)
+        again = model.split_targets(model.join_targets(item))
+        self.assertEqual(again, t)
+
+    def test_focus_puts_sites_in_allow(self):
+        item = model.new_item("f", model.split_targets("docs.rs"), focus=True)
+        self.assertEqual(item["kind"], "focus")
+        self.assertEqual(item["web"]["allow"], ["docs.rs"])
+        self.assertEqual(item["web"]["block"], [])
+
+    def test_blocklist(self):
+        text = "# c\n0.0.0.0 ads.example.com\n127.0.0.1 localhost\nreddit.com\n*.tiktok.com.\n::1 ip6-localhost\n"
+        self.assertEqual(model.read_blocklist(text), ["ads.example.com", "reddit.com", "tiktok.com"])
+
+
+class Building(unittest.TestCase):
+    def test_quick_block_locks_until_end(self):
+        item = model.quick_block("q", model.split_targets("x.com"), 90, NOW)
+        self.assertEqual(item["ends_at"], "2026-12-07T11:30:00Z")
+        self.assertEqual(item["lock"]["kind"], {"type": "until", "at": "2026-12-07T11:30:00Z"})
+
+    def test_pomodoro(self):
+        item = model.pomodoro("p", model.split_targets("x.com"), 25, 5, 4, NOW)
+        self.assertEqual(item["ends_at"], "2026-12-07T11:55:00Z")
+        self.assertEqual(model.cycle_phase(item, NOW + timedelta(minutes=31)), "Round 2 of 4 — focus, 24m left")
+        self.assertEqual(model.cycle_phase(item, NOW + timedelta(minutes=26)), "Round 1 of 4 — break, 4m left")
+        with self.assertRaises(ValueError):
+            model.pomodoro("p", model.Targets(), 0, 5, 4, NOW)
+
+    def test_weekly_and_locks(self):
+        s = model.weekly(["mon", "tue", "wed", "thu", "fri"], ["09:00-17:00"])
+        self.assertEqual(s["sat"], [])
+        self.assertEqual(s["mon"], ["09:00-17:00"])
+        self.assertEqual(model.schedule_text({"schedule": s}), "Mon–Fri 09:00-17:00")
+        with self.assertRaises(ValueError):
+            model.weekly(["mon"], ["9-5"])
+        self.assertIsNone(model.lock_kind("none"))
+        self.assertEqual(model.lock_kind("cooldown", wait_minutes=10)["kind"]["wait_secs"], 600)
+        with self.assertRaises(ValueError):
+            model.lock_kind("until")
+
+
+class Display(unittest.TestCase):
+    def test_status_text(self):
+        self.assertEqual(model.status_text({"type": "blocking", "until": "2026-12-07T11:30:00.123456789Z"}, NOW), "Blocking — 1h 30m left")
+        self.assertEqual(model.status_text({"type": "scheduled", "starts_in_minutes": 5}, NOW), "Starts in 5m")
+        self.assertEqual(model.status_text({"type": "allowed", "remaining_secs": 600}, NOW), "Allowed — 10m left today")
+        self.assertEqual(model.status_text({"type": "disabled"}, NOW), "Off")
+
+    def test_lock_durations(self):
+        self.assertEqual(model.duration_minutes("10m"), 10)
+        self.assertEqual(model.duration_minutes("1d"), 1440)
+        self.assertEqual(model.duration_minutes("custom", 90, "minutes"), 90)
+        self.assertEqual(model.duration_minutes("custom", 1.5, "hours"), 90)
+        self.assertEqual(model.duration_minutes("custom", 3, "days"), 4320)
+        with self.assertRaises(ValueError):
+            model.duration_minutes("custom", 31, "days")
+        with self.assertRaises(ValueError):
+            model.duration_minutes("custom", 0, "minutes")
+        self.assertEqual(model.fmt_minutes(1440), "1d")
+        self.assertEqual(model.fmt_minutes(1500), "1d 1h")
+
+    def test_clock_styles(self):
+        t = datetime(2026, 12, 7, 13, 5)
+        self.assertEqual(model.fmt_time_of_day(t, False), "1:05 PM")
+        self.assertEqual(model.fmt_time_of_day(t, True), "13:05")
+        self.assertEqual(model.fmt_time_of_day(datetime(2026, 12, 7, 0, 30), False), "12:30 AM")
+        self.assertEqual(model.fmt_time_of_day(datetime(2026, 12, 7, 12, 0), False), "12:00 PM")
+
+    def test_summary_and_elapsed(self):
+        item = model.new_item("x", model.split_targets("reddit.com\nkw:casino\nexe:steam"))
+        self.assertEqual(model.summary(item), "reddit.com, “casino”, steam")
+        item["created_at"] = "2026-12-07T09:15:00Z"
+        self.assertEqual(model.elapsed_text(item, NOW), "Running for 45m")
+
+    def test_templates(self):
+        root = Path(__file__).resolve().parents[2] / "data" / "templates"
+        ts = model.load_templates(root)
+        self.assertTrue(ts, "templates missing")
+        for t in ts:
+            model.split_targets("\n".join(t["targets"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

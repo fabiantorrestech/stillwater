@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Stillwater
+GenericName=Focus blocker
+Comment=Block distracting websites and apps
+Exec=stillwater-ui
+Icon=stillwater
+Terminal=false
+Categories=Utility;
+Keywords=focus;block;distraction;pomodoro;
+StartupNotify=true

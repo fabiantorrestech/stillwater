@@ -1,0 +1,8 @@
+{
+  "name": "Shopping",
+  "description": "Online stores and deal sites.",
+  "targets": [
+    "preset:shopping"
+  ],
+  "focus": false
+}

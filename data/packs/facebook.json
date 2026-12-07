@@ -1,0 +1,15 @@
+{
+  "id": "facebook",
+  "name": "Facebook: no feed or Reels",
+  "hosts": [
+    "facebook.com"
+  ],
+  "description": "Hides the news feed, Reels and Watch. Groups, messages and events still work.",
+  "css": "div[role='feed'], div[aria-label='Reels'], a[href*='/reel/'], a[href='/watch/'], a[href^='/watch/'], div[aria-label='Stories'] { display: none !important; }",
+  "redirects": [
+    {
+      "from": "^/(reel|watch)(/|$)",
+      "to": "/messages/"
+    }
+  ]
+}

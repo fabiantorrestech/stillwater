@@ -1,0 +1,353 @@
+//! Block items, global settings and the persisted state document.
+
+use std::collections::BTreeSet;
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use crate::PolicyError;
+use crate::allowance::Allowance;
+use crate::apps::AppPattern;
+use crate::lock::Lock;
+use crate::schedule::Schedule;
+use crate::web::{MIN_KEYWORD_LEN, WebPattern};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ItemId(pub u64);
+
+/// Accept a number or a numeric string, because JSON object keys are
+/// always strings (`{"1": …}` in maps keyed by item id).
+impl<'de> Deserialize<'de> for ItemId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = ItemId;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an item id")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<ItemId, E> {
+                Ok(ItemId(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<ItemId, E> {
+                u64::try_from(v).map(ItemId).map_err(E::custom)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<ItemId, E> {
+                v.parse().map(ItemId).map_err(E::custom)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl std::fmt::Display for ItemId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// Block the listed sites and apps.
+    #[default]
+    Blocker,
+    /// Block every website except the allowed ones ("Monk mode").
+    Focus,
+}
+
+/// Website rules of an item.
+///
+/// For a `Blocker`, `block`, `keywords`, `presets` and `youtube_channels`
+/// block, and `allow` carves out exceptions. For a `Focus` item only `allow`
+/// is used: everything else on the web is blocked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRules {
+    #[serde(default)]
+    pub block: BTreeSet<WebPattern>,
+    #[serde(default)]
+    pub allow: BTreeSet<WebPattern>,
+    #[serde(default)]
+    pub keywords: BTreeSet<String>,
+    /// Named lists shipped with Stillwater, e.g. `social`, `adult`.
+    #[serde(default)]
+    pub presets: BTreeSet<String>,
+    /// YouTube channel handles (`@name`) or ids (`UC…`), enforced by the extension.
+    #[serde(default)]
+    pub youtube_channels: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockItem {
+    pub id: ItemId,
+    pub name: String,
+    #[serde(default)]
+    pub kind: ItemKind,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub web: WebRules,
+    #[serde(default)]
+    pub apps: BTreeSet<AppPattern>,
+    #[serde(default)]
+    pub schedule: Schedule,
+    #[serde(default)]
+    pub allowance: Allowance,
+    /// The item stops by itself at this time (quick blocks, focus sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Lock>,
+    /// Shown on the block page ("Instead, try…").
+    #[serde(default)]
+    pub reminders: Vec<String>,
+    /// When the item was created (set by the daemon; stopwatch display).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Timestamp>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl BlockItem {
+    pub fn new(id: ItemId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            kind: ItemKind::Blocker,
+            enabled: true,
+            web: WebRules::default(),
+            apps: BTreeSet::new(),
+            schedule: Schedule::Always,
+            allowance: Allowance::None,
+            ends_at: None,
+            paused_until: None,
+            lock: None,
+            reminders: Vec::new(),
+            created_at: None,
+        }
+    }
+
+    /// Finished items (past `ends_at`) no longer enforce anything and may be
+    /// changed or deleted freely.
+    pub fn is_finished(&self, now: Timestamp) -> bool {
+        self.ends_at.is_some_and(|e| now >= e)
+    }
+
+    /// Whether a lock currently prevents loosening this item.
+    pub fn is_locked(&self, now: Timestamp) -> bool {
+        !self.is_finished(now) && self.lock.as_ref().is_some_and(|l| !l.is_open(now))
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.name.trim().is_empty() || self.name.len() > 200 {
+            return Err(PolicyError::Item("name must be 1–200 characters".into()));
+        }
+        if let Some(k) = self
+            .web
+            .keywords
+            .iter()
+            .find(|k| k.trim().chars().count() < MIN_KEYWORD_LEN)
+        {
+            return Err(PolicyError::Item(format!(
+                "keyword {k:?} is shorter than {MIN_KEYWORD_LEN} characters"
+            )));
+        }
+        if let Allowance::Rotate {
+            allowed_minutes,
+            blocked_minutes,
+        } = self.allowance
+            && (allowed_minutes == 0
+                || blocked_minutes == 0
+                || allowed_minutes + blocked_minutes > 24 * 60)
+        {
+            return Err(PolicyError::Item(
+                "rotating allowance needs 1–1440 minutes in total".into(),
+            ));
+        }
+        if self.reminders.len() > 50 || self.reminders.iter().any(|r| r.len() > 500) {
+            return Err(PolicyError::Item("too many or too long reminders".into()));
+        }
+        Ok(())
+    }
+}
+
+/// How private / incognito windows are handled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateWindows {
+    /// Disabled by browser policy.
+    Disabled,
+    /// Allowed only with the extension running in them (the default).
+    #[default]
+    WithExtension,
+}
+
+/// Global settings. Loosening any of them needs the protection lock open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Guards loosening of these settings and uninstalling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_lock: Option<Lock>,
+    /// The friend password opens every lock, not only friend locks.
+    #[serde(default)]
+    pub friend_is_master: bool,
+    /// Close browsers whose Stillwater extension is missing or disabled.
+    #[serde(default)]
+    pub extension_enforcement: bool,
+    #[serde(default)]
+    pub private_windows: PrivateWindows,
+    /// Block `file://` pages while any blocker is active.
+    #[serde(default)]
+    pub block_file_urls: bool,
+    /// Force SafeSearch and YouTube restricted mode.
+    #[serde(default)]
+    pub safe_search: bool,
+    /// Family-safe DNS (Cloudflare for Families).
+    #[serde(default)]
+    pub family_dns: bool,
+    /// Minutes of warning before a scheduled block starts (0 = none).
+    #[serde(default = "five")]
+    pub warn_before_block_minutes: u32,
+    /// Doom-scroll packs that are on (ids from `data/packs`).
+    #[serde(default)]
+    pub packs: BTreeSet<String>,
+    #[serde(default)]
+    pub image_filter: ImageFilter,
+    /// Show times as 13:30 instead of 1:30 PM. Display only (never
+    /// tightens or loosens anything).
+    #[serde(default)]
+    pub clock_24h: bool,
+}
+
+impl Settings {
+    /// `strftime` pattern for a time of day in the chosen style.
+    pub fn time_pattern(&self) -> &'static str {
+        time_pattern(self.clock_24h)
+    }
+}
+
+pub fn time_pattern(clock_24h: bool) -> &'static str {
+    if clock_24h { "%H:%M" } else { "%-I:%M %p" }
+}
+
+/// Where images are classified.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionBackend {
+    /// On this computer (CPU).
+    #[default]
+    Local,
+    /// OpenAI's moderation endpoint (free with an OpenAI key).
+    OpenaiModeration,
+    Anthropic,
+    Openai,
+    Gemini,
+    Openrouter,
+}
+
+/// The AI image blur filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageFilter {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: VisionBackend,
+    /// Model name for chat backends (empty = the backend's default).
+    #[serde(default)]
+    pub model: String,
+    /// Blur when the unsafe score is at least this many percent.
+    #[serde(default = "seventy")]
+    pub threshold: u8,
+    /// Do not classify on battery (images are shown).
+    #[serde(default = "yes")]
+    pub pause_on_battery: bool,
+    /// Most cloud requests per day; 0 = no limit.
+    #[serde(default = "two_thousand")]
+    pub daily_cloud_limit: u32,
+}
+
+fn seventy() -> u8 {
+    70
+}
+fn two_thousand() -> u32 {
+    2000
+}
+
+impl Default for ImageFilter {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: VisionBackend::Local,
+            model: String::new(),
+            threshold: 70,
+            pause_on_battery: true,
+            daily_cloud_limit: 2000,
+        }
+    }
+}
+
+fn five() -> u32 {
+    5
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            protection_lock: None,
+            friend_is_master: false,
+            extension_enforcement: false,
+            private_windows: PrivateWindows::WithExtension,
+            block_file_urls: false,
+            safe_search: false,
+            family_dns: false,
+            warn_before_block_minutes: 5,
+            packs: BTreeSet::new(),
+            image_filter: ImageFilter::default(),
+            clock_24h: false,
+        }
+    }
+}
+
+/// The persisted policy document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub version: u32,
+    pub next_id: u64,
+    #[serde(default)]
+    pub items: Vec<BlockItem>,
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+pub const STATE_VERSION: u32 = 1;
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            version: STATE_VERSION,
+            next_id: 1,
+            items: Vec::new(),
+            settings: Settings::default(),
+        }
+    }
+}
+
+impl State {
+    pub fn alloc_id(&mut self) -> ItemId {
+        let id = ItemId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    pub fn item(&self, id: ItemId) -> Option<&BlockItem> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    pub fn item_mut(&mut self, id: ItemId) -> Option<&mut BlockItem> {
+        self.items.iter_mut().find(|i| i.id == id)
+    }
+}

@@ -1,0 +1,361 @@
+"""Pure helpers: turning form input into protocol objects and protocol
+objects into text. No GTK here, so it is unit-tested directly."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+APP_PREFIXES = ("exe:", "app:", "flatpak:", "class:", "title:")
+
+
+# ------------------------------------------------------------------ targets
+
+
+@dataclass
+class Targets:
+    """Lines from the editor sorted into the item's fields."""
+
+    web: list[str] = field(default_factory=list)
+    apps: list[str] = field(default_factory=list)
+    keywords: list[str] = field(default_factory=list)
+    presets: list[str] = field(default_factory=list)
+    channels: list[str] = field(default_factory=list)
+
+
+def split_targets(text: str) -> Targets:
+    """One target per line (or comma-separated). Same prefixes as the CLI:
+    kw:, preset:, yt:, exe:/flatpak:/class:/title:/steam; anything else is a
+    website pattern. The daemon validates each one."""
+    t = Targets()
+    for raw in re.split(r"[\n,]", text):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        low = s.lower()
+        if low.startswith("kw:"):
+            t.keywords.append(s[3:].strip())
+        elif low.startswith("preset:"):
+            t.presets.append(s[7:].strip())
+        elif low.startswith("yt:"):
+            t.channels.append(s[3:].strip())
+        elif low == "steam" or low.startswith(APP_PREFIXES):
+            t.apps.append(s)
+        else:
+            t.web.append(s)
+    return t
+
+
+def join_targets(item: dict[str, Any], allowlist: bool = False) -> str:
+    """The inverse of :func:`split_targets`, for editing an item."""
+    w = item.get("web", {})
+    if allowlist:
+        return "\n".join(w.get("allow", []))
+    lines = list(w.get("block", []))
+    lines += [f"kw:{k}" for k in w.get("keywords", [])]
+    lines += [f"preset:{p}" for p in w.get("presets", [])]
+    lines += [f"yt:{c}" for c in w.get("youtube_channels", [])]
+    lines += list(item.get("apps", []))
+    return "\n".join(lines)
+
+
+def read_blocklist(text: str) -> list[str]:
+    """Domains from a plain or hosts-format list (comments, IPs and
+    localhost names skipped). Mirrors ``stillwaterctl import``."""
+    out: set[str] = set()
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        words = line.split()
+        if not words:
+            continue
+        cands = words[1:] if _is_ip(words[0]) else words[:1]
+        for d in cands:
+            d = d.removeprefix("*.").rstrip(".").lower()
+            if "." in d and not d.startswith("localhost") and "/" not in d and not _is_ip(d):
+                out.add(d)
+    return sorted(out)
+
+
+def _is_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s)
+    except ValueError:
+        return False
+    return True
+
+
+# ------------------------------------------------------------------ schedules and locks
+
+
+def weekly(days: list[str], ranges: list[str]) -> dict[str, Any]:
+    """A weekly schedule: the same time ranges on each chosen day."""
+    for r in ranges:
+        if not re.fullmatch(r"\d\d:\d\d-\d\d:\d\d", r):
+            raise ValueError(f"time ranges look like 09:00-17:00, not {r!r}")
+    return {"type": "weekly", **{d: (list(ranges) if d in days else []) for d in DAYS}}
+
+
+def iso(t: datetime) -> str:
+    return t.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_time(s: str) -> datetime:
+    # Python < 3.11 cannot parse "Z" and >6 fractional digits.
+    s = s.replace("Z", "+00:00")
+    s = re.sub(r"\.(\d{6})\d+", r".\1", s)
+    return datetime.fromisoformat(s)
+
+
+def lock_kind(kind: str, *, length: int = 32, wait_minutes: int = 30, relock_minutes: int = 60, until: datetime | None = None) -> dict[str, Any] | None:
+    if kind == "none":
+        return None
+    if kind == "code":
+        return {"kind": {"type": "code", "length": length}}
+    if kind == "cooldown":
+        return {"kind": {"type": "cooldown", "wait_secs": wait_minutes * 60, "relock_secs": relock_minutes * 60}}
+    if kind == "until":
+        if until is None:
+            raise ValueError("a lock-until needs an end time")
+        return {"kind": {"type": "until", "at": iso(until)}}
+    if kind == "friend":
+        return {"kind": {"type": "friend"}}
+    raise ValueError(f"unknown lock {kind!r}")
+
+
+def new_item(name: str, targets: Targets, *, focus: bool = False, allow: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "id": 0,
+        "name": name,
+        "kind": "focus" if focus else "blocker",
+        "enabled": True,
+        "web": {
+            "block": [] if focus else targets.web,
+            "allow": (targets.web if focus else (allow or [])),
+            "keywords": targets.keywords,
+            "presets": targets.presets,
+            "youtube_channels": targets.channels,
+        },
+        "apps": targets.apps,
+        "schedule": {"type": "always"},
+        "allowance": {"type": "none"},
+        "reminders": [],
+    }
+
+
+def quick_block(name: str, targets: Targets, minutes: int, now: datetime, *, focus: bool = False, locked: bool = True) -> dict[str, Any]:
+    item = new_item(name, targets, focus=focus)
+    end = now + timedelta(minutes=minutes)
+    item["ends_at"] = iso(end)
+    if locked:
+        item["lock"] = lock_kind("until", until=end)
+    return item
+
+
+def pomodoro(name: str, targets: Targets, work: int, brk: int, rounds: int, now: datetime, *, locked: bool = True) -> dict[str, Any]:
+    if not (1 <= work <= 600 and 0 <= brk <= 600 and 1 <= rounds <= 48):
+        raise ValueError("work 1–600 min, break 0–600 min, 1–48 rounds")
+    item = new_item(name, targets)
+    end = now + timedelta(minutes=(work + brk) * rounds - brk)
+    item["schedule"] = {"type": "cycle", "start": iso(now), "work_minutes": work, "break_minutes": brk, "rounds": rounds}
+    item["ends_at"] = iso(end)
+    if locked:
+        item["lock"] = lock_kind("until", until=end)
+    return item
+
+
+# ------------------------------------------------------------------ display
+
+
+# Ready-made lock lengths: (id, label, minutes).
+LOCK_DURATIONS: list[tuple[str, str, int]] = [
+    ("10m", "10 minutes", 10),
+    ("30m", "30 minutes", 30),
+    ("1h", "1 hour", 60),
+    ("2h", "2 hours", 120),
+    ("4h", "4 hours", 240),
+    ("8h", "8 hours", 480),
+    ("12h", "12 hours", 720),
+    ("1d", "1 day", 1440),
+]
+UNIT_MINUTES = {"minutes": 1, "hours": 60, "days": 1440}
+# Longest custom lock: 30 days.
+MAX_LOCK_MINUTES = 30 * 1440
+
+
+def duration_minutes(choice: str, amount: float = 0, unit: str = "hours") -> int:
+    """Minutes for a preset id, or for "custom" with an amount and unit."""
+    for cid, _label, minutes in LOCK_DURATIONS:
+        if cid == choice:
+            return minutes
+    if choice != "custom":
+        raise ValueError(f"unknown duration {choice!r}")
+    if unit not in UNIT_MINUTES:
+        raise ValueError(f"unknown unit {unit!r}")
+    minutes = round(amount * UNIT_MINUTES[unit])
+    if not 1 <= minutes <= MAX_LOCK_MINUTES:
+        raise ValueError("a lock must last between 1 minute and 30 days")
+    return minutes
+
+
+def fmt_minutes(m: int) -> str:
+    if m < 60:
+        return f"{m}m"
+    if m >= 1440 and m % 60 == 0:
+        d, h = divmod(m // 60, 24)
+        return f"{d}d" if h == 0 else f"{d}d {h}h"
+    return f"{m // 60}h" if m % 60 == 0 else f"{m // 60}h {m % 60:02d}m"
+
+
+# Display style, set from the daemon's settings (12-hour by default).
+CLOCK_24H = False
+
+
+def fmt_time_of_day(t: datetime, clock_24h: bool | None = None) -> str:
+    h24 = CLOCK_24H if clock_24h is None else clock_24h
+    if h24:
+        return t.strftime("%H:%M")
+    return f"{t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
+
+
+def fmt_clock(t: datetime, now: datetime, clock_24h: bool | None = None) -> str:
+    local = t.astimezone()
+    tod = fmt_time_of_day(local, clock_24h)
+    return tod if local.date() == now.astimezone().date() else f"{local.strftime('%a %d %b')} {tod}"
+
+
+def status_text(status: dict[str, Any], now: datetime) -> str:
+    kind = status.get("type")
+    if kind == "disabled":
+        return "Off"
+    if kind == "finished":
+        return "Finished"
+    if kind == "paused":
+        return f"Paused until {fmt_clock(parse_time(status['until']), now)}"
+    if kind == "scheduled":
+        m = status.get("starts_in_minutes")
+        return f"Starts in {fmt_minutes(m)}" if m is not None else "Not scheduled"
+    if kind == "allowed":
+        return f"Allowed — {fmt_minutes(int(status['remaining_secs']) // 60)} left today"
+    if kind == "blocking":
+        until = status.get("until")
+        if until:
+            left = parse_time(until) - now
+            return f"Blocking — {fmt_minutes(max(0, int(left.total_seconds() // 60)))} left"
+        return "Blocking"
+    return str(kind)
+
+
+def is_active(status: dict[str, Any]) -> bool:
+    return status.get("type") in ("blocking", "allowed")
+
+
+def summary(item: dict[str, Any]) -> str:
+    w = item.get("web", {})
+    parts: list[str] = []
+    if item.get("kind") == "focus":
+        allow = w.get("allow", [])
+        parts.append("Every website except " + (", ".join(allow) if allow else "none"))
+    else:
+        parts += w.get("block", [])
+    parts += [f"preset {p}" for p in w.get("presets", [])]
+    parts += [f"“{k}”" for k in w.get("keywords", [])]
+    parts += [f"YouTube {c}" for c in w.get("youtube_channels", [])]
+    parts += [a.split(":", 1)[-1] for a in item.get("apps", [])]
+    text = ", ".join(parts) or "nothing yet"
+    return text if len(text) <= 120 else text[:117] + "…"
+
+
+def schedule_text(item: dict[str, Any]) -> str:
+    s = item.get("schedule", {"type": "always"})
+    a = item.get("allowance", {"type": "none"})
+    out = []
+    if s["type"] == "weekly":
+        days = [d for d in DAYS if s.get(d)]
+        if days:
+            ranges = sorted({r for d in days for r in s[d]})
+            out.append(f"{_day_span(days)} {', '.join(ranges)}")
+    elif s["type"] == "cycle":
+        out.append(f"Pomodoro {s['work_minutes']}/{s['break_minutes']} × {s['rounds']}")
+    if a["type"] == "daily":
+        out.append(f"{a['minutes']} min a day")
+    elif a["type"] == "rotate":
+        out.append(f"{a['allowed_minutes']} on / {a['blocked_minutes']} off")
+    return " · ".join(out)
+
+
+def _day_span(days: list[str]) -> str:
+    idx = [DAYS.index(d) for d in days]
+    if idx == list(range(idx[0], idx[-1] + 1)) and len(idx) > 2:
+        return f"{days[0].title()}–{days[-1].title()}"
+    return " ".join(d.title() for d in days)
+
+
+def lock_text(lock: dict[str, Any] | None) -> str:
+    if not lock:
+        return "No lock"
+    k = lock["kind"]
+    t = k["type"]
+    if t == "code":
+        return f"Random code ({k['length']} characters)"
+    if t == "cooldown":
+        return f"Cooldown ({fmt_minutes(k['wait_secs'] // 60)} wait)"
+    if t == "until":
+        return f"Locked until {fmt_clock(parse_time(k['at']), datetime.now(timezone.utc))}"
+    if t == "friend":
+        return "Friend password"
+    return t
+
+
+def cycle_phase(item: dict[str, Any], now: datetime) -> str | None:
+    """'Round 2 of 4 — work, 12m left' for Pomodoro items."""
+    s = item.get("schedule", {})
+    if s.get("type") != "cycle":
+        return None
+    start = parse_time(s["start"])
+    work, brk, rounds = s["work_minutes"] * 60, s["break_minutes"] * 60, s["rounds"]
+    off = int((now - start).total_seconds())
+    period = work + brk
+    if off < 0 or period == 0 or off // period >= rounds:
+        return None
+    into = off % period
+    r = off // period + 1
+    if into < work:
+        return f"Round {r} of {rounds} — focus, {fmt_minutes((work - into + 59) // 60)} left"
+    return f"Round {r} of {rounds} — break, {fmt_minutes((period - into + 59) // 60)} left"
+
+
+def elapsed_text(item: dict[str, Any], now: datetime) -> str | None:
+    """Stopwatch: how long an open-ended item has been running."""
+    if item.get("ends_at") or not item.get("created_at"):
+        return None
+    secs = int((now - parse_time(item["created_at"])).total_seconds())
+    return f"Running for {fmt_minutes(max(0, secs) // 60)}"
+
+
+ERROR_HINTS = {
+    "locked": "This would loosen a locked block. Open its lock first.",
+    "wrong_proof": "That was not right.",
+    "rate_limited": "Too many wrong attempts. Try again later.",
+    "not_running": "Stillwater's service is not running. Run: sudo systemctl start stillwaterd",
+}
+
+
+# ------------------------------------------------------------------ templates
+
+
+def load_templates(directory: Path) -> list[dict[str, Any]]:
+    out = []
+    for p in sorted(directory.glob("*.json")):
+        try:
+            t = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(t, dict) and "name" in t and "targets" in t:
+            out.append(t)
+    return out

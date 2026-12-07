@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/proto", "crates/sys", "crates/daemon", "crates/ctl", "crates/watch", "crates/vision"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+
+[workspace.dependencies]
+stillwater-core = { path = "crates/core" }
+stillwater-proto = { path = "crates/proto" }
+stillwater-sys = { path = "crates/sys" }
+anyhow = "1"
+argon2 = "0.5"
+clap = { version = "4", features = ["derive"] }
+humantime = "2"
+jiff = { version = "0.2", features = ["serde"] }
+libc = "0.2"
+nix = { version = "0.30", features = ["signal", "process", "user", "fs", "time"] }
+proptest = "1"
+rand = "0.9"
+regex = "1"
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "sync", "signal"] }
+tracing = "0.1"
+tracing-journald = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+similar_names = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+# Settings structs are honestly made of flags; one-letter names are fine in
+# short closures and tests.
+struct_excessive_bools = "allow"
+many_single_char_names = "allow"
+# WebPattern keeps a compiled regex next to its text; ordering uses the text.
+mutable_key_type = "allow"
+large_enum_variant = "allow"
+match_same_arms = "allow"
+cast_possible_wrap = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

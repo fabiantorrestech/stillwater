@@ -1,0 +1,1123 @@
+//! stillwaterctl — command-line control for Stillwater.
+
+use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use jiff::{SignedDuration, Timestamp};
+use stillwater_core::allowance::Allowance;
+use stillwater_core::apps::AppPattern;
+use stillwater_core::engine::ItemStatus;
+use stillwater_core::item::{BlockItem, ItemId, ItemKind};
+use stillwater_core::lock::{Lock, LockKind, LockNeeds};
+use stillwater_core::schedule::{Schedule, TimeRange, WeekSchedule};
+use stillwater_core::web::WebPattern;
+use stillwater_proto::{
+    CTL_SOCKET, ItemView, LockTarget, Proof, Reply, Request, Response, UnlockInfo,
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "stillwaterctl", version, about = "Control Stillwater, the focus blocker", long_about = TARGETS_HELP)]
+struct Cli {
+    /// Control socket path.
+    #[arg(long, global = true, default_value = CTL_SOCKET)]
+    socket: PathBuf,
+    /// Print raw JSON replies.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+const TARGETS_HELP: &str = "Targets are websites (reddit.com, youtube.com/shorts, *.example.com, re:<regex>), \
+apps (exe:NAME, flatpak:APP.ID, class:WMCLASS, title:TEXT, steam), keywords (kw:WORD), \
+presets (preset:social) or YouTube channels (yt:@handle).";
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Show every item and whether it is blocking.
+    Status,
+    /// Show one item in full.
+    Show {
+        id: u64,
+    },
+    /// Block targets now, optionally for a limited time.
+    Block {
+        /// Websites, apps, keywords or presets (see --help).
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// How long, e.g. 45m, 2h, 1d. Without it the block stays until removed.
+        #[arg(long = "for")]
+        duration: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        /// none | until | code[:LEN] | cooldown:DURATION | friend. Timed blocks default to `until`.
+        #[arg(long)]
+        lock: Option<String>,
+        /// Allow these minutes per day before blocking.
+        #[arg(long, conflicts_with = "rotate")]
+        daily: Option<u32>,
+        /// Rotate ALLOWED/BLOCKED minutes, e.g. 50/10.
+        #[arg(long)]
+        rotate: Option<String>,
+        /// Only on these days and times, e.g. "mon-fri 09:00-17:00".
+        #[arg(long)]
+        schedule: Option<String>,
+        /// "Monk mode": block every website except the targets.
+        #[arg(long)]
+        focus: bool,
+        /// Pomodoro: WORK/BREAK minutes x ROUNDS, e.g. 25/5x4. Blocked
+        /// while working, free during breaks.
+        #[arg(long, conflicts_with_all = ["schedule", "duration", "daily", "rotate"])]
+        pomodoro: Option<String>,
+    },
+    /// Add every domain in a file (one per line, or hosts-file format) to an item.
+    Import {
+        id: u64,
+        file: std::path::PathBuf,
+    },
+    /// Add targets to an item (always allowed).
+    Add {
+        id: u64,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Remove targets from an item (needs its lock open).
+    Remove {
+        id: u64,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Add exceptions to a blocker (needs its lock open).
+    Allow {
+        id: u64,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    Enable {
+        id: u64,
+    },
+    Disable {
+        id: u64,
+    },
+    Delete {
+        id: u64,
+    },
+    /// Pause an item, e.g. `pause 3 10m` (needs its lock open).
+    Pause {
+        id: u64,
+        duration: String,
+    },
+    /// Add or strengthen a lock on an item.
+    Lock {
+        id: u64,
+        spec: String,
+    },
+    /// Open an item's lock (or `protection`).
+    Unlock {
+        target: String,
+    },
+    /// Close an item's lock (or `protection`) again.
+    Relock {
+        target: String,
+    },
+    /// Friend password management.
+    #[command(subcommand)]
+    Friend(FriendCmd),
+    /// Disable every item (needs every lock open, or the friend master key).
+    EmergencyStop {
+        #[arg(long)]
+        friend: bool,
+    },
+    /// Show or change global settings.
+    #[command(subcommand)]
+    Settings(SettingsCmd),
+    /// Exit 0 if uninstalling is allowed now.
+    CanUninstall,
+    /// Nuclear mode: no admin rights (sudo, su, password prompts) for a while.
+    #[command(subcommand)]
+    Nuclear(NuclearCmd),
+    /// The AI image blur filter.
+    ImageFilter {
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+        /// local | openai-moderation | anthropic | openai | gemini | openrouter
+        #[arg(long)]
+        backend: Option<String>,
+        /// Model for chat backends (default depends on the backend).
+        #[arg(long)]
+        model: Option<String>,
+        /// Blur at or above this unsafe score, 1-100.
+        #[arg(long)]
+        threshold: Option<u8>,
+        /// Classify on battery too (default: paused on battery).
+        #[arg(long)]
+        on_battery: Option<bool>,
+        /// Most cloud requests a day (0 = no limit).
+        #[arg(long)]
+        daily_limit: Option<u32>,
+        /// Ask for the API key and store it (root-only).
+        #[arg(long)]
+        set_key: bool,
+        #[arg(long)]
+        clear_key: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NuclearCmd {
+    /// Start, e.g. `nuclear start 2h`. The first time is a 5-minute trial.
+    Start {
+        duration: String,
+        /// Also remove GRUB's recovery-mode entries.
+        #[arg(long)]
+        harden_boot: bool,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    Status,
+    /// End early with the friend password.
+    Release,
+}
+
+#[derive(Debug, Subcommand)]
+enum FriendCmd {
+    /// Set a password you choose (at least 17 characters).
+    Set,
+    /// Generate a random password of 32, 64 or 128 characters, shown once.
+    Generate {
+        #[arg(long, default_value_t = 32)]
+        length: u16,
+    },
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum SettingsCmd {
+    Show,
+    /// Set one setting, e.g. `set safe_search true`.
+    Set {
+        key: String,
+        value: String,
+    },
+    /// Lock the settings and uninstalling: none | until | code[:LEN] | cooldown:DURATION | friend.
+    Protect {
+        spec: String,
+    },
+}
+
+struct Client {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    json: bool,
+}
+
+impl Client {
+    fn connect(path: &PathBuf, json: bool) -> Result<Self> {
+        let s = UnixStream::connect(path).with_context(|| format!("cannot reach stillwaterd at {} — is it installed and running? (systemctl status stillwaterd)", path.display()))?;
+        s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        Ok(Self {
+            reader: BufReader::new(s.try_clone()?),
+            writer: s,
+            json,
+        })
+    }
+
+    fn call(&mut self, req: &Request) -> Result<Reply> {
+        let mut line = serde_json::to_vec(req)?;
+        line.push(b'\n');
+        self.writer.write_all(&line)?;
+        let mut buf = String::new();
+        self.reader.read_line(&mut buf)?;
+        if self.json {
+            println!("{}", buf.trim_end());
+        }
+        match serde_json::from_str::<Response>(&buf).context("bad reply from daemon")? {
+            Response::Ok { reply } => Ok(reply),
+            Response::Error { code, message } => bail!("{message} ({code:?})"),
+        }
+    }
+
+    fn item(&mut self, id: u64) -> Result<ItemView> {
+        match self.call(&Request::GetItem { id: ItemId(id) })? {
+            Reply::Item(v) => Ok(v),
+            r => bail!("unexpected reply {r:?}"),
+        }
+    }
+}
+
+enum Target {
+    Web(WebPattern),
+    App(AppPattern),
+    Keyword(String),
+    Preset(String),
+    Channel(String),
+}
+
+fn parse_target(t: &str) -> Result<Target> {
+    let lower = t.to_ascii_lowercase();
+    if let Some(k) = t.strip_prefix("kw:") {
+        return Ok(Target::Keyword(k.trim().to_owned()));
+    }
+    if let Some(p) = t.strip_prefix("preset:") {
+        return Ok(Target::Preset(p.trim().to_owned()));
+    }
+    if let Some(c) = t.strip_prefix("yt:") {
+        return Ok(Target::Channel(c.trim().to_owned()));
+    }
+    if lower == "steam"
+        || ["exe:", "app:", "flatpak:", "class:", "title:"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+    {
+        return Ok(Target::App(AppPattern::parse(t)?));
+    }
+    Ok(Target::Web(WebPattern::parse(t)?))
+}
+
+fn apply_targets(
+    item: &mut BlockItem,
+    targets: &[String],
+    add: bool,
+    allowlist: bool,
+) -> Result<()> {
+    for t in targets {
+        let tgt = parse_target(t)?;
+        let w = &mut item.web;
+        let changed = match (tgt, allowlist) {
+            (Target::Web(p), true) => {
+                if add {
+                    w.allow.insert(p)
+                } else {
+                    w.allow.remove(&p)
+                }
+            }
+            (Target::Web(p), false) => {
+                if add {
+                    w.block.insert(p)
+                } else {
+                    w.block.remove(&p)
+                }
+            }
+            (Target::App(a), false) => {
+                if add {
+                    item.apps.insert(a)
+                } else {
+                    item.apps.remove(&a)
+                }
+            }
+            (Target::Keyword(k), false) => {
+                if add {
+                    w.keywords.insert(k)
+                } else {
+                    w.keywords.remove(&k)
+                }
+            }
+            (Target::Preset(p), false) => {
+                if add {
+                    w.presets.insert(p)
+                } else {
+                    w.presets.remove(&p)
+                }
+            }
+            (Target::Channel(c), false) => {
+                if add {
+                    w.youtube_channels.insert(c)
+                } else {
+                    w.youtube_channels.remove(&c)
+                }
+            }
+            (_, true) => bail!("only websites can be allowed: {t}"),
+        };
+        if !changed {
+            eprintln!(
+                "note: {t} was {}",
+                if add { "already there" } else { "not there" }
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_pomodoro(s: &str) -> Result<stillwater_core::schedule::Cycle> {
+    let bad = || anyhow!("--pomodoro wants WORK/BREAK or WORK/BREAKxROUNDS minutes, e.g. 25/5x4");
+    let (wb, rounds) = s.split_once('x').map_or((s, "4"), |(a, b)| (a, b));
+    let (w, b) = wb.split_once('/').ok_or_else(bad)?;
+    let c = stillwater_core::schedule::Cycle {
+        start: Timestamp::now(),
+        work_minutes: w.trim().parse().map_err(|_| bad())?,
+        break_minutes: b.trim().parse().map_err(|_| bad())?,
+        rounds: rounds.trim().parse().map_err(|_| bad())?,
+    };
+    if c.work_minutes == 0
+        || c.rounds == 0
+        || c.rounds > 48
+        || c.work_minutes > 600
+        || c.break_minutes > 600
+    {
+        bail!("pomodoro: work 1-600 min, break 0-600 min, 1-48 rounds");
+    }
+    Ok(c)
+}
+
+/// Domains from a blocklist: plain lines or hosts-file lines; comments,
+/// IPs and localhost names are skipped.
+fn read_blocklist(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else { continue };
+        let is_ip = first.parse::<std::net::IpAddr>().is_ok();
+        let candidates: Vec<&str> = if is_ip { words.collect() } else { vec![first] };
+        for d in candidates {
+            let d = d
+                .trim_start_matches("*.")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if d.contains('.')
+                && !d.starts_with("localhost")
+                && d != "0.0.0.0"
+                && !d.contains('/')
+                && d.parse::<std::net::IpAddr>().is_err()
+            {
+                out.push(d);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn parse_duration(s: &str) -> Result<SignedDuration> {
+    let d = humantime::parse_duration(s)
+        .with_context(|| format!("not a duration: {s} (try 45m, 2h, 1d)"))?;
+    SignedDuration::try_from(d).map_err(|e| anyhow!("{e}"))
+}
+
+fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
+    let (kind, arg) = spec
+        .split_once(':')
+        .map_or((spec, None), |(k, a)| (k, Some(a)));
+    let kind = match kind {
+        "none" => return Ok(None),
+        "until" => {
+            let at = match arg {
+                Some(a) => Timestamp::now().checked_add(parse_duration(a)?)?,
+                None => ends_at
+                    .ok_or_else(|| anyhow!("`until` needs a time: use --for, or until:DURATION"))?,
+            };
+            LockKind::Until { at }
+        }
+        "code" => LockKind::Code {
+            length: arg.map(str::parse).transpose()?.unwrap_or(32),
+        },
+        "cooldown" => {
+            let d = parse_duration(
+                arg.ok_or_else(|| anyhow!("cooldown needs a duration, e.g. cooldown:30m"))?,
+            )?;
+            LockKind::Cooldown {
+                wait_secs: d.as_secs().max(1) as u64,
+                relock_secs: 3600,
+            }
+        }
+        "friend" => LockKind::Friend,
+        other => bail!(
+            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION or friend"
+        ),
+    };
+    Ok(Some(Lock::new(kind)?))
+}
+
+fn parse_days(s: &str) -> Result<Vec<usize>> {
+    const NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let idx = |n: &str| {
+        NAMES
+            .iter()
+            .position(|d| n.to_ascii_lowercase().starts_with(d))
+            .ok_or_else(|| anyhow!("unknown day {n:?}"))
+    };
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        match part {
+            "daily" | "every" => out.extend(0..7),
+            "weekdays" => out.extend(0..5),
+            "weekends" => out.extend(5..7),
+            p => match p.split_once('-') {
+                Some((a, b)) => {
+                    let (a, b) = (idx(a)?, idx(b)?);
+                    let mut d = a;
+                    loop {
+                        out.push(d);
+                        if d == b {
+                            break;
+                        }
+                        d = (d + 1) % 7;
+                    }
+                }
+                None => out.push(idx(p)?),
+            },
+        }
+    }
+    Ok(out)
+}
+
+/// "mon-fri 09:00-17:00,19:00-22:00" or "weekends" or "09:00-17:00".
+fn parse_schedule(s: &str) -> Result<Schedule> {
+    let mut days = (0..7).collect::<Vec<_>>();
+    let mut ranges = vec![TimeRange::WHOLE_DAY];
+    for word in s.split_whitespace() {
+        if word.contains(':') {
+            ranges = word.split(',').map(str::parse).collect::<Result<_, _>>()?;
+        } else {
+            days = parse_days(word)?;
+        }
+    }
+    Ok(Schedule::Weekly(WeekSchedule::on_days(&days, &ranges)))
+}
+
+/// 24-hour clock, from the daemon's settings (12-hour until known).
+static CLOCK_24H: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Private windows are allowed (with the extension running in them).
+static PRIVATE_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn fmt_time(t: Timestamp) -> String {
+    let z = t.to_zoned(jiff::tz::TimeZone::system());
+    let today = jiff::Zoned::now().date();
+    let time =
+        stillwater_core::item::time_pattern(CLOCK_24H.load(std::sync::atomic::Ordering::Relaxed));
+    if z.date() == today {
+        z.strftime(time).to_string()
+    } else {
+        z.strftime(&format!("%a %d %b {time}")).to_string()
+    }
+}
+
+fn fmt_status(s: &ItemStatus) -> String {
+    match s {
+        ItemStatus::Disabled => "off".into(),
+        ItemStatus::Finished => "finished".into(),
+        ItemStatus::Paused { until } => format!("paused until {}", fmt_time(*until)),
+        ItemStatus::Scheduled {
+            starts_in_minutes: Some(m),
+        } => format!("starts in {}", fmt_minutes(*m)),
+        ItemStatus::Scheduled {
+            starts_in_minutes: None,
+        } => "not scheduled".into(),
+        ItemStatus::Allowed { remaining_secs } => format!(
+            "allowed, {} left",
+            fmt_minutes((*remaining_secs / 60) as usize)
+        ),
+        ItemStatus::Blocking { until: Some(t) } => format!("BLOCKING until {}", fmt_time(*t)),
+        ItemStatus::Blocking { until: None } => "BLOCKING".into(),
+    }
+}
+
+fn fmt_minutes(m: usize) -> String {
+    if m >= 60 {
+        format!("{}h{:02}m", m / 60, m % 60)
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn summary(i: &BlockItem) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let w = &i.web;
+    if i.kind == ItemKind::Focus {
+        parts.push(format!(
+            "all websites except {}",
+            join(w.allow.iter().map(ToString::to_string))
+        ));
+    } else {
+        parts.extend(w.block.iter().map(ToString::to_string));
+        parts.extend(w.keywords.iter().map(|k| format!("kw:{k}")));
+        parts.extend(w.presets.iter().map(|p| format!("preset:{p}")));
+        parts.extend(w.youtube_channels.iter().map(|c| format!("yt:{c}")));
+    }
+    parts.extend(i.apps.iter().map(ToString::to_string));
+    join(parts.into_iter())
+}
+
+fn join(it: impl Iterator<Item = String>) -> String {
+    let v: Vec<String> = it.collect();
+    if v.is_empty() {
+        "(nothing)".into()
+    } else {
+        v.join(", ")
+    }
+}
+
+fn lock_text(l: Option<&Lock>) -> String {
+    match l.map(|l| &l.kind) {
+        None => "none".into(),
+        Some(LockKind::Code { length }) => format!("code ({length} characters)"),
+        Some(LockKind::Cooldown { wait_secs, .. }) => {
+            format!("cooldown ({})", fmt_minutes((*wait_secs / 60) as usize))
+        }
+        Some(LockKind::Until { at }) => format!("until {}", fmt_time(*at)),
+        Some(LockKind::Friend) => "friend password".into(),
+    }
+}
+
+fn print_view(v: &ItemView) {
+    let i = &v.item;
+    println!(
+        "[{}] {}{} — {}\n    {}\n    lock: {}{}",
+        i.id,
+        i.name,
+        if i.kind == ItemKind::Focus {
+            " (focus)"
+        } else {
+            ""
+        },
+        fmt_status(&v.status),
+        summary(i),
+        lock_text(i.lock.as_ref()),
+        if v.locked {
+            " (closed)"
+        } else if i.lock.is_some() {
+            " (open)"
+        } else {
+            ""
+        },
+    );
+}
+
+fn target_of(s: &str) -> Result<LockTarget> {
+    if s == "protection" {
+        Ok(LockTarget::Protection)
+    } else {
+        Ok(LockTarget::Item(ItemId(
+            s.parse().context("expected an item id or `protection`")?,
+        )))
+    }
+}
+
+fn prompt_secret(prompt: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(prompt)?)
+    } else {
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s)?;
+        Ok(s.trim_end_matches(['\r', '\n']).to_owned())
+    }
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim().to_owned())
+}
+
+fn update(c: &mut Client, id: u64, f: impl FnOnce(&mut BlockItem) -> Result<()>) -> Result<()> {
+    let mut item = c.item(id)?.item;
+    f(&mut item)?;
+    c.call(&Request::UpdateItem { item })?;
+    Ok(())
+}
+
+fn unlock(c: &mut Client, target: LockTarget) -> Result<()> {
+    match c.call(&Request::RequestUnlock { target })? {
+        Reply::Unlock(UnlockInfo::Code { code, expires }) => {
+            eprintln!(
+                "Type this code exactly (valid until {}):\n\n{}\n",
+                fmt_time(expires),
+                spaced(&code)
+            );
+            let answer = prompt_line("code> ")?.replace(' ', "");
+            c.call(&Request::Unlock {
+                target,
+                proof: Proof::Code { code: answer },
+            })?;
+            println!("Unlocked for 5 minutes.");
+        }
+        Reply::Unlock(UnlockInfo::Needs { needs }) => match needs {
+            LockNeeds::Open { until: Some(t) } => println!("Already open until {}.", fmt_time(t)),
+            LockNeeds::Open { until: None } => println!("This lock is open."),
+            LockNeeds::Wait { until } => {
+                println!("Locked. It opens at {} — come back then.", fmt_time(until));
+            }
+            LockNeeds::Friend => {
+                let pw = prompt_secret("Friend password (ask your friend to type it): ")?;
+                c.call(&Request::Unlock {
+                    target,
+                    proof: Proof::Friend { password: pw },
+                })?;
+                println!("Unlocked for 5 minutes.");
+            }
+            LockNeeds::Code { .. } | LockNeeds::StartCooldown { .. } => {
+                bail!("unexpected lock state; try again")
+            }
+        },
+        r => bail!("unexpected reply {r:?}"),
+    }
+    Ok(())
+}
+
+/// Groups of 4 make long codes easier to read but are still typed without spaces.
+fn spaced(code: &str) -> String {
+    code.chars()
+        .collect::<Vec<_>>()
+        .chunks(4)
+        .map(|c| c.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let mut c = Client::connect(&cli.socket, cli.json)?;
+    if !cli.json
+        && let Ok(Reply::Settings { settings }) = c.call(&Request::GetSettings)
+    {
+        CLOCK_24H.store(settings.clock_24h, std::sync::atomic::Ordering::Relaxed);
+        PRIVATE_ALLOWED.store(
+            settings.private_windows != stillwater_core::item::PrivateWindows::Disabled,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    match cli.cmd {
+        Cmd::Status => {
+            let Reply::Status(s) = c.call(&Request::Status)? else {
+                bail!("unexpected reply")
+            };
+            if !cli.json {
+                if s.items.is_empty() {
+                    println!("No items. Try: stillwaterctl block reddit.com --for 1h");
+                }
+                for v in &s.items {
+                    print_view(v);
+                }
+                println!(
+                    "\n{} hosts entries • friend password {}",
+                    s.hosts_entries,
+                    if s.friend_password_set {
+                        "set"
+                    } else {
+                        "not set"
+                    }
+                );
+                if let Some(t) = s.nuclear_until {
+                    println!("NUCLEAR MODE: no admin rights until {}", fmt_time(t));
+                }
+                if !s.watcher_connected {
+                    println!(
+                        "watcher not connected: window rules, allowances and browser extensions are off"
+                    );
+                } else if s.extensions.is_empty() {
+                    println!("no browser extension connected");
+                }
+                for e in &s.extensions {
+                    println!(
+                        "extension: {} v{} ({}{}){}",
+                        e.browser,
+                        e.version,
+                        if e.install_type.is_empty() {
+                            "unknown install"
+                        } else {
+                            &e.install_type
+                        },
+                        if !PRIVATE_ALLOWED.load(std::sync::atomic::Ordering::Relaxed) {
+                            ", private windows turned off"
+                        } else if e.incognito_allowed {
+                            ", private windows ok"
+                        } else {
+                            ", NOT allowed in private windows"
+                        },
+                        if e.pid.is_none() { " [unverified]" } else { "" }
+                    );
+                }
+            }
+        }
+        Cmd::Show { id } => {
+            let v = c.item(id)?;
+            if !cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+        }
+        Cmd::Block {
+            targets,
+            duration,
+            name,
+            lock,
+            daily,
+            rotate,
+            schedule,
+            focus,
+            pomodoro,
+        } => {
+            let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
+            if focus {
+                item.kind = ItemKind::Focus;
+                apply_targets(&mut item, &targets, true, true)?;
+            } else {
+                apply_targets(&mut item, &targets, true, false)?;
+            }
+            if let Some(d) = &duration {
+                item.ends_at = Some(Timestamp::now().checked_add(parse_duration(d)?)?);
+            }
+            if let Some(m) = daily {
+                item.allowance = Allowance::Daily { minutes: m };
+            }
+            if let Some(r) = rotate {
+                let (a, b) = r
+                    .split_once('/')
+                    .ok_or_else(|| anyhow!("--rotate wants ALLOWED/BLOCKED minutes, e.g. 50/10"))?;
+                item.allowance = Allowance::Rotate {
+                    allowed_minutes: a.parse()?,
+                    blocked_minutes: b.parse()?,
+                };
+            }
+            if let Some(s) = schedule {
+                item.schedule = parse_schedule(&s)?;
+            }
+            if let Some(p) = &pomodoro {
+                let c = parse_pomodoro(p)?;
+                item.ends_at = Some(c.end());
+                item.schedule = stillwater_core::Schedule::Cycle(c);
+            }
+            let timed = duration.is_some() || pomodoro.is_some();
+            let lock_spec =
+                lock.unwrap_or_else(|| if timed { "until".into() } else { "none".into() });
+            item.lock = parse_lock(&lock_spec, item.ends_at)?;
+            let Reply::Created { id } = c.call(&Request::CreateItem { item })? else {
+                bail!("unexpected reply")
+            };
+            if !cli.json {
+                let v = c.item(id.0)?;
+                print_view(&v);
+            }
+        }
+        Cmd::Add { id, targets } => {
+            update(&mut c, id, |i| apply_targets(i, &targets, true, false))?;
+        }
+        Cmd::Import { id, file } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let domains = read_blocklist(&text);
+            if domains.is_empty() {
+                bail!("no domains found in {}", file.display());
+            }
+            let n = domains.len();
+            update(&mut c, id, |i| {
+                for d in domains {
+                    i.web.block.insert(
+                        stillwater_core::WebPattern::parse(&d).map_err(|e| anyhow!("{d}: {e}"))?,
+                    );
+                }
+                Ok(())
+            })?;
+            println!("imported {n} domains");
+        }
+        Cmd::Remove { id, targets } => update(&mut c, id, |i| {
+            // For a focus item the targets are its allowed sites.
+            let allowlist = i.kind == ItemKind::Focus;
+            apply_targets(i, &targets, false, allowlist)
+        })?,
+        Cmd::Allow { id, targets } => {
+            update(&mut c, id, |i| apply_targets(i, &targets, true, true))?;
+        }
+        Cmd::Enable { id } => update(&mut c, id, |i| {
+            i.enabled = true;
+            Ok(())
+        })?,
+        Cmd::Disable { id } => update(&mut c, id, |i| {
+            i.enabled = false;
+            Ok(())
+        })?,
+        Cmd::Delete { id } => {
+            c.call(&Request::DeleteItem { id: ItemId(id) })?;
+        }
+        Cmd::Pause { id, duration } => {
+            let minutes = (parse_duration(&duration)?.as_secs() / 60).max(1) as u32;
+            c.call(&Request::Pause {
+                id: ItemId(id),
+                minutes,
+            })?;
+        }
+        Cmd::Lock { id, spec } => {
+            let ends = c.item(id)?.item.ends_at;
+            let lock = parse_lock(&spec, ends)?;
+            update(&mut c, id, |i| {
+                i.lock = lock;
+                Ok(())
+            })?;
+        }
+        Cmd::Unlock { target } => unlock(&mut c, target_of(&target)?)?,
+        Cmd::Relock { target } => {
+            c.call(&Request::Relock {
+                target: target_of(&target)?,
+            })?;
+        }
+        Cmd::Friend(f) => match f {
+            FriendCmd::Set => {
+                let current = current_friend(&mut c)?;
+                let a = prompt_secret("New friend password (at least 17 characters): ")?;
+                let b = prompt_secret("Again: ")?;
+                if a != b {
+                    bail!("the passwords do not match");
+                }
+                c.call(&Request::SetFriendPassword {
+                    password: a,
+                    current,
+                })?;
+                println!("Friend password set. Only a hash is stored.");
+            }
+            FriendCmd::Generate { length } => {
+                let current = current_friend(&mut c)?;
+                let Reply::GeneratedPassword { password } =
+                    c.call(&Request::GenerateFriendPassword { length, current })?
+                else {
+                    bail!("unexpected reply")
+                };
+                println!(
+                    "New friend password ({length} characters). Send it to your friend now — it will NOT be shown again:\n\n{password}\n\n\
+                     Then clear your terminal (Ctrl+L / `clear`) so it is not left on screen."
+                );
+            }
+            FriendCmd::Status => {
+                let Reply::FriendStatus {
+                    set,
+                    locked_out_until,
+                } = c.call(&Request::FriendStatus)?
+                else {
+                    bail!("unexpected reply")
+                };
+                println!("friend password: {}", if set { "set" } else { "not set" });
+                if let Some(t) = locked_out_until {
+                    println!("locked out after wrong guesses until {}", fmt_time(t));
+                }
+            }
+        },
+        Cmd::EmergencyStop { friend } => {
+            let proof = if friend {
+                Some(Proof::Friend {
+                    password: prompt_secret("Friend password: ")?,
+                })
+            } else {
+                None
+            };
+            c.call(&Request::EmergencyStop { proof })?;
+            println!("Every item is now disabled.");
+        }
+        Cmd::Settings(s) => {
+            let Reply::Settings { mut settings } = c.call(&Request::GetSettings)? else {
+                bail!("unexpected reply")
+            };
+            match s {
+                SettingsCmd::Show => {
+                    if !cli.json {
+                        println!("{}", serde_json::to_string_pretty(&settings)?);
+                    }
+                }
+                SettingsCmd::Set { key, value } => {
+                    let mut v = serde_json::to_value(&settings)?;
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&value).unwrap_or_else(|_| {
+                            if key == "packs" {
+                                serde_json::Value::Array(
+                                    value
+                                        .split(',')
+                                        .map(|p| serde_json::Value::String(p.trim().to_owned()))
+                                        .filter(|p| p != "")
+                                        .collect(),
+                                )
+                            } else {
+                                serde_json::Value::String(value)
+                            }
+                        });
+                    let obj = v.as_object_mut().ok_or_else(|| anyhow!("bad settings"))?;
+                    if !obj.contains_key(&key) && key != "protection_lock" {
+                        bail!("unknown setting {key:?}; see `stillwaterctl settings show`");
+                    }
+                    obj.insert(key, parsed);
+                    settings = serde_json::from_value(v)?;
+                    c.call(&Request::UpdateSettings { settings })?;
+                }
+                SettingsCmd::Protect { spec } => {
+                    settings.protection_lock = parse_lock(&spec, None)?;
+                    c.call(&Request::UpdateSettings { settings })?;
+                }
+            }
+        }
+        Cmd::Nuclear(cmd) => match cmd {
+            NuclearCmd::Start {
+                duration,
+                harden_boot,
+                yes,
+            } => {
+                let mins = u32::try_from(parse_duration(&duration)?.as_mins()).unwrap_or(u32::MAX);
+                if !yes {
+                    eprintln!(
+                        "Nuclear mode turns off sudo, su and desktop password prompts until it ends.\n\
+                         It cannot be shortened; only the friend password ends it early.\n\
+                         Recovery if something goes wrong: /usr/local/share/doc/stillwater/RECOVERY.md"
+                    );
+                    if prompt_line("Type 'yes' to continue: ")? != "yes" {
+                        bail!("cancelled");
+                    }
+                }
+                let Reply::Nuclear { until, trial } = c.call(&Request::Nuclear {
+                    minutes: mins,
+                    harden_boot,
+                })?
+                else {
+                    bail!("unexpected reply")
+                };
+                if trial {
+                    println!(
+                        "Trial run: admin rights are off for 5 minutes, until {}. Check that `sudo true` is refused now and works afterwards.",
+                        fmt_time(until)
+                    );
+                } else {
+                    println!("Nuclear mode on until {}.", fmt_time(until));
+                }
+            }
+            NuclearCmd::Status => {
+                let Reply::Status(s) = c.call(&Request::Status)? else {
+                    bail!("unexpected reply")
+                };
+                match s.nuclear_until {
+                    Some(t) => println!("on until {}", fmt_time(t)),
+                    None => println!(
+                        "off{}",
+                        if s.nuclear_trial_done {
+                            ""
+                        } else {
+                            " (the first start is a 5-minute trial)"
+                        }
+                    ),
+                }
+            }
+            NuclearCmd::Release => {
+                let password = prompt_secret("Friend password: ")?;
+                c.call(&Request::NuclearRelease { password })?;
+                println!("Nuclear mode ended; admin rights are back.");
+            }
+        },
+        Cmd::ImageFilter {
+            on,
+            off,
+            backend,
+            model,
+            threshold,
+            on_battery,
+            daily_limit,
+            set_key,
+            clear_key,
+        } => {
+            if set_key || clear_key {
+                let key = if set_key {
+                    Some(prompt_secret("API key: ")?)
+                } else {
+                    None
+                };
+                c.call(&Request::SetVisionApiKey { key })?;
+                println!("API key {}", if set_key { "stored" } else { "removed" });
+            }
+            let Reply::Settings { mut settings } = c.call(&Request::GetSettings)? else {
+                bail!("unexpected reply")
+            };
+            let f = &mut settings.image_filter;
+            let before = f.clone();
+            if on {
+                f.enabled = true;
+            }
+            if off {
+                f.enabled = false;
+            }
+            if let Some(b) = backend {
+                f.backend = serde_json::from_value(serde_json::Value::String(b.replace('-', "_")))
+                    .map_err(|_| anyhow!("backends: local, openai-moderation, anthropic, openai, gemini, openrouter"))?;
+            }
+            if let Some(m) = model {
+                f.model = m;
+            }
+            if let Some(t) = threshold {
+                if !(1..=100).contains(&t) {
+                    bail!("threshold is 1-100");
+                }
+                f.threshold = t;
+            }
+            if let Some(b) = on_battery {
+                f.pause_on_battery = !b;
+            }
+            if let Some(d) = daily_limit {
+                f.daily_cloud_limit = d;
+            }
+            if *f != before {
+                c.call(&Request::UpdateSettings {
+                    settings: settings.clone(),
+                })?;
+            }
+            println!("{}", serde_json::to_string_pretty(&settings.image_filter)?);
+        }
+        Cmd::CanUninstall => {
+            let Reply::CanUninstall { allowed, reason } = c.call(&Request::CanUninstall)? else {
+                bail!("unexpected reply")
+            };
+            if !allowed {
+                eprintln!(
+                    "Uninstalling is not allowed now: {}",
+                    reason.unwrap_or_default()
+                );
+                std::process::exit(2);
+            }
+            println!("Uninstalling is allowed.");
+        }
+    }
+    Ok(())
+}
+
+fn current_friend(c: &mut Client) -> Result<Option<String>> {
+    let Reply::FriendStatus { set, .. } = c.call(&Request::FriendStatus)? else {
+        bail!("unexpected reply")
+    };
+    if set {
+        let cur = prompt_secret("Current friend password (leave empty if no lock uses it): ")?;
+        Ok((!cur.is_empty()).then_some(cur))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocklists() {
+        let t = "# comment\n0.0.0.0 ads.example.com\n127.0.0.1 localhost\nreddit.com\n*.tiktok.com.\n::1 ip6-localhost\n0.0.0.0 0.0.0.0\n";
+        assert_eq!(
+            read_blocklist(t),
+            vec!["ads.example.com", "reddit.com", "tiktok.com"]
+        );
+    }
+
+    #[test]
+    fn pomodoro_spec() -> Result<()> {
+        let c = parse_pomodoro("25/5x4")?;
+        assert_eq!((c.work_minutes, c.break_minutes, c.rounds), (25, 5, 4));
+        assert_eq!(parse_pomodoro("50/10")?.rounds, 4);
+        assert!(parse_pomodoro("0/5").is_err());
+        Ok(())
+    }
+}

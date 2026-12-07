@@ -1,0 +1,10 @@
+[Unit]
+Description=Stillwater nuclear-mode failsafe
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,31 @@
+[package]
+name = "stillwater-watch"
+description = "stillwater-watch: watches windows and talks to the browser extensions on behalf of stillwaterd."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "stillwater-watch"
+path = "src/main.rs"
+
+[dependencies]
+stillwater-core.workspace = true
+stillwater-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures-util = "0.3"
+jiff.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = "0.27"
+tracing.workspace = true
+tracing-journald.workspace = true
+tracing-subscriber.workspace = true
+x11rb = { version = "0.13", features = ["screensaver"] }
+
+[lints]
+workspace = true

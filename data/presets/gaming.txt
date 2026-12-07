@@ -1,0 +1,17 @@
+# Games and game stores (websites; add `steam` as an app target to block Steam games)
+store.steampowered.com
+steamcommunity.com
+epicgames.com
+roblox.com
+miniclip.com
+poki.com
+crazygames.com
+chess.com
+lichess.org
+itch.io
+kongregate.com
+addictinggames.com
+coolmathgames.com
+gog.com
+ign.com
+gamespot.com

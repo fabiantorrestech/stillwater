@@ -1,0 +1,335 @@
+//! stillwater-watch — runs as the `stillwater` system user. It watches X11
+//! windows and idle time, serves the browser extensions, counts allowance
+//! use and reports to stillwaterd. It has no authority of its own: it can
+//! only ask the daemon to act.
+
+mod link;
+mod policy;
+mod vision;
+mod ws;
+mod x11;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use clap::Parser;
+use stillwater_core::apps::{AppPattern, ProcInfo};
+use stillwater_core::engine::{self, PageVerdict, Preset, PresetLibrary};
+use stillwater_core::item::ItemId;
+use stillwater_proto::ext::WS_PORT;
+use stillwater_proto::watch::{ExtensionReport, FromWatch, ToWatch, WATCH_SOCKET};
+use tokio::sync::{mpsc, watch};
+use tracing::info;
+
+use crate::policy::Policy;
+use crate::ws::{Hub, SharedHub, SharedPolicy};
+use crate::x11::{XCmd, XState};
+
+#[derive(Debug, Parser)]
+#[command(version, about = "Stillwater's window and browser watcher")]
+struct Args {
+    #[arg(long, default_value = WATCH_SOCKET)]
+    socket: PathBuf,
+    #[arg(long, default_value_t = WS_PORT)]
+    port: u16,
+    #[arg(long, default_value = "/usr/local/share/stillwater")]
+    data_dir: PathBuf,
+    #[arg(long, default_value = stillwater_proto::vision::VISION_SOCKET)]
+    vision_socket: PathBuf,
+    #[arg(long)]
+    stderr: bool,
+}
+
+/// No input for this long counts as away.
+const IDLE_MS: u64 = 60_000;
+/// Browser reports older than this are stale.
+const FRESH: Duration = Duration::from_secs(12);
+
+/// Window classes of browsers, matched case-insensitively.
+fn browser_of_class(class: &str) -> Option<&'static str> {
+    let c = class.to_ascii_lowercase();
+    [
+        ("firefox", "firefox"),
+        ("navigator", "firefox"),
+        ("brave", "brave"),
+        ("chromium", "chromium"),
+        ("google-chrome", "chrome"),
+    ]
+    .into_iter()
+    .find(|(k, _)| c.contains(k))
+    .map(|(_, b)| b)
+}
+
+/// What the watcher can learn about another user's process without root.
+fn proc_info(pid: i32) -> Option<ProcInfo> {
+    let dir = Path::new("/proc").join(pid.to_string());
+    let comm = std::fs::read_to_string(dir.join("comm"))
+        .ok()?
+        .trim()
+        .to_owned();
+    let cgroup = std::fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
+    let flatpak_id = cgroup.lines().find_map(|l| {
+        let scope = l.rsplit('/').next()?;
+        let rest = scope.strip_prefix("app-flatpak-")?.strip_suffix(".scope")?;
+        rest.rsplit_once('-').map(|(id, _)| id.to_owned())
+    });
+    Some(ProcInfo {
+        pid,
+        uid: 0,
+        comm,
+        exe: None,
+        argv0: None,
+        flatpak_id,
+    })
+}
+
+fn load_presets(dir: &Path) -> PresetLibrary {
+    let mut lib = PresetLibrary::new();
+    for e in std::fs::read_dir(dir.join("presets"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let p = e.path();
+        if let (Some("txt"), Some(name), Ok(text)) = (
+            p.extension().and_then(|x| x.to_str()),
+            p.file_stem().and_then(|s| s.to_str()),
+            std::fs::read_to_string(&p),
+        ) {
+            lib.insert(name.to_owned(), Preset::from_lines(&text));
+        }
+    }
+    lib
+}
+
+fn load_packs(dir: &Path) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let mut out = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir.join("packs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => {
+                if let Some(id) = v.get("id").and_then(|i| i.as_str()) {
+                    out.insert(id.to_owned(), v);
+                }
+            }
+            Err(err) => tracing::warn!(file = %e.path().display(), error = %err, "bad pack file"),
+        }
+    }
+    out
+}
+
+fn init_logging(stderr: bool) {
+    use tracing_subscriber::prelude::*;
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let journald = if stderr {
+        None
+    } else {
+        tracing_journald::layer().ok()
+    };
+    let reg = tracing_subscriber::registry().with(filter);
+    match journald {
+        Some(j) => reg
+            .with(j.with_syslog_identifier("stillwater-watch".into()))
+            .init(),
+        None => reg
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .init(),
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    init_logging(args.stderr);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args))
+}
+
+async fn run(args: Args) -> Result<()> {
+    let policy: SharedPolicy = Arc::new(Mutex::new(Policy {
+        presets: load_presets(&args.data_dir),
+        packs: load_packs(&args.data_dir),
+        ..Policy::default()
+    }));
+    let hub: SharedHub = Arc::new(Mutex::new(Hub::default()));
+
+    let (in_tx, mut in_rx) = mpsc::channel::<ToWatch>(16);
+    let (out_tx, out_rx) = mpsc::channel::<FromWatch>(64);
+    tokio::spawn(link::run(args.socket.clone(), in_tx, out_rx));
+
+    // Images to stillwater-vision and its configuration.
+    let (img_tx, img_rx) = mpsc::channel::<(u64, String)>(128);
+    let (vcfg_tx, vcfg_rx) = watch::channel(stillwater_core::item::ImageFilter::default());
+    if let Ok(mut h) = hub.lock() {
+        h.vision_tx = Some(img_tx);
+    }
+    tokio::spawn(vision::run(
+        args.vision_socket.clone(),
+        hub.clone(),
+        img_rx,
+        vcfg_rx,
+    ));
+
+    let (x_tx, x_rx) = watch::channel(XState::default());
+    let (xcmd_tx, xcmd_rx) = std::sync::mpsc::channel::<XCmd>();
+    x11::spawn(x_tx, xcmd_rx);
+
+    {
+        let (hub, policy, out) = (hub.clone(), policy.clone(), out_tx.clone());
+        tokio::spawn(async move {
+            if let Err(e) = ws::serve(args.port, hub, policy, out).await {
+                tracing::error!(error = %e, "extension server stopped");
+            }
+        });
+    }
+
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut usage: BTreeMap<ItemId, u64> = BTreeMap::new();
+    let mut recently_closed: HashMap<i32, Instant> = HashMap::new();
+    let mut n: u64 = 0;
+    info!("stillwater-watch started");
+    loop {
+        tokio::select! {
+            msg = in_rx.recv() => {
+                let Some(msg) = msg else { break };
+                match msg {
+                    ToWatch::Snapshot(s) => {
+                        vcfg_tx.send_if_modified(|c| {
+                            let new = &s.state.settings.image_filter;
+                            if c == new { false } else { *c = new.clone(); true }
+                        });
+                        if let Ok(mut p) = policy.lock() { p.apply(s); }
+                        ws::push_policy(&hub, &policy);
+                    }
+                    ToWatch::Display { display, .. } => { let _ = xcmd_tx.send(XCmd::SetDisplay(Some(display))); }
+                    ToWatch::NoDisplay => { let _ = xcmd_tx.send(XCmd::SetDisplay(None)); }
+                    ToWatch::PortOwner { port, pid, browser } => {
+                        if let Ok(mut h) = hub.lock() { h.attest(port, pid, browser.as_deref()); }
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let xs = x_rx.borrow().clone();
+                let (counted, closes, minimizes) = second(&xs, &hub, &policy, &mut recently_closed);
+                for id in counted { *usage.entry(id).or_default() += 1; }
+                for c in closes { let _ = out_tx.try_send(c); }
+                for w in minimizes { let _ = xcmd_tx.send(XCmd::Minimize(w)); }
+                n = n.wrapping_add(1);
+                if n % 5 == 0 {
+                    if !usage.is_empty() {
+                        let _ = out_tx.try_send(FromWatch::Usage { items: std::mem::take(&mut usage).into_iter().collect() });
+                    }
+                    let _ = out_tx.try_send(FromWatch::Extensions { list: extension_reports(&hub) });
+                    recently_closed.retain(|_, t| t.elapsed() < Duration::from_secs(10));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One second of watching: which items' allowances the user is spending,
+/// which windows' apps to close, which windows to minimise.
+fn second(
+    xs: &XState,
+    hub: &SharedHub,
+    policy: &SharedPolicy,
+    recently_closed: &mut HashMap<i32, Instant>,
+) -> (Vec<ItemId>, Vec<FromWatch>, Vec<u32>) {
+    let (mut counted, mut closes, mut minimizes) = (Vec::new(), Vec::new(), Vec::new());
+    let Ok(p) = policy.lock() else {
+        return (counted, closes, minimizes);
+    };
+    if !p.have_snapshot || !xs.connected {
+        return (counted, closes, minimizes);
+    }
+
+    // Window rules (class / title).
+    for w in &xs.windows {
+        let Some(item) = engine::window_verdict(&p.state, &p.eval, &w.info) else {
+            continue;
+        };
+        let by_title = p.state.item(item).is_some_and(|i| {
+            i.apps
+                .iter()
+                .any(|a| matches!(a, AppPattern::WindowTitle(_)) && a.matches_window(&w.info))
+        });
+        if by_title || browser_of_class(&w.info.class).is_some() {
+            // Never kill a whole browser over one window title; hide it.
+            minimizes.push(w.id);
+        } else if let Some(pid) = w.info.pid
+            && !recently_closed.contains_key(&pid)
+        {
+            recently_closed.insert(pid, Instant::now());
+            closes.push(FromWatch::Close {
+                pid,
+                item,
+                reason: format!("window class {}", w.info.class),
+            });
+        }
+    }
+
+    // Allowance use.
+    let Some(active) = &xs.active else {
+        return (counted, closes, minimizes);
+    };
+    let away = xs.idle_ms >= IDLE_MS;
+    if let Some(browser) = browser_of_class(&active.info.class) {
+        let Ok(h) = hub.lock() else {
+            return (counted, closes, minimizes);
+        };
+        let tab = h
+            .conns
+            .values()
+            .filter(|c| c.browser == browser)
+            .filter_map(|c| c.active.as_ref())
+            .filter(|t| t.focused && t.at.elapsed() < FRESH)
+            .max_by_key(|t| t.at);
+        if let Some(t) = tab
+            && (!away || t.audible)
+            && let Some(url) = &t.url
+            && let PageVerdict::Count { items } = p.verdict(url, t.title.as_deref(), None)
+        {
+            counted.extend(items);
+        }
+    } else if !away {
+        let proc_ = active.info.pid.and_then(proc_info);
+        counted.extend(engine::counting_items_for_app(
+            &p.state,
+            &p.eval,
+            proc_.as_ref(),
+            &active.info,
+        ));
+    }
+    (counted, closes, minimizes)
+}
+
+fn extension_reports(hub: &SharedHub) -> Vec<ExtensionReport> {
+    let Ok(h) = hub.lock() else { return vec![] };
+    h.conns
+        .values()
+        .map(|c| ExtensionReport {
+            browser: c
+                .attested_browser
+                .clone()
+                .unwrap_or_else(|| c.browser.clone()),
+            pid: c.pid,
+            version: c.version.clone(),
+            incognito_allowed: c.incognito_allowed,
+            install_type: c.install_type.clone(),
+            seconds_since_seen: c.last_seen.elapsed().as_secs(),
+        })
+        .collect()
+}

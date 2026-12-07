@@ -1,0 +1,16 @@
+[package]
+name = "stillwater-proto"
+description = "Messages exchanged between Stillwater's daemon, CLI, UI and watcher."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+stillwater-core.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

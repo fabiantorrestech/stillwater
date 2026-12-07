@@ -1,0 +1,116 @@
+# Stillwater
+
+A free, open-source focus blocker for Linux Mint (Cinnamon, X11), in the spirit of Cold Turkey and DigitalZen. All of it runs on your computer: no account, no cloud, no subscription.
+
+The enforcement runs as a root service. While a block is locked, the account you use every day cannot turn it off by killing a process, editing a file or changing the clock. **Nuclear mode** goes further and removes your admin rights until the block ends.
+
+## What it does
+
+- **Websites:** domains, wildcards (`*.example.com`), path prefixes (`youtube.com/shorts`), regular expressions (`re:…`), keywords in the address or title (`kw:casino`), YouTube channels (`yt:@handle`) and preset lists (`preset:social`, `preset:adult` with about 77,000 domains, and others).
+  - Blocks hold through the hosts file even with no browser extension.
+  - The extension adds path, keyword and title rules, and shows a block page.
+- **Monk mode:** blocks every website except the ones you list.
+- **Apps:**
+
+  | Matched by | What happens |
+  |---|---|
+  | Executable, Flatpak id, window class | The app is closed |
+  | Window title | The window is minimised |
+
+  `steam` covers Steam and the games it starts.
+- **When a block applies:** always; on a weekly schedule; with a daily allowance ("30 minutes a day, then block"); or rotating ("10 minutes on, 50 off").
+  - Allowance is only counted while you are actually using the site or app.
+  - It is not counted while you are idle, unless audio is playing.
+- **Focus sessions:** block for N minutes, Pomodoro (blocked while you work, open during breaks), and a stopwatch. You get a warning before a scheduled block starts.
+- **Locks:**
+
+  | Lock | How it opens |
+  |---|---|
+  | Random code | You type it back; pasting is off |
+  | Cooldown | After a wait you choose |
+  | Until | Not before a set time |
+  | Friend password | Someone you trust types it in |
+
+  - The friend password is either your own (17 characters or more) or a generated one of 32, 64 or 128 characters, shown once.
+  - The friend password can optionally open every lock.
+  - While a block is locked you can make it stricter but not looser. The daemon enforces this, not the window.
+- **Protection settings:**
+  - Close any browser that runs without the Stillwater extension, or whose extension is not allowed in private windows. You get a 15-second warning first.
+  - Turn private windows off.
+  - Force SafeSearch and YouTube Restricted Mode.
+  - Family-safe DNS: Cloudflare for Families, with every other DNS and DNS-over-HTTPS server blocked by the firewall.
+  - All of these are guarded by a settings lock, which also guards uninstalling.
+- **Doom-scroll protection:**
+  - Hides Shorts, Reels, home feeds and recommendations on YouTube, Instagram, Facebook, Reddit, X, LinkedIn and TikTok.
+  - The rest of each site keeps working.
+- **AI image blur:**
+  - Blurs explicit images in web pages, either with a small on-device model or with your own API key for OpenAI (the moderation endpoint is free), Anthropic, Google Gemini or OpenRouter.
+  - Paused on battery by default.
+- **Nuclear mode:**
+  - `sudo`, `su` and desktop password prompts are refused until a set time (at most 24 h).
+  - The first time is a 5-minute trial.
+  - Admin rights come back on time even if Stillwater itself is broken.
+  - See [docs/RECOVERY.md](docs/RECOVERY.md).
+- **Time format:** 12-hour (1:30 PM) by default, or 24-hour. Set it in Settings → Display or with `stillwaterctl settings set clock_24h true`. It applies to the window, the block page, notifications and the CLI.
+- **Emergency stop:** turns everything off at once. It needs every lock open, or the friend password if that is a master key.
+
+## Install
+
+You need Rust (`curl https://sh.rustup.rs -sSf | sh`) and these packages:
+
+```sh
+sudo apt install git python3-pytest pamtester
+cargo build --release        # as your normal user
+sudo ./install.sh            # installs, starts the services, packs the extension
+```
+
+Then open **Stillwater** from the menu. A panel icon starts with your session. Or use the command line:
+
+```sh
+stillwaterctl block reddit.com youtube.com/shorts kw:casino --for 2h
+stillwaterctl block preset:social --schedule "mon-fri 09:00-17:00" --lock cooldown:30m
+stillwaterctl block x.com --pomodoro 25/5x4
+stillwaterctl status
+```
+
+### Browsers
+
+- **Brave** (the Flatpak):
+  1. Restart it once after installing. Stillwater's extension is installed by policy; check `brave://policy`.
+  2. If you allow private windows, open `brave://extensions` → Stillwater → Details → turn on **Allow in Incognito**.
+  3. If the extension does not appear, turn on developer mode and *Load unpacked* `/usr/local/share/stillwater/extension-unpacked`, then reinstall with `sudo ./install.sh --dev`.
+- **Firefox:** Mozilla must sign the extension before Firefox accepts it.
+  1. Get an API key at <https://addons.mozilla.org/developers/addon/api/key/>.
+  2. Run `scripts/sign-firefox.sh`, then `sudo ./install.sh` again.
+
+  Until it is signed, Firefox is still covered by hosts-file blocking.
+
+## Uninstall
+
+```sh
+sudo ./uninstall.sh          # refused while locked blocks or the settings lock are in force
+```
+
+## Limits (honest ones)
+
+- Without nuclear mode, anyone with your password and `sudo` can undo everything. That is how Linux works.
+- A live USB stick always gets around it. It is also the recovery path.
+- Nuclear mode cannot stop someone editing the GRUB command line at boot (`e` in the boot menu). It removes the easy recovery-mode entries only.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `crates/core` | The rules engine. Pure logic, unit and property tests. |
+| `crates/daemon` | `stillwaterd`, the only authority (root) |
+| `crates/watch` | Windows, idle time and the browser link (`stillwater` user) |
+| `crates/vision` | The image classifier (`stillwater` user) |
+| `crates/ctl` | The CLI |
+| `crates/proto` | The wire formats |
+| `crates/sys` | OS access behind traits, with fakes for tests |
+| `ui/` | The GTK window and panel icon (Python) |
+| `extension/` | The browser extension (Brave MV3, Firefox MV2) |
+| `data/` | Preset lists, templates and doom-scroll packs |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [threat model](docs/THREAT_MODEL.md), [recovery](docs/RECOVERY.md) |
+
+Licence: GPL-3.0-or-later.

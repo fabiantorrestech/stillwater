@@ -1,0 +1,9 @@
+{
+  "name": "Video & streaming",
+  "description": "YouTube, Netflix, Twitch and similar, plus their apps.",
+  "targets": [
+    "preset:video",
+    "class:Spotify"
+  ],
+  "focus": false
+}

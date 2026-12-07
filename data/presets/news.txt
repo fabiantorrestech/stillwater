@@ -1,0 +1,21 @@
+# News and link aggregators
+news.ycombinator.com
+cnn.com
+foxnews.com
+bbc.com
+bbc.co.uk
+nytimes.com
+theguardian.com
+washingtonpost.com
+reuters.com
+apnews.com
+msn.com
+news.google.com
+nbcnews.com
+cnbc.com
+bloomberg.com
+huffpost.com
+buzzfeed.com
+dailymail.co.uk
+theverge.com
+techcrunch.com

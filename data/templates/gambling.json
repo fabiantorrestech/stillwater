@@ -1,0 +1,10 @@
+{
+  "name": "Gambling",
+  "description": "Betting, casino and crypto-gambling sites.",
+  "targets": [
+    "preset:gambling",
+    "kw:casino",
+    "kw:betting"
+  ],
+  "focus": false
+}

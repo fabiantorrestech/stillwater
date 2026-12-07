@@ -1,0 +1,16 @@
+{
+  "id": "x",
+  "name": "X / Twitter: no timeline",
+  "hosts": [
+    "x.com",
+    "twitter.com"
+  ],
+  "description": "Hides the For you / Following timeline, trends and who-to-follow. Posts you open, search and messages still work.",
+  "css": "[data-testid='primaryColumn'] [aria-label^='Timeline: Your Home'], [aria-label='Home timeline'] section, [data-testid='sidebarColumn'] [aria-label^='Timeline: Trending'], [data-testid='sidebarColumn'] aside, a[href='/explore'] { display: none !important; }",
+  "redirects": [
+    {
+      "from": "^/explore(/|$)",
+      "to": "/messages"
+    }
+  ]
+}

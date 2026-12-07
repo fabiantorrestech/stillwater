@@ -1,0 +1,506 @@
+//! Evaluation: which items are in force right now, and what that means for
+//! hosts entries, processes, windows and individual pages.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use jiff::{Timestamp, Zoned};
+use serde::{Deserialize, Serialize};
+
+use crate::allowance::{AllowanceState, UsageLedger};
+use crate::apps::{AppPattern, ProcInfo, WindowInfo};
+use crate::item::{BlockItem, ItemId, ItemKind, State};
+use crate::web::{Page, WebPattern, domain_covers, keyword_matches};
+
+/// A named website list shipped with Stillwater.
+#[derive(Debug, Clone, Default)]
+pub struct Preset {
+    /// Plain domains (subdomains included), checked by suffix lookup so
+    /// lists with tens of thousands of entries stay fast.
+    pub domains: HashSet<String>,
+    /// Anything more complex than a plain domain.
+    pub patterns: Vec<WebPattern>,
+}
+
+impl Preset {
+    pub fn from_lines(text: &str) -> Self {
+        let mut p = Self::default();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            // Accept hosts-file format ("0.0.0.0 example.com") as well.
+            let entry = line.split_whitespace().last().unwrap_or("");
+            if entry.is_empty() || entry == "0.0.0.0" || entry == "localhost" {
+                continue;
+            }
+            if let Ok(pat) = WebPattern::parse(entry) {
+                match pat.whole_domain() {
+                    Some(d) => {
+                        p.domains.insert(d.to_owned());
+                    }
+                    None => p.patterns.push(pat),
+                }
+            }
+        }
+        p
+    }
+
+    pub fn matches(&self, page: &Page) -> bool {
+        let host = page.host();
+        let mut h = host.as_str();
+        loop {
+            if self.domains.contains(h) {
+                return true;
+            }
+            match h.split_once('.') {
+                Some((_, rest)) if rest.contains('.') => h = rest,
+                _ => break,
+            }
+        }
+        self.patterns.iter().any(|p| p.matches(page))
+    }
+}
+
+pub type PresetLibrary = BTreeMap<String, Preset>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ItemStatus {
+    Disabled,
+    Finished,
+    Paused {
+        until: Timestamp,
+    },
+    /// Outside its schedule; becomes active in this many minutes (within a week).
+    Scheduled {
+        starts_in_minutes: Option<usize>,
+    },
+    /// In force but within its allowance: usage is being counted.
+    Allowed {
+        remaining_secs: u64,
+    },
+    /// Blocking now. `until` is when it stops, if known.
+    Blocking {
+        until: Option<Timestamp>,
+    },
+}
+
+impl ItemStatus {
+    pub fn is_blocking(&self) -> bool {
+        matches!(self, Self::Blocking { .. })
+    }
+}
+
+/// The result of evaluating the whole state at one instant.
+#[derive(Debug, Clone, Default)]
+pub struct Evaluation {
+    pub status: BTreeMap<ItemId, ItemStatus>,
+}
+
+pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemStatus {
+    let ts = now.timestamp();
+    if !item.enabled {
+        return ItemStatus::Disabled;
+    }
+    if item.is_finished(ts) {
+        return ItemStatus::Finished;
+    }
+    if let Some(p) = item.paused_until
+        && ts < p
+    {
+        return ItemStatus::Paused { until: p };
+    }
+    if !item.schedule.is_active(now) {
+        return ItemStatus::Scheduled {
+            starts_in_minutes: item.schedule.minutes_until_active(now),
+        };
+    }
+    match usage.state(item.id, &item.allowance, now) {
+        AllowanceState::Remaining { secs } => ItemStatus::Allowed {
+            remaining_secs: secs,
+        },
+        AllowanceState::NoAllowance => ItemStatus::Blocking {
+            until: item.ends_at,
+        },
+        AllowanceState::Exhausted { until } => ItemStatus::Blocking {
+            until: match (until, item.ends_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        },
+    }
+}
+
+pub fn evaluate(state: &State, usage: &UsageLedger, now: &Zoned) -> Evaluation {
+    Evaluation {
+        status: state
+            .items
+            .iter()
+            .map(|i| (i.id, item_status(i, usage, now)))
+            .collect(),
+    }
+}
+
+/// Is `page` one that Stillwater never blocks (browser pages, the new tab)?
+pub fn is_exempt(page: &Page, block_file_urls: bool) -> bool {
+    match page.url.scheme() {
+        "http" | "https" => false,
+        "file" => !block_file_urls,
+        _ => true,
+    }
+}
+
+/// Does a Blocker item's rule set match this page (ignoring time)?
+pub fn blocker_matches(item: &BlockItem, presets: &PresetLibrary, page: &Page) -> bool {
+    let w = &item.web;
+    let channel_hit = !w.youtube_channels.is_empty()
+        && page.youtube_channel().is_some_and(|c| {
+            w.youtube_channels.iter().any(|b| {
+                b.trim().eq_ignore_ascii_case(&c)
+                    || format!("@{}", b.trim().trim_start_matches('@')).eq_ignore_ascii_case(&c)
+            })
+        });
+    let hit = channel_hit
+        || w.block.iter().any(|p| p.matches(page))
+        || w.keywords.iter().any(|k| keyword_matches(k, page))
+        || w.presets
+            .iter()
+            .filter_map(|n| presets.get(n))
+            .any(|p| p.matches(page));
+    hit && !w.allow.iter().any(|p| p.matches(page))
+}
+
+/// What should happen to a page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PageVerdict {
+    Allow,
+    /// Allowed, and time on it counts towards these items' allowances.
+    Count {
+        items: Vec<ItemId>,
+    },
+    Block {
+        item: ItemId,
+    },
+}
+
+pub fn page_verdict(
+    state: &State,
+    eval: &Evaluation,
+    presets: &PresetLibrary,
+    page: &Page,
+) -> PageVerdict {
+    if is_exempt(page, state.settings.block_file_urls) {
+        return PageVerdict::Allow;
+    }
+    let mut counting = Vec::new();
+    for item in &state.items {
+        let Some(status) = eval.status.get(&item.id) else {
+            continue;
+        };
+        let matches = match item.kind {
+            ItemKind::Blocker => {
+                page.url.scheme() == "file"
+                    && status.is_blocking()
+                    && state.settings.block_file_urls
+                    || blocker_matches(item, presets, page)
+            }
+            ItemKind::Focus => !item.web.allow.iter().any(|p| p.matches(page)),
+        };
+        if !matches {
+            continue;
+        }
+        match status {
+            ItemStatus::Blocking { .. } => return PageVerdict::Block { item: item.id },
+            ItemStatus::Allowed { .. } => counting.push(item.id),
+            _ => {}
+        }
+    }
+    if counting.is_empty() {
+        PageVerdict::Allow
+    } else {
+        PageVerdict::Count { items: counting }
+    }
+}
+
+fn hosts_expansion(domain: &str) -> Vec<String> {
+    if domain.starts_with("www.") || domain.split('.').count() > 2 {
+        vec![domain.to_owned()]
+    } else {
+        vec![
+            domain.to_owned(),
+            format!("www.{domain}"),
+            format!("m.{domain}"),
+        ]
+    }
+}
+
+/// Hosts that can be blocked outright in `/etc/hosts` right now.
+pub fn hosts_domains(
+    state: &State,
+    eval: &Evaluation,
+    presets: &PresetLibrary,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for item in &state.items {
+        if item.kind != ItemKind::Blocker
+            || !eval
+                .status
+                .get(&item.id)
+                .is_some_and(ItemStatus::is_blocking)
+        {
+            continue;
+        }
+        let carved_out = |h: &str| item.web.allow.iter().any(|a| a.could_match_host(h));
+        for d in item.web.block.iter().filter_map(WebPattern::whole_domain) {
+            out.extend(hosts_expansion(d).into_iter().filter(|h| !carved_out(h)));
+        }
+        // Preset lists already contain their own www./m. variants.
+        for p in item.web.presets.iter().filter_map(|n| presets.get(n)) {
+            out.extend(p.domains.iter().filter(|h| !carved_out(h)).cloned());
+        }
+    }
+    // Hosts files cannot do wildcards, so every host is listed explicitly.
+    out.retain(|h| !h.is_empty() && h.len() <= 253);
+    out
+}
+
+/// Process rules that apply right now, with the item each comes from.
+pub fn blocking_app_rules<'a>(
+    state: &'a State,
+    eval: &Evaluation,
+) -> Vec<(ItemId, &'a AppPattern)> {
+    state
+        .items
+        .iter()
+        .filter(|i| {
+            i.kind == ItemKind::Blocker
+                && eval.status.get(&i.id).is_some_and(ItemStatus::is_blocking)
+        })
+        .flat_map(|i| i.apps.iter().map(move |a| (i.id, a)))
+        .collect()
+}
+
+/// Which blocking item, if any, forbids this process.
+pub fn process_verdict(state: &State, eval: &Evaluation, p: &ProcInfo) -> Option<ItemId> {
+    blocking_app_rules(state, eval)
+        .into_iter()
+        .find(|(_, rule)| rule.matches_process(p))
+        .map(|(id, _)| id)
+}
+
+/// Which blocking item, if any, forbids this window.
+pub fn window_verdict(state: &State, eval: &Evaluation, w: &WindowInfo) -> Option<ItemId> {
+    blocking_app_rules(state, eval)
+        .into_iter()
+        .find(|(_, rule)| rule.matches_window(w))
+        .map(|(id, _)| id)
+}
+
+/// Items whose allowance a focused app counts towards.
+pub fn counting_items_for_app(
+    state: &State,
+    eval: &Evaluation,
+    p: Option<&ProcInfo>,
+    w: &WindowInfo,
+) -> Vec<ItemId> {
+    state
+        .items
+        .iter()
+        .filter(|i| matches!(eval.status.get(&i.id), Some(ItemStatus::Allowed { .. })))
+        .filter(|i| {
+            i.apps
+                .iter()
+                .any(|a| a.matches_window(w) || p.is_some_and(|p| a.matches_process(p)))
+        })
+        .map(|i| i.id)
+        .collect()
+}
+
+/// Whether any Blocker would block `host` (used to sanity check presets).
+pub fn any_domain_rule_covers(state: &State, host: &str) -> bool {
+    state
+        .items
+        .iter()
+        .flat_map(|i| i.web.block.iter())
+        .filter_map(WebPattern::whole_domain)
+        .any(|d| domain_covers(d, host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allowance::Allowance;
+    use crate::schedule::{Schedule, WeekSchedule};
+    use jiff::tz::TimeZone;
+
+    fn at(s: &str) -> Zoned {
+        let dt: jiff::civil::DateTime = s.parse().unwrap_or_else(|e| unreachable!("{e}"));
+        dt.to_zoned(TimeZone::UTC)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+    fn wp(s: &str) -> WebPattern {
+        WebPattern::parse(s).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+    fn page(u: &str) -> Page {
+        Page::parse(u, None).unwrap_or_else(|| unreachable!())
+    }
+
+    fn state_with(item: BlockItem) -> State {
+        let mut s = State::default();
+        s.items.push(item);
+        s
+    }
+
+    #[test]
+    fn blocker_blocks_and_allow_carves_out() {
+        let mut i = BlockItem::new(ItemId(1), "yt");
+        i.web.block.insert(wp("youtube.com"));
+        i.web.allow.insert(wp("youtube.com/feed/subscriptions"));
+        let s = state_with(i);
+        let now = at("2026-12-07T10:00");
+        let e = evaluate(&s, &UsageLedger::default(), &now);
+        let p = PresetLibrary::new();
+        assert_eq!(
+            page_verdict(&s, &e, &p, &page("https://www.youtube.com/shorts/x")),
+            PageVerdict::Block { item: ItemId(1) }
+        );
+        assert_eq!(
+            page_verdict(&s, &e, &p, &page("https://youtube.com/feed/subscriptions")),
+            PageVerdict::Allow
+        );
+        // The allow rule means hosts-level blocking of youtube.com must be skipped.
+        assert!(hosts_domains(&s, &e, &p).is_empty());
+    }
+
+    #[test]
+    fn hosts_lists_plain_domains_with_variants() {
+        let mut i = BlockItem::new(ItemId(1), "social");
+        i.web.block.insert(wp("reddit.com"));
+        i.web.block.insert(wp("x.com/home"));
+        let s = state_with(i);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        let h = hosts_domains(&s, &e, &PresetLibrary::new());
+        assert_eq!(
+            h.into_iter().collect::<Vec<_>>(),
+            vec!["m.reddit.com", "reddit.com", "www.reddit.com"]
+        );
+    }
+
+    #[test]
+    fn focus_blocks_everything_but_allowlist() {
+        let mut i = BlockItem::new(ItemId(1), "deep work");
+        i.kind = ItemKind::Focus;
+        i.web.allow.insert(wp("docs.rs"));
+        let s = state_with(i);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        let p = PresetLibrary::new();
+        assert_eq!(
+            page_verdict(&s, &e, &p, &page("https://docs.rs/tokio")),
+            PageVerdict::Allow
+        );
+        assert!(matches!(
+            page_verdict(&s, &e, &p, &page("https://news.ycombinator.com/")),
+            PageVerdict::Block { .. }
+        ));
+        assert_eq!(
+            page_verdict(&s, &e, &p, &page("chrome://newtab/")),
+            PageVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn schedule_and_allowance() {
+        let mut i = BlockItem::new(ItemId(1), "work hours");
+        i.web.block.insert(wp("reddit.com"));
+        i.schedule = Schedule::Weekly(WeekSchedule::on_days(
+            &[0],
+            &["09:00-17:00".parse().unwrap_or(crate::TimeRange::WHOLE_DAY)],
+        ));
+        i.allowance = Allowance::Daily { minutes: 1 };
+        let s = state_with(i);
+        let mut u = UsageLedger::default();
+        let p = PresetLibrary::new();
+        let r = page("https://reddit.com/");
+        // Monday 2026-12-07, 08:00: outside the schedule.
+        let e = evaluate(&s, &u, &at("2026-12-07T08:00"));
+        assert_eq!(page_verdict(&s, &e, &p, &r), PageVerdict::Allow);
+        // 10:00: in schedule, allowance left, so usage counts.
+        let now = at("2026-12-07T10:00");
+        let e = evaluate(&s, &u, &now);
+        assert_eq!(
+            page_verdict(&s, &e, &p, &r),
+            PageVerdict::Count {
+                items: vec![ItemId(1)]
+            }
+        );
+        u.record(ItemId(1), &s.items[0].allowance, 60, &now);
+        let e = evaluate(&s, &u, &now);
+        assert_eq!(
+            page_verdict(&s, &e, &p, &r),
+            PageVerdict::Block { item: ItemId(1) }
+        );
+    }
+
+    #[test]
+    fn presets_match_by_suffix() {
+        let pr = Preset::from_lines("# comment\n0.0.0.0 badsite.com\nother.net\n");
+        let mut lib = PresetLibrary::new();
+        lib.insert("adult".into(), pr);
+        let mut i = BlockItem::new(ItemId(1), "adult");
+        i.web.presets.insert("adult".into());
+        let s = state_with(i);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        assert!(matches!(
+            page_verdict(&s, &e, &lib, &page("https://cdn.badsite.com/x")),
+            PageVerdict::Block { .. }
+        ));
+        assert!(hosts_domains(&s, &e, &lib).contains("other.net"));
+    }
+
+    #[test]
+    fn youtube_channels() {
+        let mut i = BlockItem::new(ItemId(1), "yt");
+        i.web.youtube_channels.insert("@MrBeast".into());
+        let s = state_with(i);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        let lib = PresetLibrary::new();
+        assert!(matches!(
+            page_verdict(
+                &s,
+                &e,
+                &lib,
+                &page("https://www.youtube.com/@mrbeast/videos")
+            ),
+            PageVerdict::Block { .. }
+        ));
+        let watch = page("https://www.youtube.com/watch?v=1").with_channel(Some("@MrBeast".into()));
+        assert!(matches!(
+            page_verdict(&s, &e, &lib, &watch),
+            PageVerdict::Block { .. }
+        ));
+        let other =
+            page("https://www.youtube.com/watch?v=2").with_channel(Some("@veritasium".into()));
+        assert_eq!(page_verdict(&s, &e, &lib, &other), PageVerdict::Allow);
+    }
+
+    #[test]
+    fn finished_and_paused() {
+        let now = at("2026-12-07T10:00");
+        let mut i = BlockItem::new(ItemId(1), "x");
+        i.web.block.insert(wp("x.com"));
+        i.ends_at = Some(now.timestamp());
+        assert_eq!(
+            item_status(&i, &UsageLedger::default(), &now),
+            ItemStatus::Finished
+        );
+        i.ends_at = None;
+        let later = now
+            .timestamp()
+            .checked_add(jiff::SignedDuration::from_mins(5))
+            .unwrap_or(now.timestamp());
+        i.paused_until = Some(later);
+        assert_eq!(
+            item_status(&i, &UsageLedger::default(), &now),
+            ItemStatus::Paused { until: later }
+        );
+    }
+}

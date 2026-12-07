@@ -1,0 +1,15 @@
+{
+  "id": "reddit",
+  "name": "Reddit: no home feed",
+  "hosts": [
+    "reddit.com"
+  ],
+  "description": "Hides the Home, Popular and All feeds. Individual posts and subreddits you open directly still work.",
+  "css": "shreddit-feed, #siteTable, [data-testid='frontpage-sidebar'], aside[aria-label='Popular communities'], recent-posts { display: none !important; }",
+  "redirects": [
+    {
+      "from": "^/(r/(popular|all))?/?$",
+      "to": "/message/inbox/"
+    }
+  ]
+}

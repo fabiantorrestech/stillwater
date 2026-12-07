@@ -1,0 +1,13 @@
+{
+  "name": "Gaming",
+  "description": "Game stores, Steam and game sites.",
+  "targets": [
+    "preset:gaming",
+    "steam",
+    "exe:lutris",
+    "flatpak:com.valvesoftware.Steam",
+    "flatpak:net.lutris.Lutris",
+    "flatpak:com.heroicgameslauncher.hgl"
+  ],
+  "focus": false
+}

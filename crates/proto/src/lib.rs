@@ -1,0 +1,476 @@
+//! Wire protocol for the control socket (`/run/stillwater/ctl.sock`).
+//!
+//! One JSON object per line in each direction: a [`Request`] from the
+//! client, a [`Response`] from the daemon. Python and JavaScript clients use
+//! the same shapes (see `docs/PROTOCOL.md`).
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use stillwater_core::engine::ItemStatus;
+use stillwater_core::item::{BlockItem, ItemId, Settings};
+use stillwater_core::lock::{LockKind, LockNeeds};
+
+pub const CTL_SOCKET: &str = "/run/stillwater/ctl.sock";
+
+/// Something that opens a lock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Proof {
+    /// The code previously shown by `RequestUnlock`.
+    Code { code: String },
+    /// The friend password.
+    Friend { password: String },
+}
+
+/// Which lock a request targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum LockTarget {
+    Item(ItemId),
+    Protection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    Status,
+    GetItem {
+        id: ItemId,
+    },
+    /// Create an item. `id`, lock state and other daemon-owned fields are
+    /// ignored and assigned by the daemon.
+    CreateItem {
+        item: BlockItem,
+    },
+    /// Replace an item. Loosening needs its lock open.
+    UpdateItem {
+        item: BlockItem,
+    },
+    DeleteItem {
+        id: ItemId,
+    },
+    /// Pause for some minutes (a loosening).
+    Pause {
+        id: ItemId,
+        minutes: u32,
+    },
+    /// Ask what a lock needs; for code locks this also issues a fresh code,
+    /// and for cooldown locks it starts the cooldown.
+    RequestUnlock {
+        target: LockTarget,
+    },
+    Unlock {
+        target: LockTarget,
+        proof: Proof,
+    },
+    /// Close a lock again straight away.
+    Relock {
+        target: LockTarget,
+    },
+    GetSettings,
+    UpdateSettings {
+        settings: Settings,
+    },
+    /// Disable every item. Needs every relevant lock open, or the friend
+    /// password when it is a master key.
+    EmergencyStop {
+        proof: Option<Proof>,
+    },
+    /// Set the friend password (≥ 17 characters). Replacing an existing one
+    /// needs the current one.
+    SetFriendPassword {
+        password: String,
+        current: Option<String>,
+    },
+    /// Generate a random friend password of 32, 64 or 128 characters; it is
+    /// returned once and never stored in plain text.
+    GenerateFriendPassword {
+        length: u16,
+        current: Option<String>,
+    },
+    FriendStatus,
+    /// Whether uninstalling is currently allowed.
+    CanUninstall,
+    /// Store (or with `None`, remove) the API key for a cloud image
+    /// filter. Root-only on disk; never sent back.
+    SetVisionApiKey {
+        key: Option<String>,
+    },
+    /// Turn admin rights off for `minutes` (the first time: a 5-minute
+    /// trial; at most 24 h). Can only be extended, never shortened.
+    /// `harden_boot` also removes GRUB's recovery entries.
+    Nuclear {
+        minutes: u32,
+        #[serde(default)]
+        harden_boot: bool,
+    },
+    /// End nuclear mode early: needs the friend password.
+    NuclearRelease {
+        password: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemView {
+    pub item: BlockItem,
+    pub status: ItemStatus,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusView {
+    pub now: Timestamp,
+    pub items: Vec<ItemView>,
+    pub hosts_entries: usize,
+    pub friend_password_set: bool,
+    pub version: String,
+    /// Whether the watcher is connected to the daemon.
+    #[serde(default)]
+    pub watcher_connected: bool,
+    /// Browser extensions currently connected (as last reported).
+    #[serde(default)]
+    pub extensions: Vec<watch::ExtensionReport>,
+    /// An API key for cloud image filtering is stored.
+    #[serde(default)]
+    pub vision_key_set: bool,
+    /// Admin rights are off until then (nuclear mode).
+    #[serde(default)]
+    pub nuclear_until: Option<Timestamp>,
+    /// The 5-minute nuclear trial has been completed.
+    #[serde(default)]
+    pub nuclear_trial_done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnlockInfo {
+    Needs {
+        needs: LockNeeds,
+    },
+    /// A code to type back. Shown once; a new request issues a new code.
+    Code {
+        code: String,
+        expires: Timestamp,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum Reply {
+    Pong {
+        version: String,
+    },
+    Status(StatusView),
+    Item(ItemView),
+    Created {
+        id: ItemId,
+    },
+    Done,
+    Unlock(UnlockInfo),
+    Settings {
+        settings: Settings,
+    },
+    GeneratedPassword {
+        password: String,
+    },
+    FriendStatus {
+        set: bool,
+        locked_out_until: Option<Timestamp>,
+    },
+    CanUninstall {
+        allowed: bool,
+        reason: Option<String>,
+    },
+    Nuclear {
+        until: Timestamp,
+        trial: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    NotFound,
+    /// The change loosens something and its lock is closed.
+    Locked,
+    /// Wrong code or password.
+    WrongProof,
+    /// Too many wrong attempts; try later.
+    RateLimited,
+    PermissionDenied,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Response {
+    Ok { reply: Reply },
+    Error { code: ErrorCode, message: String },
+}
+
+impl Response {
+    pub fn ok(reply: Reply) -> Self {
+        Self::Ok { reply }
+    }
+    pub fn err(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Lock kinds a client may ask for, re-exported for convenience.
+pub type RequestedLock = LockKind;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_reply_round_trips() {
+        use stillwater_core::lock::LockNeeds;
+        let replies = vec![
+            Reply::Unlock(UnlockInfo::Needs {
+                needs: LockNeeds::Friend,
+            }),
+            Reply::Unlock(UnlockInfo::Code {
+                code: "abc".into(),
+                expires: Timestamp::UNIX_EPOCH,
+            }),
+            Reply::Done,
+            Reply::Created { id: ItemId(1) },
+        ];
+        for r in replies {
+            let s = serde_json::to_string(&Response::ok(r)).unwrap_or_default();
+            assert!(serde_json::from_str::<Response>(&s).is_ok(), "{s}");
+        }
+    }
+
+    #[test]
+    fn request_shape_is_stable() {
+        let r = Request::Pause {
+            id: ItemId(3),
+            minutes: 5,
+        };
+        let s = serde_json::to_string(&r).unwrap_or_default();
+        assert_eq!(s, r#"{"op":"pause","id":3,"minutes":5}"#);
+        let t = Request::RequestUnlock {
+            target: LockTarget::Protection,
+        };
+        assert_eq!(
+            serde_json::to_string(&t).unwrap_or_default(),
+            r#"{"op":"request_unlock","target":{"type":"protection"}}"#
+        );
+    }
+}
+
+/// Messages between the daemon and the watcher (`/run/stillwater/watch.sock`).
+pub mod watch {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Serialize};
+    use stillwater_core::engine::ItemStatus;
+    use stillwater_core::item::{ItemId, State};
+
+    pub const WATCH_SOCKET: &str = "/run/stillwater/watch.sock";
+
+    /// Everything the watcher needs to judge pages and windows.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Snapshot {
+        pub rev: u64,
+        pub state: State,
+        pub status: BTreeMap<ItemId, ItemStatus>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ToWatch {
+        Snapshot(Snapshot),
+        /// Where to find the user's X display. `xauthority` is a copy the
+        /// daemon made readable by the watcher.
+        Display {
+            display: String,
+            xauthority: String,
+        },
+        NoDisplay,
+        /// Answer to `WhoOwnsPort`.
+        PortOwner {
+            port: u16,
+            pid: Option<i32>,
+            /// Browser identity the daemon verified for that process.
+            browser: Option<String>,
+        },
+    }
+
+    /// One browser's extension as seen by the watcher.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ExtensionReport {
+        pub browser: String,
+        /// Process id of the browser that owns the connection, if known.
+        pub pid: Option<i32>,
+        pub version: String,
+        pub incognito_allowed: bool,
+        /// `admin` when force-installed by policy.
+        pub install_type: String,
+        pub seconds_since_seen: u64,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum FromWatch {
+        /// Seconds of use to add to items' allowances.
+        Usage {
+            items: Vec<(ItemId, u64)>,
+        },
+        /// Close a window's process because a window rule matched.
+        Close {
+            pid: i32,
+            item: ItemId,
+            reason: String,
+        },
+        Extensions {
+            list: Vec<ExtensionReport>,
+        },
+        /// Peer-attestation question: which process owns this local TCP port?
+        WhoOwnsPort {
+            port: u16,
+        },
+    }
+}
+
+/// Messages between the browser extension and the watcher (WebSocket,
+/// `ws://127.0.0.1:47600`).
+pub mod ext {
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    pub const WS_PORT: u16 = 47600;
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum FromExt {
+        Hello {
+            browser: String,
+            version: String,
+            #[serde(default)]
+            incognito_allowed: bool,
+            #[serde(default)]
+            install_type: String,
+        },
+        /// An image to classify for the blur filter: base64 JPEG/PNG,
+        /// already downsized by the extension.
+        Image {
+            req: u64,
+            data: String,
+        },
+        /// Should this page be blocked?
+        Check {
+            req: u64,
+            url: String,
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            channel: Option<String>,
+        },
+        /// The active tab of the focused browser window, sent every few
+        /// seconds and on change; used for allowances.
+        Active {
+            url: Option<String>,
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            audible: bool,
+            #[serde(default)]
+            focused: bool,
+            #[serde(default)]
+            incognito_allowed: bool,
+        },
+        Pong {
+            nonce: String,
+        },
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ToExt {
+        Verdict {
+            req: u64,
+            block: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            page: Option<BlockPage>,
+        },
+        /// Network rules to install (declarativeNetRequest dynamic rules).
+        Rules {
+            rev: u64,
+            rules: Vec<Value>,
+            fail_closed: bool,
+        },
+        /// Policy changed: re-check every open tab.
+        Recheck,
+        /// Content features for pages (doom-scroll packs, SafeSearch).
+        Features {
+            features: Value,
+        },
+        Ping {
+            nonce: String,
+        },
+        /// Answer to `Image`.
+        ImageVerdict {
+            req: u64,
+            verdict: super::vision::Verdict,
+        },
+    }
+
+    /// What the block page shows.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct BlockPage {
+        pub item: u64,
+        pub name: String,
+        pub reminders: Vec<String>,
+        pub until: Option<String>,
+    }
+}
+
+/// Messages between the watcher and stillwater-vision
+/// (`/run/stillwater-vision/vision.sock`), one JSON object per line.
+pub mod vision {
+    use serde::{Deserialize, Serialize};
+    use stillwater_core::item::ImageFilter;
+
+    pub const VISION_SOCKET: &str = "/run/stillwater-vision/vision.sock";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Verdict {
+        /// Keep it blurred.
+        Blur,
+        /// Safe: show it.
+        Show,
+        /// The filter is off or paused (battery, budget): show it.
+        Skip,
+        /// Could not decide now (queue full, backend error): keep blurred,
+        /// the extension may ask again later.
+        Retry,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ToVision {
+        Configure { config: ImageFilter },
+        Classify { id: u64, data: String },
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum FromVision {
+        Result {
+            id: u64,
+            verdict: Verdict,
+            score: Option<f32>,
+            cached: bool,
+        },
+    }
+}
