@@ -99,6 +99,8 @@ pub struct Daemon {
     tz: TimeZone,
     backends: Backends,
     pending_codes: BTreeMap<LockTarget, PendingCode>,
+    /// Password locks: no new guess before this time after a wrong one.
+    password_wait: BTreeMap<LockTarget, Timestamp>,
     /// Codes handed out for breaks, by item.
     break_codes: BTreeMap<ItemId, PendingCode>,
     /// pid → when to escalate to SIGKILL.
@@ -257,6 +259,7 @@ impl Daemon {
             backends,
             pending_codes: BTreeMap::new(),
             break_codes: BTreeMap::new(),
+            password_wait: BTreeMap::new(),
             terminating: BTreeMap::new(),
             hosts_entries: 0,
             state_rev: 0,
@@ -1053,8 +1056,28 @@ impl Daemon {
         Ok(Reply::Nuclear { until: end, trial })
     }
 
+    /// Password locks: hash a new password; never keep it in the clear.
+    fn prepare_password(kind: &mut LockKind) -> Result<(), (ErrorCode, String)> {
+        if let LockKind::Password { phc, new_password } = kind {
+            if let Some(pw) = new_password.take() {
+                if pw.chars().count() < stillwater_core::lock::MIN_LOCK_PASSWORD_CHARS {
+                    return Err(bad(format!(
+                        "a lock password needs at least {} characters",
+                        stillwater_core::lock::MIN_LOCK_PASSWORD_CHARS
+                    )));
+                }
+                *phc =
+                    crate::secrets::FriendSecret::hash(&pw).map_err(|e| internal(e.to_string()))?;
+            } else if phc.is_empty() {
+                return Err(bad("a password lock needs a password"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_new_lock(item: &mut BlockItem, now: Timestamp) -> Result<(), (ErrorCode, String)> {
-        if let Some(l) = &item.lock {
+        if let Some(l) = &mut item.lock {
+            Self::prepare_password(&mut l.kind)?;
             let mut fresh = Lock::new(l.kind.clone()).map_err(|e| bad(e.to_string()))?;
             fresh.hold_while_active = l.hold_while_active;
             if let LockKind::Until { at } = fresh.kind
@@ -1510,6 +1533,20 @@ impl Daemon {
                 }
                 self.pending_codes.remove(&target);
             }
+            Proof::Password { password } => {
+                let LockKind::Password { phc, .. } = &lock.kind else {
+                    return Err(bad("this lock does not take a password"));
+                };
+                if self.password_wait.get(&target).is_some_and(|t| *t > now) {
+                    return Err(bad("wait a few seconds before trying again"));
+                }
+                if !crate::secrets::FriendSecret::matches(phc, password) {
+                    let wait = now.checked_add(SignedDuration::from_secs(5)).unwrap_or(now);
+                    self.password_wait.insert(target, wait);
+                    return Err((ErrorCode::WrongProof, "wrong password".into()));
+                }
+                self.password_wait.remove(&target);
+            }
             Proof::Friend { password } => {
                 if !self.friend_opens(&lock) {
                     return Err(bad("the friend password does not open this lock"));
@@ -1533,6 +1570,7 @@ impl Daemon {
             (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
             (_, Some(n)) => {
                 let hold = n.hold_while_active;
+                Self::prepare_password(&mut n.kind)?;
                 *n = Lock::new(n.kind.clone()).map_err(|e| bad(e.to_string()))?;
                 n.hold_while_active = hold;
             }
@@ -2846,6 +2884,59 @@ mod tests {
             r.ok(R::RequestUnlock { target: t }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
+    }
+
+    #[test]
+    fn password_lock() {
+        let mut r = Rig::new();
+        let mut i = item("p", &["x.com"]);
+        i.lock = Some(
+            Lock::new(LockKind::Password {
+                phc: String::new(),
+                new_password: Some("short".into()),
+            })
+            .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        assert_eq!(
+            r.err(R::CreateItem { item: i.clone() }),
+            ErrorCode::BadRequest
+        );
+        if let Some(l) = &mut i.lock {
+            l.kind = LockKind::Password {
+                phc: String::new(),
+                new_password: Some("hunter22".into()),
+            };
+        }
+        let id = r.create(i);
+        let stored = r.d.state.item(id).and_then(|i| i.lock.clone());
+        let Some(LockKind::Password { phc, new_password }) = stored.map(|l| l.kind) else {
+            unreachable!()
+        };
+        assert!(phc.starts_with("$argon2") && new_password.is_none());
+        assert!(
+            !serde_json::to_string(&r.d.state)
+                .unwrap_or_default()
+                .contains("hunter22")
+        );
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        let target = LockTarget::Item(id);
+        assert_eq!(
+            r.err(R::Unlock {
+                target,
+                proof: Proof::Password {
+                    password: "wrong-one".into()
+                }
+            }),
+            ErrorCode::WrongProof
+        );
+        r.advance(6);
+        r.ok(R::Unlock {
+            target,
+            proof: Proof::Password {
+                password: "hunter22".into(),
+            },
+        });
+        r.ok(R::DeleteItem { id });
     }
 
     #[test]

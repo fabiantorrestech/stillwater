@@ -48,6 +48,8 @@ pub enum Proof {
     Code { code: String },
     /// The friend password.
     Friend { password: String },
+    /// Your own lock password (password locks).
+    Password { password: String },
 }
 
 /// Which lock a request targets.

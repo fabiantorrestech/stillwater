@@ -75,6 +75,42 @@ def ask_secret(parent: Gtk.Window | None, title: str, prompt: str) -> str | None
     return text if r == Gtk.ResponseType.OK and text else None
 
 
+def ask_new_password(parent: Gtk.Window | None) -> str | None:
+    """A new lock password, typed twice."""
+    d = Gtk.Dialog(title="Lock password", transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    box = d.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(12)
+    box.add(
+        Gtk.Label(
+            label="Choose a password for this lock (at least 6 characters). It works best if someone else picks it and keeps it.",
+            xalign=0,
+            wrap=True,
+            max_width_chars=50,
+        )
+    )
+    a = Gtk.Entry(visibility=False, width_chars=40)
+    b = Gtk.Entry(visibility=False, activates_default=True, width_chars=40, placeholder_text="again")
+    box.add(a)
+    box.add(b)
+    d.show_all()
+    while True:
+        r = d.run()
+        if r != Gtk.ResponseType.OK:
+            d.destroy()
+            return None
+        if len(a.get_text()) < 6:
+            message(d, "Too short", "Use at least 6 characters.")
+        elif a.get_text() != b.get_text():
+            message(d, "The passwords differ", "Type the same password twice.")
+        else:
+            pw = a.get_text()
+            d.destroy()
+            return pw
+
+
 # ------------------------------------------------------------------ durations
 
 
@@ -267,6 +303,16 @@ def run_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any]
             return False
         try:
             client.unlock(target, {"type": "friend", "password": pw})
+            return True
+        except DaemonError as e:
+            error(parent, e)
+            return False
+    if t == "password":
+        pw = ask_secret(parent, "Lock password", "This lock opens with its password.")
+        if not pw:
+            return False
+        try:
+            client.unlock(target, {"type": "password", "password": pw})
             return True
         except DaemonError as e:
             error(parent, e)
@@ -831,6 +877,7 @@ class ItemEditor(Gtk.Dialog):
             ("code", "Random code to type"),
             ("cooldown", "Cooldown (wait before unlocking)"),
             ("friend", "Friend password"),
+            ("password", "A password of your own"),
             ("restart", "Restart the computer to unlock"),
             ("outside_schedule", "Only unlocks outside its schedule"),
         ):
@@ -1009,6 +1056,15 @@ class ItemEditor(Gtk.Dialog):
         old = (self.item or {}).get("lock")
         if k == "until" and old:
             new["lock"] = old
+        elif k == "password" and old and old["kind"]["type"] == "password":
+            new["lock"] = dict(old, hold_while_active=self.lock_hold.get_active())
+        elif k == "password":
+            pw = ask_new_password(self)
+            if not pw:
+                raise ValueError("no lock password was set")
+            lk = model.lock_kind("password", password=pw)
+            lk["hold_while_active"] = self.lock_hold.get_active()
+            new["lock"] = lk
         else:
             lk = model.lock_kind(k, length=int(self.code_len.get_value()), wait_minutes=int(self.wait.get_value()))
             if old and lk and old["kind"] == lk["kind"]:

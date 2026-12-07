@@ -46,7 +46,19 @@ pub enum LockKind {
     Friend,
     Restart,
     OutsideSchedule,
+    /// Your own password (at least 6 characters). Only its Argon2 hash is
+    /// kept; `new_password` is how a client sets it; the daemon hashes it
+    /// and drops it before storing.
+    Password {
+        #[serde(default)]
+        phc: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_password: Option<String>,
+    },
 }
+
+/// Shortest own password for a password lock.
+pub const MIN_LOCK_PASSWORD_CHARS: usize = 6;
 
 fn default_relock() -> u64 {
     DEFAULT_RELOCK_SECS
@@ -98,6 +110,8 @@ pub enum LockNeeds {
     Restart,
     /// Opens when the item's schedule is not active.
     OutsideSchedule,
+    /// Your own lock password.
+    Password,
 }
 
 fn secs(n: u64) -> SignedDuration {
@@ -175,6 +189,7 @@ impl Lock {
             },
             LockKind::Code { length } => LockNeeds::Code { length: *length },
             LockKind::Friend => LockNeeds::Friend,
+            LockKind::Password { .. } => LockNeeds::Password,
             LockKind::Restart => {
                 if self.state.restarted {
                     LockNeeds::Open { until: None }
@@ -247,6 +262,7 @@ impl Lock {
                 },
             ) => nw >= ow && nr <= or,
             (LockKind::Code { length: n }, LockKind::Code { length: o }) => n >= o,
+            (LockKind::Password { phc: n, .. }, LockKind::Password { phc: o, .. }) => n == o,
             _ => false,
         }
     }

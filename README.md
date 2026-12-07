@@ -53,6 +53,7 @@ The enforcement runs as a root service. While a block is locked, the account you
   | Cooldown | After a wait you choose |
   | Until | Not before a set time |
   | Friend password | Someone you trust types it in |
+  | Your own password | A password set for this lock (`--lock password`); only its Argon2 hash is kept |
   | Restart | Only after the computer has been restarted |
   | Outside schedule | Only while the block's schedule is not active |
 

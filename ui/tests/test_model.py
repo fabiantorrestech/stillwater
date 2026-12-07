@@ -246,3 +246,9 @@ def test_rolling_allowance_text():
     item = model.new_item("x", model.Targets(web=["a.com"]))
     item["allowance"] = {"type": "rolling", "minutes": 30, "hours": 3}
     assert "in any 3 h" in model.schedule_text(item)
+
+
+def test_password_lock_kind():
+    lk = model.lock_kind("password", password="secret1")
+    assert lk == {"kind": {"type": "password", "new_password": "secret1"}}
+    assert model.lock_text({"kind": {"type": "password", "phc": "x"}}) == "Your password"

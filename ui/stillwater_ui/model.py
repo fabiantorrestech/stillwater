@@ -189,9 +189,21 @@ def parse_time(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
-def lock_kind(kind: str, *, length: int = 32, wait_minutes: int = 30, relock_minutes: int = 60, until: datetime | None = None) -> dict[str, Any] | None:
+def lock_kind(
+    kind: str,
+    *,
+    length: int = 32,
+    wait_minutes: int = 30,
+    relock_minutes: int = 60,
+    until: datetime | None = None,
+    password: str | None = None,
+) -> dict[str, Any] | None:
     if kind == "none":
         return None
+    if kind == "password":
+        if not password:
+            raise ValueError("a password lock needs a password")
+        return {"kind": {"type": "password", "new_password": password}}
     if kind == "code":
         return {"kind": {"type": "code", "length": length}}
     if kind == "cooldown":
@@ -426,6 +438,8 @@ def lock_text(lock: dict[str, Any] | None) -> str:
         text = "Restart the computer"
     elif t == "outside_schedule":
         text = "Only outside its schedule"
+    elif t == "password":
+        text = "Your password"
     else:
         text = t
     return text + (", never while in force" if lock.get("hold_while_active") else "")

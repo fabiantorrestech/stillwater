@@ -54,7 +54,7 @@ enum Cmd {
         duration: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// none | until | code[:LEN] | cooldown:DURATION | friend | restart | schedule; add +hold to never open while the block is in force. Timed blocks default to `until`.
+        /// none | until | code[:LEN] | cooldown:DURATION | friend | password | restart | schedule; add +hold to never open while the block is in force. Timed blocks default to `until`.
         #[arg(long)]
         lock: Option<String>,
         /// Allowed time before blocking, e.g. 30 (minutes), 45m, 2h. Per day
@@ -603,8 +603,18 @@ fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
         "friend" => LockKind::Friend,
         "restart" => LockKind::Restart,
         "schedule" => LockKind::OutsideSchedule,
+        "password" => {
+            let pw = prompt_secret("Lock password (at least 6 characters): ")?;
+            if prompt_secret("Again: ")? != pw {
+                bail!("the passwords differ");
+            }
+            LockKind::Password {
+                phc: String::new(),
+                new_password: Some(pw),
+            }
+        }
         other => bail!(
-            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION, friend, restart or schedule (add +hold to never open while the block is in force)"
+            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION, friend, password, restart or schedule (add +hold to never open while the block is in force)"
         ),
     };
     let mut lock = Lock::new(kind)?;
@@ -786,6 +796,7 @@ fn lock_text(l: Option<&Lock>) -> String {
         Some(LockKind::Friend) => "friend password".into(),
         Some(LockKind::Restart) => "restart the computer".into(),
         Some(LockKind::OutsideSchedule) => "only outside its schedule".into(),
+        Some(LockKind::Password { .. }) => "your password".into(),
     };
     if l.is_some_and(|l| l.hold_while_active) {
         format!("{text}, never while in force")
@@ -1052,6 +1063,14 @@ fn unlock(c: &mut Client, target: LockTarget) -> Result<()> {
             }
             LockNeeds::Restart => {
                 println!("Locked until the computer restarts. Restart, then try again.");
+            }
+            LockNeeds::Password => {
+                let pw = prompt_secret("Lock password: ")?;
+                c.call(&Request::Unlock {
+                    target,
+                    proof: Proof::Password { password: pw },
+                })?;
+                println!("Unlocked for 5 minutes.");
             }
             LockNeeds::OutsideSchedule => {
                 println!(

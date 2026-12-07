@@ -811,6 +811,7 @@ class MainWindow(Gtk.ApplicationWindow):
             ("cooldown", "Cooldown (wait before unlocking)"),
             ("code", "Random code to type"),
             ("friend", "Friend password"),
+            ("password", "A password of your own"),
             ("restart", "Restart the computer to unlock"),
         ):
             self.s_lock_kind.append(k, t)
@@ -1286,6 +1287,11 @@ class MainWindow(Gtk.ApplicationWindow):
             s["protection_lock"] = model.lock_kind("until", until=end)
         elif kind == "cooldown":
             s["protection_lock"] = model.lock_kind("cooldown", wait_minutes=minutes)
+        elif kind == "password":
+            pw = dialogs.ask_new_password(self)
+            if not pw:
+                return
+            s["protection_lock"] = model.lock_kind("password", password=pw)
         else:
             s["protection_lock"] = model.lock_kind(kind)
         try:

@@ -116,6 +116,27 @@ impl FriendSecret {
     }
 
     /// Check a guess, applying and persisting the back-off.
+    /// Argon2id hash (PHC string) of a password.
+    pub fn hash(password: &str) -> Result<String, SecretError> {
+        let mut salt_bytes = [0u8; 16];
+        rand::rng().fill(&mut salt_bytes);
+        let salt =
+            SaltString::encode_b64(&salt_bytes).map_err(|e| SecretError::Hash(e.to_string()))?;
+        Ok(Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|e| SecretError::Hash(e.to_string()))?
+            .to_string())
+    }
+
+    /// Check a password against a PHC string.
+    pub fn matches(phc: &str, guess: &str) -> bool {
+        PasswordHash::new(phc).is_ok_and(|p| {
+            Argon2::default()
+                .verify_password(guess.as_bytes(), &p)
+                .is_ok()
+        })
+    }
+
     pub fn verify(&mut self, guess: &str, now: Timestamp) -> Result<(), SecretError> {
         let phc = self.data.phc.clone().ok_or(SecretError::NotSet)?;
         if let Some(t) = self.locked_out_until(now) {
