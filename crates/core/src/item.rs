@@ -285,10 +285,18 @@ impl Autostart {
 
 /// A gentle prompt in front of an item's allowance.
 ///
-/// It only does something when the item has a time allowance: you pass the
-/// prompt to spend allowed time (only time actually on the site counts),
-/// and once the allowance is used up the item blocks. An item that blocks
-/// the whole time stays fully blocked: the stricter rule wins.
+/// It only does something when the item has an allowance other than
+/// `None`:
+///
+/// - With a time allowance you pass the prompt to spend allowed time (only
+///   time actually on the site counts), and once the allowance is used up
+///   the item blocks.
+/// - With an `Unlimited` allowance every visit goes through the prompt and
+///   ends after `max_minutes`, with `per_day` and `cooldown_secs` honoured,
+///   but there is no budget to use up.
+///
+/// An item that blocks the whole time stays fully blocked: the stricter
+/// rule wins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
     /// Seconds to wait before you may continue.
@@ -441,6 +449,19 @@ impl BlockItem {
             return Err(PolicyError::Item(format!(
                 "keyword {k:?} is shorter than {MIN_KEYWORD_LEN} characters"
             )));
+        }
+        if let Allowance::Daily { minutes, period } = self.allowance {
+            if minutes == 0 {
+                return Err(PolicyError::Item(
+                    "an allowance needs at least 1 minute".into(),
+                ));
+            }
+            if minutes > period.max_minutes() {
+                return Err(PolicyError::Item(format!(
+                    "an allowance can't be more than {}",
+                    period.length_text()
+                )));
+            }
         }
         if let Allowance::Rotate {
             allowed_minutes,
@@ -845,6 +866,51 @@ mod tests {
         s.items[0].web.presets.insert("adult".into());
         s.migrate(); // already current: untouched
         assert!(s.items[0].web.presets.contains("adult"));
+    }
+
+    #[test]
+    fn allowance_limits_are_checked() {
+        use crate::allowance::Period;
+        let with = |a: Allowance| {
+            let mut i = BlockItem::new(ItemId(1), "a");
+            i.allowance = a;
+            i.validate()
+        };
+        let daily = |minutes, period| Allowance::Daily { minutes, period };
+        // 30 hours a day is impossible.
+        let err = with(daily(30 * 60, Period::Day))
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("can't be more than 24 hours a day")),
+            "{err:?}"
+        );
+        assert!(with(daily(0, Period::Day)).is_err());
+        assert!(with(daily(1, Period::Day)).is_ok());
+        assert!(with(daily(1440, Period::Day)).is_ok());
+        assert!(with(daily(1441, Period::Day)).is_err());
+        assert!(with(daily(10_080, Period::Week)).is_ok());
+        assert!(with(daily(10_081, Period::Week)).is_err());
+        assert!(with(daily(44_640, Period::Month)).is_ok());
+        assert!(with(daily(44_641, Period::Month)).is_err());
+        // Unlimited is valid with or without a prompt.
+        assert!(with(Allowance::Unlimited).is_ok());
+        let mut i = BlockItem::new(ItemId(1), "a");
+        i.allowance = Allowance::Unlimited;
+        i.prompt = Some(Prompt {
+            wait_secs: 30,
+            ask_intent: true,
+            max_minutes: 15,
+            per_day: 3,
+            cooldown_secs: 3600,
+        });
+        assert!(i.validate().is_ok());
+        // An old document with an impossible allowance still loads (the
+        // daemon only refuses it when it is created or changed).
+        let json = r#"{"id":1,"name":"a","allowance":{"type":"daily","minutes":1800}}"#;
+        let old: Result<BlockItem, _> = serde_json::from_str(json);
+        assert!(old.is_ok_and(|i| i.validate().is_err()));
     }
 
     #[test]

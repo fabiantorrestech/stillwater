@@ -3779,6 +3779,77 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_allowance_and_impossible_ones() {
+        use stillwater_core::allowance::{Allowance, Period};
+        let mut r = Rig::new();
+        // "30 hours a day" is refused, from the UI, the CLI or a backup.
+        let mut bad_one = item("too much", &["reddit.com"]);
+        bad_one.allowance = Allowance::Daily {
+            minutes: 30 * 60,
+            period: Period::Day,
+        };
+        assert_eq!(
+            r.err(R::CreateItem { item: bad_one }),
+            ErrorCode::BadRequest
+        );
+        // Unlimited behind a prompt: a visit opens like any other.
+        let mut i = item("yt", &["youtube.com"]);
+        i.allowance = Allowance::Unlimited;
+        i.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 0,
+            ask_intent: false,
+            max_minutes: 15,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        let until = r
+            .now()
+            .checked_add(SignedDuration::from_hours(2))
+            .unwrap_or(r.now());
+        i.lock = Some(Lock {
+            kind: LockKind::Until { at: until },
+            state: stillwater_core::LockState::default(),
+            hold_while_active: false,
+        });
+        let id = r.create(i);
+        r.d.tick();
+        assert!(matches!(
+            r.get(id).status,
+            ItemStatus::Gated {
+                remaining_secs: None,
+                ..
+            }
+        ));
+        r.ok(R::OpenPrompt { id });
+        r.ok(R::StartSession {
+            id,
+            minutes: 15,
+            intent: String::new(),
+        });
+        assert!(matches!(
+            r.get(id).status,
+            ItemStatus::Allowed {
+                remaining_secs: 900
+            }
+        ));
+        // Locked: dropping the prompt loosens; a time allowance tightens.
+        let v = r.get(id).item;
+        let mut no_prompt = v.clone();
+        no_prompt.prompt = None;
+        assert_eq!(r.err(R::UpdateItem { item: no_prompt }), ErrorCode::Locked);
+        let mut daily = v.clone();
+        daily.allowance = Allowance::Daily {
+            minutes: 30,
+            period: Period::Day,
+        };
+        r.ok(R::UpdateItem {
+            item: daily.clone(),
+        });
+        // ...and going back to unlimited is refused while locked.
+        assert_eq!(r.err(R::UpdateItem { item: v }), ErrorCode::Locked);
+    }
+
+    #[test]
     fn export_import_round_trip() {
         let mut r = Rig::new();
         let mut locked = item("locked", &["reddit.com"]);

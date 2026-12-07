@@ -1,5 +1,5 @@
 //! Allowances (per day, week or month), rotating allowed/blocked cycles,
-//! and sessions opened through a gentle prompt.
+//! unlimited allowances, and sessions opened through a gentle prompt.
 
 use std::collections::BTreeMap;
 
@@ -15,8 +15,15 @@ pub enum Allowance {
     /// Blocked whenever the item is in force.
     #[default]
     None,
+    /// Allowed with no time budget while the item is in force (the
+    /// loosest allowance). With a gentle prompt every visit still goes
+    /// through the prompt and ends after its `max_minutes`, with its
+    /// `per_day` and `cooldown_secs` honoured; it is never used up.
+    /// Without a prompt the item blocks nothing.
+    Unlimited,
     /// Allowed for `minutes` of use per `period`, then blocked until the
-    /// next period starts.
+    /// next period starts. `minutes` is 1 to the period's length
+    /// ([`Period::max_minutes`]).
     Daily {
         minutes: u32,
         #[serde(default)]
@@ -72,6 +79,24 @@ impl Period {
         }
     }
 
+    /// Most minutes a period holds (a month counts as 31 days).
+    pub fn max_minutes(self) -> u32 {
+        match self {
+            Self::Day => 24 * 60,
+            Self::Week => 7 * 24 * 60,
+            Self::Month => 31 * 24 * 60,
+        }
+    }
+
+    /// The period's whole length in words, for error messages.
+    pub fn length_text(self) -> &'static str {
+        match self {
+            Self::Day => "24 hours a day",
+            Self::Week => "7 days a week",
+            Self::Month => "31 days a month",
+        }
+    }
+
     pub fn noun(self) -> &'static str {
         match self {
             Self::Day => "day",
@@ -83,10 +108,13 @@ impl Period {
 
 impl Allowance {
     /// True when `self` never allows more use than `other`.
+    ///
+    /// `None` is the strictest and `Unlimited` the loosest. (A prompt in
+    /// front of the allowance is judged separately.)
     pub fn is_at_most(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::None, _) => true,
-            (_, Self::None) => false,
+            (Self::None, _) | (_, Self::Unlimited) => true,
+            (Self::Unlimited, _) | (_, Self::None) => false,
             // A different period restarts the count (used time is kept per
             // period), so only fewer minutes in the same period is stricter.
             (
@@ -162,6 +190,9 @@ pub enum AllowanceState {
     Remaining { secs: u64 },
     /// Used up; blocked until this instant (midnight or end of the block phase).
     Exhausted { until: Option<Timestamp> },
+    /// Unlimited allowance: never used up. Allowed while in force, or
+    /// through the gentle prompt if the item has one.
+    Unlimited,
 }
 
 /// Time let in through a gentle prompt.
@@ -242,11 +273,12 @@ impl UsageLedger {
         }
     }
 
-    /// Seconds used in the current period (time allowances only).
+    /// Seconds used in the current period (time allowances only; 0 for
+    /// none and unlimited).
     pub fn used(&self, id: ItemId, allowance: &Allowance, now: &Zoned) -> u64 {
         let usage = self.items.get(&id);
         match allowance {
-            Allowance::None => 0,
+            Allowance::None | Allowance::Unlimited => 0,
             Allowance::Daily { period, .. } => usage
                 .filter(|u| u.day == Some(period.start(now.date())))
                 .map_or(0, |u| u.used_secs),
@@ -270,6 +302,7 @@ impl UsageLedger {
         let usage = self.items.get(&id);
         match allowance {
             Allowance::None => AllowanceState::NoAllowance,
+            Allowance::Unlimited => AllowanceState::Unlimited,
             Allowance::Daily { minutes, period } => {
                 let limit = u64::from(*minutes) * 60;
                 let used = self.used(id, allowance, now);
@@ -325,7 +358,8 @@ impl UsageLedger {
         let today = now.date();
         let entry = self.items.entry(id).or_default();
         match allowance {
-            Allowance::None => {}
+            // Nothing to count against: no budget to use up.
+            Allowance::None | Allowance::Unlimited => {}
             Allowance::Daily { period, .. } => {
                 let start = period.start(today);
                 if entry.day != Some(start) {
@@ -479,6 +513,51 @@ mod tests {
         let old: Allowance =
             serde_json::from_str(r#"{"type":"daily","minutes":5}"#).unwrap_or_default();
         assert_eq!(old, d(5, Period::Day));
+    }
+
+    #[test]
+    fn unlimited_is_loosest_and_never_used_up() {
+        let u = Allowance::Unlimited;
+        let json = serde_json::to_string(&u).unwrap_or_default();
+        assert_eq!(json, r#"{"type":"unlimited"}"#);
+        assert_eq!(
+            serde_json::from_str::<Allowance>(&json).unwrap_or_default(),
+            u
+        );
+        let others = [
+            Allowance::None,
+            Allowance::Daily {
+                minutes: 1440,
+                period: Period::Day,
+            },
+            Allowance::Daily {
+                minutes: 44_640,
+                period: Period::Month,
+            },
+            Allowance::Rotate {
+                allowed_minutes: 50,
+                blocked_minutes: 10,
+            },
+            Allowance::Rolling {
+                minutes: 60,
+                hours: 3,
+            },
+        ];
+        for o in &others {
+            assert!(o.is_at_most(&u), "{o:?} should be at most unlimited");
+            assert!(!u.is_at_most(o), "unlimited should not be at most {o:?}");
+        }
+        assert!(u.is_at_most(&u));
+        let mut l = UsageLedger::default();
+        let id = ItemId(1);
+        let now = at("2026-12-07T10:00");
+        l.record(id, &u, 100_000, &now);
+        assert_eq!(l.state(id, &u, &now), AllowanceState::Unlimited);
+        assert_eq!(l.used(id, &u, &now), 0);
+        assert_eq!(
+            serde_json::to_string(&AllowanceState::Unlimited).unwrap_or_default(),
+            r#"{"type":"unlimited"}"#
+        );
     }
 
     #[test]

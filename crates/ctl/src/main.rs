@@ -58,14 +58,16 @@ enum Cmd {
         #[arg(long)]
         lock: Option<String>,
         /// Allowed time before blocking, e.g. 30 (minutes), 45m, 2h. Per day
-        /// unless --per says otherwise.
+        /// unless --per says otherwise. `unlimited`: allowed with no time
+        /// limit (with --prompt, every visit goes through the prompt).
         #[arg(long, conflicts_with = "rotate")]
         daily: Option<String>,
         /// The allowance period: day | week | month, or a rolling window of
         /// hours such as `3h` (that much use in any 3 hours).
         #[arg(long, requires = "daily")]
         per: Option<String>,
-        /// Gentle prompt in front of an allowance (needs --daily):
+        /// Gentle prompt in front of an allowance (needs --daily, which may
+        /// be `unlimited`):
         /// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h = wait 30 s, say
         /// why, then up to 15 min, 3 times a day, 1 h between visits.
         #[arg(long, requires = "daily")]
@@ -734,6 +736,7 @@ fn fmt_status(s: &ItemStatus) -> String {
             "allowed, {} left",
             fmt_minutes((*remaining_secs / 60) as usize)
         ),
+        ItemStatus::Unlimited => "allowed, no time limit".into(),
         ItemStatus::Blocking { until: Some(t) } => format!("BLOCKING until {}", fmt_time(*t)),
         ItemStatus::Blocking { until: None } => "BLOCKING".into(),
         ItemStatus::Gated {
@@ -854,6 +857,32 @@ fn print_cycle_and_autostart(v: &ItemView) {
     }
 }
 
+/// The allowance line of `show` (none for "blocked the whole time" or a
+/// rotating allowance, which the summary line already describes).
+fn allowance_line(v: &ItemView) -> Option<String> {
+    let used = fmt_minutes((v.used_secs / 60) as usize);
+    match &v.item.allowance {
+        Allowance::Unlimited => Some(format!(
+            "unlimited{}",
+            if v.item.prompt.is_some() {
+                " (every visit goes through the gentle prompt)"
+            } else {
+                " (nothing is blocked)"
+            }
+        )),
+        Allowance::Daily { minutes, period } => Some(format!(
+            "{used} used of {} per {}",
+            fmt_minutes(*minutes as usize),
+            period.noun()
+        )),
+        Allowance::Rolling { minutes, hours } => Some(format!(
+            "{used} used of {} in any {hours} hours",
+            fmt_minutes(*minutes as usize),
+        )),
+        Allowance::None | Allowance::Rotate { .. } => None,
+    }
+}
+
 fn print_view(v: &ItemView) {
     let i = &v.item;
     println!(
@@ -889,13 +918,8 @@ fn print_view(v: &ItemView) {
     if !how.is_empty() {
         println!("    {}", how.join(", "));
     }
-    if let Allowance::Daily { minutes, period } = &i.allowance {
-        println!(
-            "    allowance: {} used of {} per {}",
-            fmt_minutes((v.used_secs / 60) as usize),
-            fmt_minutes(*minutes as usize),
-            period.noun()
-        );
+    if let Some(a) = allowance_line(v) {
+        println!("    allowance: {a}");
     }
     if let Some(b) = &i.breaks {
         println!(
@@ -912,13 +936,6 @@ fn print_view(v: &ItemView) {
             } else {
                 String::new()
             }
-        );
-    }
-    if let Allowance::Rolling { minutes, hours } = &i.allowance {
-        println!(
-            "    allowance: {} used of {} in any {hours} hours",
-            fmt_minutes((v.used_secs / 60) as usize),
-            fmt_minutes(*minutes as usize),
         );
     }
     if let Some(p) = &i.prompt {
@@ -972,6 +989,40 @@ fn parse_minutes(s: &str) -> Result<u32> {
     }
     let d = parse_duration(s)?;
     u32::try_from(d.as_secs() / 60).map_err(|e| anyhow!("{e}"))
+}
+
+/// `--daily AMOUNT [--per PERIOD]`: minutes or a duration per day, week or
+/// month, in a rolling window of hours (`3h`), or `unlimited`.
+fn parse_allowance(amount: &str, per: Option<&str>) -> Result<Allowance> {
+    use stillwater_core::allowance::Period;
+    if amount.eq_ignore_ascii_case("unlimited") {
+        if per.is_some() {
+            bail!("--per does not go with --daily unlimited");
+        }
+        return Ok(Allowance::Unlimited);
+    }
+    let minutes = parse_minutes(amount)?;
+    Ok(match per {
+        None | Some("day") => Allowance::Daily {
+            minutes,
+            period: Period::Day,
+        },
+        Some("week") => Allowance::Daily {
+            minutes,
+            period: Period::Week,
+        },
+        Some("month") => Allowance::Daily {
+            minutes,
+            period: Period::Month,
+        },
+        Some(h) => Allowance::Rolling {
+            minutes,
+            hours: h
+                .strip_suffix('h')
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| anyhow!("--per: day, week, month or hours such as 3h"))?,
+        },
+    })
 }
 
 /// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h.
@@ -1228,30 +1279,7 @@ fn run() -> Result<()> {
                 item.ends_at = Some(Timestamp::now().checked_add(parse_duration(d)?)?);
             }
             if let Some(m) = daily {
-                let minutes = parse_minutes(&m)?;
-                item.allowance = match per.as_deref() {
-                    None | Some("day") => Allowance::Daily {
-                        minutes,
-                        period: stillwater_core::allowance::Period::Day,
-                    },
-                    Some("week") => Allowance::Daily {
-                        minutes,
-                        period: stillwater_core::allowance::Period::Week,
-                    },
-                    Some("month") => Allowance::Daily {
-                        minutes,
-                        period: stillwater_core::allowance::Period::Month,
-                    },
-                    Some(h) => Allowance::Rolling {
-                        minutes,
-                        hours: h
-                            .strip_suffix('h')
-                            .and_then(|n| n.parse().ok())
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("--per: day, week, month or hours such as 3h")
-                            })?,
-                    },
-                };
+                item.allowance = parse_allowance(&m, per.as_deref())?;
             }
             if let Some(p) = prompt {
                 item.prompt = Some(parse_prompt(&p, !no_intent)?);
@@ -1870,6 +1898,34 @@ mod tests {
             read_blocklist(t),
             vec!["ads.example.com", "reddit.com", "tiktok.com"]
         );
+    }
+
+    #[test]
+    fn allowance_flags() -> Result<()> {
+        use stillwater_core::allowance::Period;
+        assert_eq!(parse_allowance("unlimited", None)?, Allowance::Unlimited);
+        assert_eq!(parse_allowance("Unlimited", None)?, Allowance::Unlimited);
+        assert!(parse_allowance("unlimited", Some("week")).is_err());
+        assert_eq!(
+            parse_allowance("2h", Some("week"))?,
+            Allowance::Daily {
+                minutes: 120,
+                period: Period::Week
+            }
+        );
+        assert_eq!(
+            parse_allowance("30", Some("3h"))?,
+            Allowance::Rolling {
+                minutes: 30,
+                hours: 3
+            }
+        );
+        assert!(parse_allowance("30", Some("fortnight")).is_err());
+        // The CLI parses "30 hours a day"; the daemon's validation refuses it.
+        let mut item = BlockItem::new(ItemId(0), "x");
+        item.allowance = parse_allowance("30h", None)?;
+        assert!(item.validate().is_err());
+        Ok(())
     }
 
     #[test]
