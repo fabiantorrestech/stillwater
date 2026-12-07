@@ -33,6 +33,16 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
 | `save_network` | `key`, `label`, `add_to?` |
 | `rename_network` | `id`, `label` |
 | `forget_network` | `id` |
+| `list_networks` | `rescan`, `saved_only` (skip asking NetworkManager; only saved networks) |
+| `device` / `device_release` | `action`, `minutes` / `password` (device blocks) |
+| `writer_done` | `id` (a Writer session's goal is met; held for its first 5 minutes) |
+| `request_break` / `take_break` | `id` / `id`, `code` |
+| `open_prompt` | `id` (starts the prompt's wait; only while the rule is behind its prompt) |
+| `start_session` / `end_session` | `id`, `minutes`, `intent` / `id` |
+| `start_round` | `id` (a Pomodoro round you start yourself) |
+| `dismiss_app_prompt` | `id` |
+| `lists` / `refresh_lists` | — (downloaded lists and their state / download again) |
+| `stats` / `clear_stats` | `days` / — |
 
 - `target` is `{"type":"item","id":3}` or `{"type":"protection"}`.
 - `proof` is `{"type":"code","code":"…"}`, `{"type":"friend","password":"…"}` or `{"type":"password","password":"…"}`. See [Locks](#locks) for locks with several kinds.

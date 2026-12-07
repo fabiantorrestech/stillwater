@@ -203,13 +203,11 @@ impl Allowance {
                     period: pb,
                 },
             ) => a <= b && pa == pb,
-            (
-                Self::Daily { minutes: a, .. },
-                Self::Rotate {
-                    allowed_minutes: b, ..
-                },
-            ) => a <= b,
-            (Self::Rotate { .. }, Self::Daily { .. }) => false,
+            // Switching between rotating and daily counting starts the
+            // count afresh (a running blocked phase would be lifted), so it
+            // never counts as stricter.
+            (Self::Daily { .. }, Self::Rotate { .. })
+            | (Self::Rotate { .. }, Self::Daily { .. }) => false,
             // Switching between rolling and calendar counting starts the
             // count afresh, so it never counts as stricter.
             (

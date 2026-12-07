@@ -213,6 +213,7 @@ async fn run(args: Args) -> Result<()> {
                 info!("stopping");
                 let mut d = daemon.lock().await;
                 let now = jiff::Timestamp::now();
+                d.resume_held();
                 d.save_runtime(now);
                 break;
             }

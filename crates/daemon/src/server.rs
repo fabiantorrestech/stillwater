@@ -13,7 +13,8 @@ use tracing::{debug, warn};
 use crate::daemon::Daemon;
 
 /// Longest accepted request line.
-const MAX_LINE: usize = 256 * 1024;
+// Big enough for a backup with many rules (dates, long site lists).
+const MAX_LINE: usize = 8 * 1024 * 1024;
 
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     if path.exists() {

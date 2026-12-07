@@ -352,19 +352,30 @@ fn second(
         let Ok(h) = hub.lock() else {
             return (counted, closes, minimizes);
         };
-        let tab = h
+        // Only connections the daemon attested as this browser count (a
+        // fake client claiming to be one can't hide the real tab), and any
+        // fresh focused tab on a counted page counts, not just the newest.
+        // (If none is attested yet, e.g. just after start, use what there is.)
+        let any_attested = h
             .conns
             .values()
-            .filter(|c| c.browser == browser)
+            .any(|c| c.browser == browser && c.attested_browser.as_deref() == Some(browser));
+        for t in h
+            .conns
+            .values()
+            .filter(|c| {
+                c.browser == browser
+                    && (!any_attested || c.attested_browser.as_deref() == Some(browser))
+            })
             .filter_map(|c| c.active.as_ref())
             .filter(|t| t.focused && t.at.elapsed() < FRESH)
-            .max_by_key(|t| t.at);
-        if let Some(t) = tab
-            && (!away || t.audible)
-            && let Some(url) = &t.url
-            && let PageVerdict::Count { items } = p.verdict(url, t.title.as_deref(), None)
         {
-            counted.extend(items);
+            if (!away || t.audible)
+                && let Some(url) = &t.url
+                && let PageVerdict::Count { items } = p.verdict(url, t.title.as_deref(), None)
+            {
+                counted.extend(items);
+            }
         }
     } else if !away {
         let proc_ = active.info.pid.and_then(proc_info);

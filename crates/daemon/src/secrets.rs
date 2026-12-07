@@ -128,8 +128,24 @@ impl FriendSecret {
             .to_string())
     }
 
+    /// Whether a PHC string is one this daemon makes (Argon2id with the
+    /// default cost). Anything else could be made costly enough to stall
+    /// the daemon while it is checked.
+    pub fn is_our_hash(phc: &str) -> bool {
+        let d = argon2::Params::default();
+        PasswordHash::new(phc).is_ok_and(|p| {
+            p.algorithm.as_str() == "argon2id"
+                && argon2::Params::try_from(&p).is_ok_and(|q| {
+                    q.m_cost() == d.m_cost() && q.t_cost() == d.t_cost() && q.p_cost() == d.p_cost()
+                })
+        })
+    }
+
     /// Check a password against a PHC string.
     pub fn matches(phc: &str, guess: &str) -> bool {
+        if !Self::is_our_hash(phc) {
+            return false;
+        }
         PasswordHash::new(phc).is_ok_and(|p| {
             Argon2::default()
                 .verify_password(guess.as_bytes(), &p)

@@ -41,6 +41,14 @@
 | Spoof the access point MAC too (hostapd, a configurable router) | **Nothing** | Possible with some effort; use `only`/`anywhere` instead of `except` for what matters most |
 | Join a different network (phone tether) to leave an "only on" item | **Nothing**, by design | `only` means "only there"; a confirmed different network releases it |
 | Loosen places on a locked item, or forget its network | Classified like any other change | Only "in force in more places" passes while locked |
+| Turn on "the friend password opens every lock" while a lock is closed | Refused while any rule's lock or the settings lock is closed | |
+| Send a password lock with a costly hash to stall the daemon | Only hashes Stillwater makes (default Argon2id cost) are accepted | |
+| Start a blocked program through a link called `sudo`, `sshd`, `login`… | Protected names count only when the program really is that one, from a system folder | |
+| A fake extension client hides the real tab from allowance counting | Only connections the daemon attested as the browser count | |
+| Serve the prompt's wait during a visit or before it ends | The wait only runs while the rule is behind its prompt, and must start after the last visit ended | |
+| Delete a locked rule that is switched off | Refused like any locked rule | |
+| End a Writer session early with a raw `writer_done` | **Partly**: honoured after its first 5 minutes | The daemon can't count words; the Writer window says when the goal is met |
+| Keep a counted site in a window that isn't focused, or idle, to use it uncounted | **Not counted** | Allowance time counts for the window in front while you're active (or a tab playing sound) |
 | Restore a backup without its password | Items come back needing networks: in force everywhere | Picking networks again on a locked item waits for the lock |
 | Delete or damage the encrypted networks file or its key | Items whose networks vanish need networks again: in force everywhere | Needs root |
 

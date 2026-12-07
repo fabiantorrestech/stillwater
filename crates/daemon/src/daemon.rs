@@ -69,6 +69,46 @@ const PROTECTED_COMMS: &[&str] = &[
     "sshd",
 ];
 
+/// Each of your lists is valid and has a name of its own (two with one
+/// name would overwrite each other's downloads).
+fn check_custom_lists(
+    lists: &std::collections::BTreeSet<stillwater_core::item::CustomList>,
+) -> Result<(), (ErrorCode, String)> {
+    let mut names = std::collections::BTreeSet::new();
+    for l in lists {
+        l.validate().map_err(|e| bad(e.to_string()))?;
+        if !names.insert(l.name.as_str()) {
+            return Err(bad(format!(
+                "two of your lists are called {:?}; give one another name",
+                l.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A process that is never killed: one of the protected names, and really
+/// that program (installed in a system folder under that name), not
+/// something renamed or linked to look like it.
+fn is_protected(p: &ProcInfo) -> bool {
+    let comm = p.comm.as_str();
+    if !PROTECTED_COMMS.contains(&comm) {
+        return false;
+    }
+    let Some(exe) = p.exe.as_deref().map(|e| e.trim_end_matches(" (deleted)")) else {
+        return false;
+    };
+    let system = ["/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/"]
+        .iter()
+        .any(|d| exe.starts_with(d));
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    // Stillwater's window is a Python script: its program is Python.
+    let same = base == comm
+        || (comm.len() == 15 && base.starts_with(comm))
+        || (comm.starts_with("stillwater") && base.starts_with("python"));
+    system && same
+}
+
 pub struct Backends {
     pub hosts: Box<dyn HostsBackend>,
     pub procs: Box<dyn ProcessTable>,
@@ -254,6 +294,9 @@ fn restore_phc(new: &mut Option<Lock>, old: Option<&Lock>) {
 fn drop_past_until(lock: &mut Option<Lock>, now: Timestamp) {
     if let Some(l) = lock
         && l.until_at().is_some_and(|at| at <= now)
+        // "Never while in force" on a lock that is only the until: the
+        // until is what carries it, so it stays.
+        && !(l.hold_while_active && l.kinds.len() == 1)
     {
         l.kinds.retain(|k| k.step() != StepKind::Until);
         if l.kinds.is_empty() {
@@ -799,10 +842,25 @@ impl Daemon {
         else {
             return 0;
         };
-        // A wait that ended more than half an hour ago without being used
-        // starts over; a wait still running is kept (leave and come back).
+        // The wait only runs while the prompt is what stands in the way
+        // (not during a visit, a re-entry wait or outside the rule's
+        // times), so it can't be served in advance.
+        let gated = matches!(
+            self.evaluation(now).status.get(&id),
+            Some(stillwater_core::ItemStatus::Gated { .. })
+        );
+        if !gated {
+            return u64::try_from(wait).unwrap_or(0);
+        }
+        // A wait that ended more than half an hour ago without being used,
+        // or that began before the last visit ended, starts over; a wait
+        // still running is kept (leave and come back).
+        let last_end = self.runtime.usage.last_session_end.get(&id).copied();
         let opened = &mut self.runtime.usage.prompt_opened;
-        let stale = |t: &Timestamp| now.duration_since(*t).as_secs() > wait + PROMPT_GRACE_SECS;
+        let stale = |t: &Timestamp| {
+            now.duration_since(*t).as_secs() > wait + PROMPT_GRACE_SECS
+                || last_end.is_some_and(|e| *t < e)
+        };
         if opened.get(&id).is_none_or(stale) {
             opened.insert(id, now);
             self.save_runtime(now);
@@ -841,12 +899,18 @@ impl Daemon {
         if minutes == 0 || minutes > prompt.max_minutes {
             return Err(bad(format!("choose 1 to {} minutes", prompt.max_minutes)));
         }
+        // A wait counts only if it began after the last visit ended and
+        // hasn't gone stale.
+        let last_end = self.runtime.usage.last_session_end.get(&id).copied();
+        let grace = i64::from(prompt.wait_secs) + PROMPT_GRACE_SECS;
         let waited = self
             .runtime
             .usage
             .prompt_opened
             .get(&id)
-            .map(|t| now.duration_since(*t).as_secs());
+            .filter(|t| last_end.is_none_or(|e| **t >= e))
+            .map(|t| now.duration_since(*t).as_secs())
+            .filter(|w| *w <= grace);
         // One second of slack for clock ticks between page and daemon.
         if waited.is_none_or(|w| w + 1 < i64::from(prompt.wait_secs)) {
             let left = self.open_prompt(id, now);
@@ -880,9 +944,10 @@ impl Daemon {
                 l.state = stillwater_core::lock::LockState::default();
             }
         };
+        // Lock passwords travel as their Argon2 hash (never the password),
+        // so restoring keeps the lock as it was.
         let mut settings = self.state.settings.clone();
         strip(&mut settings.protection_lock);
-        hide_phc(&mut settings.protection_lock);
         let mut items: Vec<BlockItem> = self
             .state
             .items
@@ -892,7 +957,6 @@ impl Daemon {
             .map(|mut i| {
                 between_runs(&mut i, now);
                 strip(&mut i.lock);
-                hide_phc(&mut i.lock);
                 i.paused_until = None;
                 i.pause_from = None;
                 i.created_at = None;
@@ -1267,6 +1331,12 @@ impl Daemon {
                     crate::secrets::FriendSecret::hash(&pw).map_err(|e| internal(e.to_string()))?;
             } else if phc.is_empty() || phc == HIDDEN_PHC {
                 return Err(bad("a password lock needs a password"));
+            } else if !crate::secrets::FriendSecret::is_our_hash(phc) {
+                // Only a hash this daemon made (from a backup): a costlier
+                // one would stall the daemon each time it is checked.
+                return Err(bad(
+                    "this lock's password hash isn't one Stillwater makes; set the password again",
+                ));
             }
         }
         Ok(())
@@ -1396,8 +1466,8 @@ impl Daemon {
 
     fn delete_item(&mut self, id: ItemId, now: Timestamp) -> Res {
         let item = self.state.item(id).ok_or_else(|| not_found(id))?;
-        // An item waiting for its next autostart is still guarded.
-        if (item.enabled || item.recurs(now)) && item.is_locked(now, &self.tz) {
+        // A locked item is guarded whether it is on, off or between runs.
+        if item.is_locked(now, &self.tz) {
             return Err(locked(&format!("rule {id} ({})", item.name)));
         }
         self.state.items.retain(|i| i.id != id);
@@ -2204,9 +2274,14 @@ impl Daemon {
         if new.friend_is_master && !self.friend.is_set() {
             return Err(bad("set a friend password first"));
         }
-        for l in &new.custom_lists {
-            l.validate().map_err(|e| bad(e.to_string()))?;
+        // The friend password as a master key opens every lock: turning it
+        // on while one is closed would be a way out of it.
+        if new.friend_is_master && !old.friend_is_master && self.anything_locked(now) {
+            return Err(locked(
+                "the friend password as a master key (a rule's lock is closed)",
+            ));
         }
+        check_custom_lists(&new.custom_lists)?;
         if new.pause_delay_secs > stillwater_core::item::MAX_PAUSE_DELAY_SECS {
             return Err(bad("the pause delay can be at most 1 hour"));
         }
@@ -2372,7 +2447,7 @@ impl Daemon {
             .state
             .items
             .iter()
-            .filter(|i| (i.enabled || i.recurs(now)) && i.is_locked(now, &self.tz))
+            .filter(|i| i.is_locked(now, &self.tz))
             .map(|i| i.name.clone())
             .collect();
         if !locked.is_empty() {
@@ -2507,11 +2582,7 @@ impl Daemon {
             .protection_lock
             .as_ref()
             .is_some_and(|l| !l.is_open(now))
-            || self
-                .state
-                .items
-                .iter()
-                .any(|i| i.enabled && !i.is_finished(now) && i.is_locked(now, &self.tz))
+            || self.state.items.iter().any(|i| i.is_locked(now, &self.tz))
     }
 
     /// Presets used by items whose lock is closed (the same test as for
@@ -2630,11 +2701,22 @@ impl Daemon {
         }
     }
 
+    /// On shutdown: let every app paused behind a prompt carry on (nothing
+    /// would resume it otherwise; the prompt asks again once restarted).
+    pub fn resume_held(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        for (id, h) in held {
+            for (pid, hp) in &h.pids {
+                if self.held_state(*pid, hp.start) != HeldState::Gone {
+                    self.backends.procs.signal(*pid, Signal::SIGCONT);
+                }
+            }
+            info!(item = %id, "resumed held apps on shutdown");
+        }
+    }
+
     fn may_kill(&self, p: &ProcInfo) -> bool {
-        p.pid > 1
-            && p.uid != 0
-            && (p.uid == self.owner_uid || p.uid >= 1000)
-            && !PROTECTED_COMMS.contains(&p.comm.as_str())
+        p.pid > 1 && p.uid != 0 && (p.uid == self.owner_uid || p.uid >= 1000) && !is_protected(p)
     }
 
     fn enforce_processes(&mut self, eval: &Evaluation, now: Timestamp) {
@@ -4202,6 +4284,101 @@ mod tests {
     // ---- Combined locks (several kinds, all needed).
 
     #[allow(clippy::unnecessary_wraps)] // reads as `i.lock = combined(..)`
+    #[test]
+    fn bug_pass_1_fixes() {
+        // A costly client-made password hash is refused (it would stall
+        // the daemon each time it is checked).
+        let mut r = Rig::new();
+        let mut i = item("pw", &["x.com"]);
+        i.lock = combined(vec![LockKind::Password {
+            phc: "$argon2id$v=19$m=19456,t=40,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaA".into(),
+            new_password: None,
+        }]);
+        assert_eq!(r.err(R::CreateItem { item: i }), ErrorCode::BadRequest);
+
+        // A switched-off rule whose lock is closed can't be deleted.
+        let mut i = item("off", &["x.com"]);
+        i.lock = combined(vec![cooldown(3600)]);
+        let id = r.create(i);
+        let mut v = r.get(id).item;
+        v.enabled = false;
+        // Switching it off needs the lock open: do it the way a rule is
+        // made off (created off) instead.
+        let mut i = item("made off", &["x.com"]);
+        i.enabled = false;
+        i.lock = combined(vec![cooldown(3600)]);
+        let off = r.create(i);
+        assert_eq!(r.err(R::DeleteItem { id: off }), ErrorCode::Locked);
+        let _ = v;
+
+        // "Never while in force" stays once its until has passed.
+        let mut i = item("hold", &["x.com"]);
+        let mut l = Lock::new(LockKind::Until {
+            at: r
+                .now()
+                .checked_add(SignedDuration::from_secs(60))
+                .unwrap_or(r.now()),
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        l.hold_while_active = true;
+        i.lock = Some(l);
+        let hid = r.create(i);
+        r.advance(120);
+        let v = r.get(hid).item;
+        r.ok(R::UpdateItem { item: v.clone() });
+        assert!(r.get(hid).item.lock.is_some_and(|l| l.hold_while_active));
+        let mut off = v;
+        off.enabled = false;
+        assert_eq!(r.err(R::UpdateItem { item: off }), ErrorCode::Locked);
+
+        // Rotate -> daily on a locked rule is a loosening.
+        let mut i = item("rot", &["x.com"]);
+        i.allowance = stillwater_core::allowance::Allowance::Rotate {
+            allowed_minutes: 1,
+            blocked_minutes: 1380,
+        };
+        i.lock = combined(vec![cooldown(3600)]);
+        let rid = r.create(i);
+        let mut v = r.get(rid).item;
+        v.allowance = stillwater_core::allowance::Allowance::Daily {
+            minutes: 1,
+            period: stillwater_core::allowance::Period::Day,
+        };
+        assert_eq!(r.err(R::UpdateItem { item: v }), ErrorCode::Locked);
+
+        // Two of your lists can't share a name.
+        let mut s = Settings::default();
+        let list = |url: &str| stillwater_core::item::CustomList {
+            name: "mine".into(),
+            url: url.into(),
+        };
+        s.custom_lists.insert(list("https://a.example/list.txt"));
+        s.custom_lists.insert(list("https://b.example/list.txt"));
+        assert_eq!(
+            r.err(R::UpdateSettings { settings: s }),
+            ErrorCode::BadRequest
+        );
+    }
+
+    #[test]
+    fn protected_names_must_be_the_real_program() {
+        let p = |comm: &str, exe: &str| ProcInfo {
+            pid: 1234,
+            uid: 1000,
+            comm: comm.into(),
+            exe: Some(exe.into()),
+            argv0: None,
+            flatpak_id: None,
+        };
+        assert!(is_protected(&p("sudo", "/usr/bin/sudo")));
+        assert!(is_protected(&p("stillwater-ui", "/usr/bin/python3.12")));
+        // A browser or game started through a link called "sudo".
+        assert!(!is_protected(&p("sudo", "/usr/bin/sleep")));
+        assert!(!is_protected(&p("sshd", "/home/u/.local/bin/sshd")));
+        assert!(!is_protected(&p("brave", "/usr/bin/brave")));
+    }
+
+    #[allow(clippy::unnecessary_wraps)] // goes straight into `item.lock`
     fn combined(kinds: Vec<LockKind>) -> Option<Lock> {
         Some(Lock::with_kinds(kinds).unwrap_or_else(|e| unreachable!("{e}")))
     }
@@ -4369,14 +4546,27 @@ mod tests {
             }),
             ErrorCode::BadRequest
         );
-        r.ok(R::UpdateSettings {
-            settings: Settings {
-                friend_is_master: true,
-                ..Settings::default()
-            },
-        });
+        // Turning the master key on while a lock is closed would be a way
+        // out of it: refused.
+        let master = Settings {
+            friend_is_master: true,
+            ..Settings::default()
+        };
+        assert_eq!(
+            r.err(R::UpdateSettings {
+                settings: master.clone()
+            }),
+            ErrorCode::Locked
+        );
+        // Turned on before, it opens a combined lock on its own.
+        let mut r = Rig::new();
+        let pw = friend_password(&mut r);
+        r.ok(R::UpdateSettings { settings: master });
+        let mut i = item("combo", &["x.com"]);
+        i.lock = combined(vec![LockKind::Code { length: 8 }, LockKind::Restart]);
+        let id = r.create(i);
         let (open, _, _) = steps_of(r.ok(R::Unlock {
-            target: t,
+            target: LockTarget::Item(id),
             proof: Some(Proof::Friend { password: pw }),
             proofs: None,
         }));
@@ -4581,17 +4771,13 @@ mod tests {
             }),
             ErrorCode::BadRequest
         );
+        // The master key can't be turned on while this lock is closed.
         let s = Settings {
             friend_is_master: true,
             ..Settings::default()
         };
-        r.ok(R::UpdateSettings { settings: s });
-        r.ok(R::Unlock {
-            target: tj,
-            proof: Some(Proof::Friend { password }),
-            proofs: None,
-        });
-        r.ok(R::DeleteItem { id: jd });
+        assert_eq!(r.err(R::UpdateSettings { settings: s }), ErrorCode::Locked);
+        let _ = (password, jd, tj);
     }
 
     #[test]
@@ -5373,6 +5559,39 @@ mod tests {
             r.err(R::UpdateSettings { settings: sunday }),
             ErrorCode::Locked
         );
+    }
+
+    #[test]
+    fn prompt_wait_cannot_be_served_in_advance() {
+        let mut r = Rig::new();
+        let mut i = item("yt", &["youtube.com"]);
+        i.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 30,
+            ask_intent: false,
+            max_minutes: 15,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        i.allowance = stillwater_core::allowance::Allowance::Unlimited;
+        let id = r.create(i);
+        r.d.tick();
+        let start = R::StartSession {
+            id,
+            minutes: 1,
+            intent: String::new(),
+        };
+        r.ok(R::OpenPrompt { id });
+        r.advance(30);
+        r.ok(start.clone());
+        // During the visit, opening the prompt starts no wait.
+        r.ok(R::OpenPrompt { id });
+        r.advance(40);
+        r.ok(R::EndSession { id });
+        // Straight after the visit: the earlier wait doesn't count.
+        assert_eq!(r.err(start.clone()), ErrorCode::BadRequest);
+        r.ok(R::OpenPrompt { id });
+        r.advance(30);
+        r.ok(start);
     }
 
     #[test]

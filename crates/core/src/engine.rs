@@ -180,6 +180,13 @@ pub struct Evaluation {
 }
 
 /// The sooner of two optional times.
+fn next_midnight(now: &Zoned) -> Option<Timestamp> {
+    let day = now.date().tomorrow().ok()?;
+    day.to_zoned(now.time_zone().clone())
+        .ok()
+        .map(|z| z.timestamp())
+}
+
 fn earliest(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -233,9 +240,9 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
             .saturating_sub(usage.sessions_started(item.id, now.date()))
     });
     if session.is_none() && sessions_left == Some(0) {
-        // No passes left today.
+        // No passes left today: they come back at the next local midnight.
         return ItemStatus::Blocking {
-            until: item.ends_at,
+            until: earliest(next_midnight(now), item.ends_at),
         };
     }
     // Cooling down after the last session, or waiting before re-entry

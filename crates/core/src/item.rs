@@ -776,7 +776,7 @@ impl BlockItem {
         } = self.allowance
             && (allowed_minutes == 0
                 || blocked_minutes == 0
-                || allowed_minutes + blocked_minutes > 24 * 60)
+                || u64::from(allowed_minutes) + u64::from(blocked_minutes) > 24 * 60)
         {
             return Err(PolicyError::Item(
                 "rotating allowance needs 1–1440 minutes in total".into(),
