@@ -239,6 +239,10 @@ function ask(url, title, channel) {
 // `ctx` is what the page was checked with besides its address (title,
 // YouTube channel): the block page asks again with the same facts, or a
 // title- or channel-based rule would look lifted and send it straight back.
+// The service's own `reason` for a block (e.g. "reentry": a re-entry wait,
+// `until` is when you may come back) goes in `why`, not `reason`: `reason`
+// marks a block the extension made itself and is re-checked here, never
+// with the service.
 function blockPageUrl(url, page, overlay = false, ctx = {}) {
   const p = new URLSearchParams({ url });
   if (overlay) p.set("overlay", "1");
@@ -248,6 +252,7 @@ function blockPageUrl(url, page, overlay = false, ctx = {}) {
     p.set("item", String(page.item));
     p.set("name", page.name);
     if (page.until) p.set("until", page.until);
+    if (typeof page.reason === "string" && page.reason) p.set("why", page.reason);
     if (page.prompt) p.set("prompt", JSON.stringify(page.prompt));
     if (page.break_minutes) p.set("break", String(page.break_minutes));
     for (const r of page.reminders ?? []) p.append("r", r);

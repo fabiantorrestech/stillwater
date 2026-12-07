@@ -354,7 +354,7 @@ The `Origin` must be `chrome-extension://…` or `moz-extension://…`.
 | Extension → watcher | `hello`, `check {req,url,title,channel}`, `active {url,title,audible,focused,incognito_allowed}`, `image {req,data}`, `pong` |
 | Watcher → extension | `verdict {req,block,page}`, `rules {rev,rules,fail_closed}`, `recheck`, `features {safe_search,block_file_urls,packs,image_filter}`, `image_verdict {req,verdict}`, `ping {nonce}` |
 
-The block page (`page` in `verdict`): `{item, name, reminders, until, overlay, prompt?, break_minutes?, reason?}`. `until` (RFC 3339 or null) is when the block ends, if known. `reason` is `"reentry"` while a re-entry wait holds the rule back (then `until` is when you may come back) and absent otherwise; older extensions ignore it. The daemon's snapshot to the watcher carries `reentry` (item id → until) for this.
+The block page (`page` in `verdict`): `{item, name, reminders, until, overlay, prompt?, break_minutes?, reason?}`. `until` (RFC 3339 or null) is when the block ends, if known. `reason` is `"reentry"` while a re-entry wait holds the rule back (then `until` is when you may come back) and absent otherwise; older extensions ignore it. Since extension 0.2.11 the block page shows it ("You can come back at 10:31 (re-entry wait) — 12m 05s left"); the extension passes it to the page as `why`, because the page's `reason` parameter marks a block the extension made itself (re-checked by the extension, never asked of the service). The daemon's snapshot to the watcher carries `reentry` (item id → until) for this.
 
 ## Vision socket: `/run/stillwater-vision/vision.sock`
 
