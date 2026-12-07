@@ -995,7 +995,7 @@ class WeekEditor(Gtk.Grid):
         super().__init__(column_spacing=10, row_spacing=6)
         self.slots: dict[str, Gtk.Box] = {}
         self.empty: dict[str, Gtk.Label] = {}
-        for n, d in enumerate(model.DAYS):
+        for n, d in enumerate(model.days_in_order()):
             day = Gtk.Label(xalign=0, yalign=0, margin_top=6, width_chars=4)
             day.set_markup(f"<b>{d.title()}</b>")
             self.attach(day, 0, n, 1, 1)
@@ -1514,12 +1514,11 @@ class ItemEditor(Gtk.Dialog):
         r2.add(self.as_daily)
         days_box = Gtk.Box(spacing=0)
         days_box.get_style_context().add_class("linked")
-        self.as_days: list[Gtk.ToggleButton] = []
         on_days = set(daily["days"]) if daily else {0, 1, 2, 3, 4}
-        for n, d in enumerate(model.DAYS):
-            b = Gtk.ToggleButton(label=d[:2].title(), active=n in on_days)
-            days_box.add(b)
-            self.as_days.append(b)
+        # Indexed by weekday (0 = Monday); shown from the chosen first day.
+        self.as_days = [Gtk.ToggleButton(label=d[:2].title(), active=n in on_days) for n, d in enumerate(model.DAYS)]
+        for d in model.days_in_order():
+            days_box.add(self.as_days[model.DAYS.index(d)])
         r2.add(days_box)
         r2.add(Gtk.Label(label="at"))
         t = daily["time"] if daily else 9 * 60

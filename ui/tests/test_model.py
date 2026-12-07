@@ -416,3 +416,15 @@ def test_lock_text_for_combined_locks():
     assert model.lock_text({"kind": {"type": "friend"}}) == "Friend password"
     combo = {"kinds": [{"type": "friend"}, {"type": "cooldown", "wait_secs": 1800}, {"type": "code", "length": 64}], "hold_while_active": True}
     assert model.lock_text(combo) == "All of: friend password + cooldown (30m wait) + random code (64 characters), never while in force"
+
+
+def test_first_day_of_the_week(monkeypatch):
+    monkeypatch.setattr(model, "WEEK_START", 6)  # Sunday
+    assert model.days_in_order()[0] == "sun"
+    wed = datetime(2027, 12, 22, 15, 0).astimezone()
+    start = model.week_start(wed)
+    assert start.weekday() == 6 and start.day == 19
+    item = {"enabled": True, "schedule": {"type": "weekly", **{d: [] for d in model.DAYS}, "sun": ["09:00-10:00"], "mon": ["11:00-12:00"]}}
+    got = model.week_intervals(item, start)
+    assert (0, 540, 600) in got  # Sunday is the first column now
+    assert (1, 660, 720) in got

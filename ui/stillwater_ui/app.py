@@ -205,6 +205,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.rows: dict[int, ItemRow] = {}
         self.presets: list[str] = sorted(p.stem for p in data_dir("presets").glob("*.txt"))
         self.templates = model.load_templates(data_dir("templates"))
+        model.WEEK_START = int(model.load_prefs().get("week_start", 0)) % 7
 
         hb = Gtk.HeaderBar(show_close_button=True, title="Stillwater")
         self.set_titlebar(hb)
@@ -313,6 +314,12 @@ class MainWindow(Gtk.ApplicationWindow):
         # Writer's row is shown or hidden from Settings.
         self.nav_rows["writer"][1].set_no_show_all(True)
         return side
+
+    def _set_week_start(self, n: int) -> None:
+        model.save_prefs(week_start=n)
+        model.WEEK_START = n
+        self.week.offset = 0
+        self.week.area.queue_draw()
 
     def _show_writer_nav(self, on: bool) -> None:
         row = self.nav_rows["writer"][1]
@@ -667,6 +674,16 @@ class MainWindow(Gtk.ApplicationWindow):
         row.add(self.s_clock)
         box.add(row)
         box.add(dim("Used here, in the panel, on the block page, in notifications and by stillwaterctl."))
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="First day of the week:"))
+        first = Gtk.ComboBoxText()
+        for n, name in enumerate(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")):
+            first.append(str(n), name)
+        first.set_active_id(str(model.WEEK_START))
+        first.connect("changed", lambda w: self._set_week_start(int(w.get_active_id() or 0)))
+        row.add(first)
+        box.add(row)
+        box.add(dim("Used by the week views and the day lists in the rule editor. Weekly allowances still renew on Monday."))
         ws = Gtk.CheckButton(label="Show Writer in the sidebar", active=bool(model.load_prefs().get("writer_in_sidebar", True)))
         ws.connect("toggled", lambda w: (model.save_prefs(writer_in_sidebar=w.get_active()), self._show_writer_nav(w.get_active())))
         box.add(ws)

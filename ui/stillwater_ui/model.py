@@ -12,6 +12,14 @@ from pathlib import Path
 from typing import Any
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+# First day of the week for display (0 = Monday … 6 = Sunday), from
+# Settings > Display.
+WEEK_START = 0
+
+
+def days_in_order() -> list[str]:
+    """DAYS starting on the chosen first day of the week."""
+    return DAYS[WEEK_START:] + DAYS[:WEEK_START]
 
 
 def reveal(widget: Any) -> None:
@@ -832,6 +840,7 @@ PREFS_DEFAULTS: dict[str, Any] = {
     "saved_sessions": [],
     "dnd_saved": None,  # the notification setting to restore after Do Not Disturb
     "writer_in_sidebar": True,  # Writer as its own page in the sidebar
+    "week_start": 0,  # first day of the week: 0 = Monday … 6 = Sunday
 }
 
 
@@ -974,10 +983,10 @@ def _hhmm(t: str) -> int:
 
 
 def week_start(now: datetime) -> datetime:
-    """Local midnight on the Monday of `now`'s week."""
+    """Local midnight on the first day (Settings > Display) of `now`'s week."""
     local = now.astimezone()
-    monday = local - timedelta(days=local.weekday())
-    return monday.replace(hour=0, minute=0, second=0, microsecond=0)
+    first = local - timedelta(days=(local.weekday() - WEEK_START) % 7)
+    return first.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int, int]]:
@@ -998,7 +1007,7 @@ def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int
         if r.get("type") == "daily":
             for d in range(-1, 7):
                 day = start + timedelta(days=d)
-                if d % 7 in r.get("days", []):
+                if day.weekday() in r.get("days", []):
                     t0 = day + timedelta(minutes=int(r["time"]))
                     on.append((t0, t0 + timedelta(minutes=int(r["minutes"]))))
         elif r.get("type") == "once":
@@ -1012,7 +1021,7 @@ def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int
         for d in range(-1, 7):  # the day before, for ranges past midnight
             day = start + timedelta(days=d)
             listed = (s.get("dates") or {}).get(day.date().isoformat())
-            for r in (listed if listed is not None else s.get(DAYS[d % 7], [])):
+            for r in (listed if listed is not None else s.get(DAYS[day.weekday()], [])):
                 a, b = (_hhmm(x) for x in r.split("-"))
                 t0 = day + timedelta(minutes=a)
                 t1 = day + timedelta(minutes=b if b > a else b + 1440)
