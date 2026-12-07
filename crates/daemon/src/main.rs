@@ -141,7 +141,12 @@ async fn run(args: Args) -> Result<()> {
         .flatten()
         .map(|u| u.uid.as_raw());
     let (watch_tx, watch_rx) = tokio::sync::watch::channel(Vec::new());
-    daemon.set_watch(WatchState::new(watcher_uid, args.run_dir.clone(), watch_tx));
+    let mut watch = WatchState::new(watcher_uid, args.run_dir.clone(), watch_tx);
+    watch.extension_version = std::fs::read(args.data_dir.join("extension-unpacked/manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["version"].as_str().map(str::to_owned));
+    daemon.set_watch(watch);
     let daemon = Arc::new(Mutex::new(daemon));
     if let Some(uid) = watcher_uid {
         let l =

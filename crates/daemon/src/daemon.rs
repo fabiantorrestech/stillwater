@@ -143,6 +143,10 @@ pub struct WatchState {
     pub connected: bool,
     /// Browsers whose extension was last seen without private-window access.
     incognito_missing: std::collections::BTreeSet<String>,
+    /// Version of the extension Stillwater installed.
+    pub extension_version: Option<String>,
+    /// (browser, version) pairs already told to restart for an update.
+    stale_warned: std::collections::BTreeSet<(String, String)>,
 }
 
 impl WatchState {
@@ -1449,6 +1453,36 @@ impl Daemon {
     /// Private windows are allowed but an extension cannot run in them:
     /// ask once for "Allow in Incognito", and replace that note with a
     /// thank-you when it is turned on.
+    /// A browser still runs an older copy of the extension (browsers hold
+    /// updates back while an extension is busy, and older copies don't
+    /// ask for them): tell the user once to restart the browser.
+    fn stale_extensions(&mut self, list: &[ExtensionReport]) {
+        let Some(latest) = self.watch.extension_version.clone() else {
+            return;
+        };
+        for r in list {
+            if !version_older(&r.version, &latest)
+                || !self
+                    .watch
+                    .stale_warned
+                    .insert((r.browser.clone(), r.version.clone()))
+            {
+                continue;
+            }
+            let name = crate::guard::title(&r.browser);
+            info!(browser = %r.browser, running = %r.version, %latest, "browser runs an old extension");
+            self.backends.notifier.notify_replacing(
+                "extension-update",
+                &format!("Restart {name} to update Stillwater"),
+                &format!(
+                    "{name} is still running Stillwater's extension {} (installed: {latest}). Until it restarts, newer features such as gentle prompts on websites don't work there.",
+                    r.version
+                ),
+                false,
+            );
+        }
+    }
+
     fn incognito_changes(&mut self, list: &[ExtensionReport]) {
         if self.state.settings.private_windows
             != stillwater_core::item::PrivateWindows::WithExtension
@@ -1699,6 +1733,7 @@ impl Daemon {
             }
             FromWatch::Extensions { list } => {
                 self.incognito_changes(&list);
+                self.stale_extensions(&list);
                 self.watch.extensions = list;
                 self.watch.extensions_at = Some(self.now());
                 None
@@ -1730,6 +1765,22 @@ impl Daemon {
             }
         }
     }
+}
+
+/// `a` is an older dotted version than `b`.
+fn version_older(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> { v.split('.').map(|x| x.parse().unwrap_or(0)).collect() };
+    let (a, b) = (parse(a), parse(b));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x < y;
+        }
+    }
+    false
 }
 
 fn fmt_wait(secs: i64) -> String {
@@ -2151,6 +2202,14 @@ mod tests {
             proof: Proof::Friend { password },
         });
         r.ok(R::DeleteItem { id: jd });
+    }
+
+    #[test]
+    fn versions() {
+        assert!(version_older("0.1.4", "0.2.5"));
+        assert!(version_older("0.2", "0.2.1"));
+        assert!(!version_older("0.2.10", "0.2.5"));
+        assert!(!version_older("0.2.5", "0.2.5"));
     }
 
     #[test]
