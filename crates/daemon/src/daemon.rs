@@ -1810,30 +1810,52 @@ impl Daemon {
         Ok(Reply::Done)
     }
 
+    /// Setting or replacing the friend password. It ends device blocks and
+    /// nuclear mode and opens friend locks, so while any of them depends
+    /// on it only someone who knows the current one may change it, and a
+    /// first one can't be set while it would open something closed.
     fn authorize_friend_change(
         &mut self,
         current: Option<&str>,
         now: Timestamp,
     ) -> Result<(), (ErrorCode, String)> {
+        let device = self.runtime.device.as_ref().is_some_and(|d| d.active(now));
+        let nuclear = self
+            .backends
+            .sysconf
+            .as_ref()
+            .and_then(|s| crate::nuclear::until(&s.files, now))
+            .is_some();
+        let friend_lock = |l: Option<&Lock>| matches!(l.map(|l| &l.kind), Some(LockKind::Friend));
+        let protection = self.state.settings.protection_lock.as_ref();
         if !self.friend.is_set() {
+            let closed_friend_lock = self
+                .state
+                .items
+                .iter()
+                .any(|i| friend_lock(i.lock.as_ref()) && i.is_locked(now, &self.tz))
+                || (friend_lock(protection) && protection.is_some_and(|l| !l.is_open(now)));
+            if device || nuclear || closed_friend_lock {
+                return Err((
+                    ErrorCode::Locked,
+                    "a friend password can't be set while a device block, nuclear mode or a \
+                     friend lock is running: it would be a way to end it"
+                        .into(),
+                ));
+            }
             return Ok(());
         }
         if let Some(c) = current {
             return self.friend.verify(c, now).map_err(|e| from_secret(&e));
         }
-        let in_use = self.state.settings.friend_is_master
-            || self.state.items.iter().any(|i| {
-                !i.is_finished(now)
-                    && matches!(i.lock.as_ref().map(|l| &l.kind), Some(LockKind::Friend))
-            })
-            || matches!(
-                self.state
-                    .settings
-                    .protection_lock
-                    .as_ref()
-                    .map(|l| &l.kind),
-                Some(LockKind::Friend)
-            );
+        let in_use =
+            device
+                || nuclear
+                || self.state.settings.friend_is_master
+                || self.state.items.iter().any(|i| {
+                    (!i.is_finished(now) || i.recurs(now)) && friend_lock(i.lock.as_ref())
+                })
+                || friend_lock(protection);
         if in_use {
             return Err((
                 ErrorCode::Locked,
@@ -3531,6 +3553,99 @@ mod tests {
             proof: Proof::Friend { password },
         });
         r.ok(R::DeleteItem { id: jd });
+    }
+
+    #[test]
+    fn friend_password_cannot_be_replaced_to_end_device_or_nuclear() {
+        let mut r = Rig::new();
+        let root = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        r.d.backends.sysconf = Some(crate::sysconfig::SystemConfig::new(
+            root.path().to_owned(),
+            Box::new(stillwater_sys::sysconf::FakeRunner::default()),
+        ));
+        let later = r
+            .now()
+            .checked_add(SignedDuration::from_hours(2))
+            .unwrap_or(r.now());
+        let device = crate::device::DeviceBlock {
+            action: crate::device::DeviceAction::LockScreen,
+            started: r.now(),
+            until: later,
+        };
+        let new_pw = || "a-brand-new-friend-password".to_owned();
+        // No friend password yet: setting one during a device block would
+        // be a way to end it.
+        r.d.runtime.device = Some(device.clone());
+        assert_eq!(
+            r.err(R::SetFriendPassword {
+                password: new_pw(),
+                current: None
+            }),
+            ErrorCode::Locked
+        );
+        r.d.runtime.device = None;
+        let Reply::GeneratedPassword { password } = r.ok(R::GenerateFriendPassword {
+            length: 32,
+            current: None,
+        }) else {
+            unreachable!()
+        };
+
+        // A device block runs (from a text console, say): the password
+        // can't be replaced without the current one, so the new one does
+        // not release it.
+        r.d.runtime.device = Some(device);
+        assert_eq!(
+            r.err(R::SetFriendPassword {
+                password: new_pw(),
+                current: None
+            }),
+            ErrorCode::Locked
+        );
+        assert_eq!(
+            r.err(R::GenerateFriendPassword {
+                length: 32,
+                current: None
+            }),
+            ErrorCode::Locked
+        );
+        assert_eq!(
+            r.err(R::SetFriendPassword {
+                password: new_pw(),
+                current: Some("not-the-friend-password".into())
+            }),
+            ErrorCode::WrongProof
+        );
+        assert_eq!(
+            r.err(R::DeviceRelease { password: new_pw() }),
+            ErrorCode::WrongProof
+        );
+        r.ok(R::DeviceRelease {
+            password: password.clone(),
+        });
+
+        // Nuclear mode: the same.
+        if let Some(sc) = &r.d.backends.sysconf {
+            crate::nuclear::set_until(&sc.files, Some(later))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        assert_eq!(
+            r.err(R::SetFriendPassword {
+                password: new_pw(),
+                current: None
+            }),
+            ErrorCode::Locked
+        );
+        assert_eq!(
+            r.err(R::NuclearRelease { password: new_pw() }),
+            ErrorCode::WrongProof
+        );
+        // Knowing the current password, it may be changed.
+        r.ok(R::SetFriendPassword {
+            password: new_pw(),
+            current: Some(password),
+        });
+        r.ok(R::NuclearRelease { password: new_pw() });
     }
 
     #[test]

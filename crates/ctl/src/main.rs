@@ -1880,7 +1880,9 @@ fn current_friend(c: &mut Client) -> Result<Option<String>> {
         bail!("unexpected reply")
     };
     if set {
-        let cur = prompt_secret("Current friend password (leave empty if no lock uses it): ")?;
+        let cur = prompt_secret(
+            "Current friend password (leave empty if no lock, device block or nuclear mode uses it): ",
+        )?;
         Ok((!cur.is_empty()).then_some(cur))
     } else {
         Ok(None)
