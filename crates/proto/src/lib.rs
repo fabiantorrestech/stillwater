@@ -174,6 +174,19 @@ pub enum Request {
     Lists,
     /// Download every list again now.
     RefreshLists,
+    /// Usage statistics for the last `days` days (today included).
+    Stats {
+        days: u32,
+    },
+    /// Delete all usage statistics.
+    ClearStats,
+}
+
+/// One day of usage statistics: seconds per `site:HOST` / `app:CLASS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DayStats {
+    pub date: String,
+    pub secs: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +300,9 @@ pub enum Reply {
     },
     Lists {
         lists: Vec<ListInfo>,
+    },
+    Stats {
+        days: Vec<DayStats>,
     },
     /// Answer to `OpenPrompt`.
     Prompt {
@@ -446,6 +462,11 @@ pub mod watch {
         Usage {
             items: Vec<(ItemId, u64)>,
         },
+        /// Seconds spent per site (`site:HOST`) or app (`app:CLASS`), for
+        /// usage statistics.
+        Activity {
+            entries: Vec<(String, u64)>,
+        },
         /// Close a window's process because a window rule matched.
         Close {
             pid: i32,
@@ -519,6 +540,9 @@ pub mod ext {
             focused: bool,
             #[serde(default)]
             incognito_allowed: bool,
+            /// The tab is in a private window.
+            #[serde(default)]
+            private: bool,
         },
         Pong {
             nonce: String,

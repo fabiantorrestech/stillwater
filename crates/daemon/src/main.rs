@@ -8,6 +8,7 @@ mod nuclear;
 mod secrets;
 mod server;
 mod session;
+mod stats;
 mod store;
 mod sysconfig;
 mod watchlink;

@@ -146,6 +146,18 @@ enum Cmd {
     /// Gentle-prompt sessions: let yourself in through a block's prompt.
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Time spent per site and app (usage statistics).
+    Stats {
+        /// How many days, today included.
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// How many sites and apps to list.
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+        /// Delete all statistics.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Pomodoro started with +manual: begin the next focus round now.
     StartRound {
         id: u64,
@@ -1200,6 +1212,45 @@ fn run() -> Result<()> {
             })?;
             if !cli.json {
                 println!("Session open.");
+            }
+        }
+        Cmd::Stats { days, top, clear } => {
+            if clear {
+                c.call(&Request::ClearStats)?;
+                println!("Statistics deleted.");
+                return Ok(());
+            }
+            let Reply::Stats { days: list } = c.call(&Request::Stats { days })? else {
+                bail!("unexpected reply")
+            };
+            if cli.json {
+                return Ok(());
+            }
+            let mut totals: std::collections::BTreeMap<&str, u64> =
+                std::collections::BTreeMap::new();
+            for d in &list {
+                for (k, v) in &d.secs {
+                    *totals.entry(k.as_str()).or_default() += v;
+                }
+            }
+            let mut sorted: Vec<_> = totals.into_iter().collect();
+            sorted.sort_by_key(|kv| std::cmp::Reverse(kv.1));
+            let hm = |s: u64| format!("{}h{:02}m", s / 3600, s % 3600 / 60);
+            println!("Last {days} days:");
+            for (k, v) in sorted.iter().take(top) {
+                let (kind, name) = k.split_once(':').unwrap_or(("", k));
+                println!(
+                    "  {:>7}  {name}{}",
+                    hm(*v),
+                    if kind == "app" { " (app)" } else { "" }
+                );
+            }
+            if sorted.is_empty() {
+                println!("  nothing recorded yet");
+            }
+            println!("Per day:");
+            for d in &list {
+                println!("  {}  {}", d.date, hm(d.secs.values().sum()));
             }
         }
         Cmd::StartRound { id } => {

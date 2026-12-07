@@ -24,7 +24,7 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V4 ✅ | Do Not Disturb settings: silence notifications during focus sessions and chosen blocks | DigitalZen |
 | V4 ✅ | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |
 | V4 ✅ | On-screen countdowns (Pomodoro phase, timed blocks, blocks starting soon) in the readout | DigitalZen |
-| V5 | Usage statistics (time per site and app, charts, export, retention) | Cold Turkey |
+| V5 ✅ | Usage statistics (time per site and app, charts, export, retention) | Cold Turkey |
 | V6 | YouTube channel allowlist; hide YouTube comments / chat / sidebar; Reddit NSFW blocking | DigitalZen, Cold Turkey |
 | V6 | AI image blur on or off per block (e.g. only with the adult block) | — |
 | V6 | Monk mode for apps (allow only chosen apps) | Cold Turkey Micromanager, DigitalZen |

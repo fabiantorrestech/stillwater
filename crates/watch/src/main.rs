@@ -190,6 +190,7 @@ async fn run(args: Args) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut usage: BTreeMap<ItemId, u64> = BTreeMap::new();
+    let mut seen: BTreeMap<String, u64> = BTreeMap::new();
     let mut recently_closed: HashMap<i32, Instant> = HashMap::new();
     let mut n: u64 = 0;
     info!("stillwater-watch started");
@@ -227,6 +228,7 @@ async fn run(args: Args) -> Result<()> {
                 let xs = x_rx.borrow().clone();
                 let (counted, closes, minimizes) = second(&xs, &hub, &policy, &mut recently_closed);
                 for id in counted { *usage.entry(id).or_default() += 1; }
+                if let Some(k) = activity(&xs, &hub, &policy) { *seen.entry(k).or_default() += 1; }
                 for c in closes { let _ = out_tx.try_send(c); }
                 for w in minimizes { let _ = xcmd_tx.send(XCmd::Minimize(w)); }
                 n = n.wrapping_add(1);
@@ -237,6 +239,9 @@ async fn run(args: Args) -> Result<()> {
                     let _ = out_tx.try_send(FromWatch::Extensions { list: extension_reports(&hub) });
                     recently_closed.retain(|_, t| t.elapsed() < Duration::from_secs(10));
                 }
+                if n % 60 == 0 && !seen.is_empty() {
+                    let _ = out_tx.try_send(FromWatch::Activity { entries: std::mem::take(&mut seen).into_iter().collect() });
+                }
             }
         }
     }
@@ -245,6 +250,43 @@ async fn run(args: Args) -> Result<()> {
 
 /// One second of watching: which items' allowances the user is spending,
 /// which windows' apps to close, which windows to minimise.
+/// What you are looking at this second, for statistics: `site:HOST` or
+/// `app:CLASS`. Nothing while away (unless a tab plays sound), and
+/// private-window tabs only when the settings allow it.
+fn activity(xs: &XState, hub: &SharedHub, policy: &SharedPolicy) -> Option<String> {
+    let (keep, private_ok) = {
+        let p = policy.lock().ok()?;
+        let s = &p.state.settings;
+        (s.stats_keep_days > 0 && p.have_snapshot, s.stats_private)
+    };
+    if !keep || !xs.connected {
+        return None;
+    }
+    let active = xs.active.as_ref()?;
+    let away = xs.idle_ms >= IDLE_MS;
+    if let Some(browser) = browser_of_class(&active.info.class) {
+        let h = hub.lock().ok()?;
+        let tab = h
+            .conns
+            .values()
+            .filter(|c| c.browser == browser)
+            .filter_map(|c| c.active.as_ref())
+            .filter(|t| t.focused && t.at.elapsed() < FRESH)
+            .max_by_key(|t| t.at)?;
+        if (away && !tab.audible) || (tab.private && !private_ok) {
+            return None;
+        }
+        let page = stillwater_core::web::Page::parse(tab.url.as_deref()?, None)?;
+        let host = page.host();
+        let host = host.strip_prefix("www.").unwrap_or(&host);
+        return (!host.is_empty()).then(|| format!("site:{host}"));
+    }
+    if away || active.info.class.is_empty() {
+        return None;
+    }
+    Some(format!("app:{}", active.info.class.to_ascii_lowercase()))
+}
+
 fn second(
     xs: &XState,
     hub: &SharedHub,

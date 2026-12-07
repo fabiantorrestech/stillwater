@@ -126,6 +126,8 @@ pub struct Daemon {
     presets_rev: u64,
     /// This boot's id (`/proc/sys/kernel/random/boot_id`), for restart locks.
     pub boot_id: Option<String>,
+    /// The day old statistics were last cleaned up.
+    stats_pruned: Option<jiff::civil::Date>,
     /// Apps paused behind a gentle prompt, by item.
     held: BTreeMap<ItemId, HeldApps>,
 }
@@ -257,6 +259,7 @@ impl Daemon {
             lists: crate::lists::Lists::disabled(),
             preset_dirs: Vec::new(),
             presets_rev: 0,
+            stats_pruned: None,
             boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .ok()
                 .map(|s| s.trim().to_owned()),
@@ -482,6 +485,27 @@ impl Daemon {
             Request::EndSession { id } => {
                 self.runtime.usage.end_session(id, now);
                 self.save_runtime(now);
+                Ok(Reply::Done)
+            }
+            Request::Stats { days } => {
+                let today = self.zoned(now).date();
+                let from = today
+                    .checked_sub(jiff::Span::new().days(i64::from(days.clamp(1, 366)) - 1))
+                    .unwrap_or(today);
+                Ok(Reply::Stats {
+                    days: crate::stats::Stats::new(&self.store.dir)
+                        .range(from, today)
+                        .into_iter()
+                        .map(|(d, secs)| stillwater_proto::DayStats {
+                            date: d.to_string(),
+                            secs,
+                        })
+                        .collect(),
+                })
+            }
+            Request::ClearStats => {
+                crate::stats::Stats::new(&self.store.dir).clear();
+                info!("usage statistics deleted");
                 Ok(Reply::Done)
             }
             Request::Lists => Ok(Reply::Lists {
@@ -1964,6 +1988,23 @@ impl Daemon {
     /// A message from the watcher. Returns a reply to send back, if any.
     pub fn handle_watch(&mut self, msg: FromWatch) -> Option<ToWatch> {
         match msg {
+            FromWatch::Activity { entries } => {
+                let keep = self.state.settings.stats_keep_days;
+                if keep > 0 {
+                    let now = self.now();
+                    let today = self.zoned(now).date();
+                    let stats = crate::stats::Stats::new(&self.store.dir);
+                    let entries: Vec<_> = entries.into_iter().take(500).collect();
+                    if let Err(e) = stats.add(today, &entries) {
+                        warn!(error = %e, "could not save usage statistics");
+                    }
+                    if self.stats_pruned != Some(today) {
+                        stats.prune(keep, today);
+                        self.stats_pruned = Some(today);
+                    }
+                }
+                None
+            }
             FromWatch::Usage { items } => {
                 let now = self.now();
                 let z = self.zoned(now);

@@ -97,6 +97,14 @@ class Display(unittest.TestCase):
         self.assertTrue(wants_dnd([{"item": {"dnd": True}, "status": {"type": "blocking"}}]))
         self.assertFalse(wants_dnd([{"item": {"dnd": True}, "status": {}, "cycle": {"phase": "break"}}]))
 
+    def test_stats_totals(self):
+        from stillwater_ui import stats
+
+        days = [{"date": "2027-01-14", "secs": {"site:a.com": 60, "app:code": 3600}}, {"date": "2027-01-15", "secs": {"site:a.com": 120}}]
+        self.assertEqual(stats.totals(days), [("app:code", 3600), ("site:a.com", 180)])
+        self.assertEqual(stats.label("app:code"), "code (app)")
+        self.assertEqual(stats.fmt_hm(3660), "1h 01m")
+
     def test_week_intervals_autostart(self):
         from datetime import datetime
         start = datetime(2026, 12, 7).astimezone()  # a Monday, local

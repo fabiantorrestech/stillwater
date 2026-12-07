@@ -475,6 +475,16 @@ pub struct Settings {
     /// A pause starts this long after it is asked for.
     #[serde(default)]
     pub pause_delay_secs: u32,
+    /// Keep usage statistics this many days (0 = don't collect).
+    #[serde(default = "default_stats_days")]
+    pub stats_keep_days: u32,
+    /// Count tabs in private windows in the statistics.
+    #[serde(default)]
+    pub stats_private: bool,
+}
+
+fn default_stats_days() -> u32 {
+    90
 }
 
 /// Longest pause delay.
@@ -614,6 +624,8 @@ impl Default for Settings {
             custom_lists: BTreeSet::new(),
             pause_limit_per_day: 0,
             pause_delay_secs: 0,
+            stats_keep_days: default_stats_days(),
+            stats_private: false,
         }
     }
 }

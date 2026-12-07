@@ -327,6 +327,7 @@ async function reportActive() {
     title: tab?.title ?? null,
     audible: !!tab?.audible,
     focused,
+    private: !!tab?.incognito,
     incognito_allowed: await incognitoAllowed(),
   });
 }

@@ -251,6 +251,12 @@ class MainWindow(Gtk.ApplicationWindow):
 
         stack.add_titled(self._blocks_page(), "blocks", "Blocks")
         stack.add_titled(self._focus_page(), "focus", "Focus")
+        from .stats import StatsPage
+
+        self.stats_page = StatsPage(self, self.client)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(self.stats_page)
+        stack.add_titled(scroll, "stats", "Stats")
         stack.add_titled(self._browsers_page(), "browsers", "Browsers")
         stack.add_titled(self._settings_page(), "settings", "Settings")
         self.show_all()
@@ -291,6 +297,7 @@ class MainWindow(Gtk.ApplicationWindow):
             (
                 ("blocks", "action-unavailable-symbolic", "Blocks"),
                 ("focus", "alarm-symbolic", "Focus"),
+                ("stats", "utilities-system-monitor-symbolic", "Stats"),
                 ("browsers", "web-browser-symbolic", "Browsers"),
             )
         )
@@ -325,6 +332,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 lb.unselect_all()
         self._nav_busy = False
         self.stack.set_visible_child_name(name)
+        if name == "stats":
+            self.stats_page.load()
 
     # pages -----------------------------------------------------------------
 
@@ -593,6 +602,20 @@ class MainWindow(Gtk.ApplicationWindow):
         row.add(Gtk.Label(label="minutes after you ask for it"))
         box.add(row)
         box.add(dim("Fewer pauses or a longer delay can be set any time; the other way needs the settings lock open."))
+
+        box.add(section("Statistics"))
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Keep usage statistics for"))
+        sk = Gtk.SpinButton.new_with_range(0, 365, 30)
+        sk.connect("value-changed", lambda w: self._apply_setting("stats_keep_days", int(w.get_value())))
+        self.s_widgets["stats_keep_days"] = sk
+        row.add(sk)
+        row.add(Gtk.Label(label="days (0 = don't record)"))
+        box.add(row)
+        sp = Gtk.CheckButton(label="Count tabs in private windows too")
+        sp.connect("toggled", self._setting_toggled, "stats_private")
+        self.s_widgets["stats_private"] = sp
+        box.add(sp)
 
         box.add(section("Protection"))
         for key, text in (
@@ -894,6 +917,8 @@ class MainWindow(Gtk.ApplicationWindow):
                     w.set_value(int(s.get(k, 0)) // 60)
                 elif k == "pause_limit_per_day":
                     w.set_value(int(s.get(k, 0)))
+                elif k == "stats_keep_days":
+                    w.set_value(int(s.get(k, 90)))
                 else:
                     w.set_value(s.get(k, 40 if k == "min_intent_chars" else 5))
         for pid, cb in self.pack_checks.items():

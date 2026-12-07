@@ -25,6 +25,7 @@ pub struct ActiveTab {
     pub title: Option<String>,
     pub audible: bool,
     pub focused: bool,
+    pub private: bool,
     pub at: Instant,
 }
 
@@ -284,6 +285,7 @@ fn on_message(id: u64, m: FromExt, hub: &SharedHub, policy: &SharedPolicy) -> Ve
             audible,
             focused,
             incognito_allowed,
+            private,
         } => {
             c.incognito_allowed = incognito_allowed;
             c.active = Some(ActiveTab {
@@ -291,6 +293,7 @@ fn on_message(id: u64, m: FromExt, hub: &SharedHub, policy: &SharedPolicy) -> Ve
                 title,
                 audible,
                 focused,
+                private,
                 at: Instant::now(),
             });
             vec![]
