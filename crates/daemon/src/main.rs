@@ -62,6 +62,12 @@ struct Args {
     /// (unprivileged test runs).
     #[arg(long)]
     no_system_config: bool,
+    /// A practice copy for testing: implies --no-system-config and
+    /// --no-downloads, never signals a process (apps are left alone) and
+    /// logs notifications instead of showing them. Use with private
+    /// --state-dir/--run-dir/--hosts paths (scripts/sandbox.sh does).
+    #[arg(long)]
+    sandbox: bool,
     /// Remove browser policies, the firewall table and the DNS drop-in,
     /// then exit (used by uninstall.sh).
     #[arg(long)]
@@ -104,6 +110,11 @@ async fn run(args: Args) -> Result<()> {
         info!("system configuration removed");
         return Ok(());
     }
+    let mut args = args;
+    if args.sandbox {
+        args.no_system_config = true;
+        args.no_downloads = true;
+    }
     ensure_dir(&args.state_dir, 0o700).context("state dir")?;
     ensure_dir(&args.state_dir.join("secrets"), 0o700).context("secrets dir")?;
     ensure_dir(&args.run_dir, 0o755).context("run dir")?;
@@ -123,9 +134,17 @@ async fn run(args: Args) -> Result<()> {
         hosts: Box::new(HostsFile {
             path: args.hosts.clone(),
         }),
-        procs: Box::new(LinuxProcs::default()),
+        procs: if args.sandbox {
+            Box::new(stillwater_sys::procs::FakeProcs::default())
+        } else {
+            Box::new(LinuxProcs::default())
+        },
         clock: Box::new(SystemClock),
-        notifier: Box::new(stillwater_sys::notify::SessionNotifier::new(args.owner_uid)),
+        notifier: if args.sandbox {
+            Box::new(stillwater_sys::notify::LogNotifier::default())
+        } else {
+            Box::new(stillwater_sys::notify::SessionNotifier::new(args.owner_uid))
+        },
         sysconf: (!args.no_system_config)
             .then(|| crate::sysconfig::SystemConfig::new("/".into(), Box::new(SystemRunner))),
     };

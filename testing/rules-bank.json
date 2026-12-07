@@ -1,0 +1,784 @@
+{
+ "about": "A bank of test rules covering every setting. Times written as \"@now\", \"@now+90m\", \"@now+3h\" or \"@now+2d\" are filled in when loaded (testing/bank.py). Every name starts with \"Test: \". Sites use the reserved .test domain so nothing real is blocked.",
+ "rules": [
+  {
+   "name": "Test: sites, words and a list",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test",
+     "*.example-video.test",
+     "example.org/shorts"
+    ],
+    "allow": [],
+    "keywords": [
+     "casino"
+    ],
+    "presets": [
+     "social"
+    ],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: cover the page, with exceptions and channels",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "youtube.com"
+    ],
+    "allow": [
+     "youtube.com/feed/subscriptions"
+    ],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [
+     "@SomeChannel"
+    ],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "web_action": "overlay"
+  },
+  {
+   "name": "Test: only these YouTube channels",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": [
+     "@AllowedChannel",
+     "UCabcdefghijklmnopqrstuv"
+    ]
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: apps of every kind",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [
+    "exe:steam",
+    "flatpak:com.discordapp.Discord",
+    "class:Slack",
+    "title:Netflix"
+   ],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "app_action": "close"
+  },
+  {
+   "name": "Test: apps minimised",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [
+    "exe:gnome-calculator"
+   ],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "app_action": "minimize"
+  },
+  {
+   "name": "Test: Monk mode with apps",
+   "kind": "focus",
+   "enabled": true,
+   "web": {
+    "block": [],
+    "allow": [
+     "docs.python.org",
+     "developer.mozilla.org"
+    ],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [
+    "exe:code",
+    "exe:gnome-terminal"
+   ],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "monk_apps": true
+  },
+  {
+   "name": "Test: time slots per day",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-news.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "tue": [
+     "09:00-17:00"
+    ],
+    "wed": [],
+    "thu": [],
+    "fri": [
+     "22:00-02:00"
+    ],
+    "sat": [
+     "00:00-02:00",
+     "05:00-05:30",
+     "22:30-23:59"
+    ],
+    "sun": [
+     "00:00-24:00"
+    ]
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: 30 minutes a day behind a prompt",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "daily",
+    "minutes": 30,
+    "period": "day"
+   },
+   "reminders": [],
+   "prompt": {
+    "wait_secs": 60,
+    "ask_intent": true,
+    "max_minutes": 15,
+    "per_day": 3,
+    "cooldown_secs": 600
+   }
+  },
+  {
+   "name": "Test: 10 hours a week",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-video.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "daily",
+    "minutes": 600,
+    "period": "week"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: 100 hours a month",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-games.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "daily",
+    "minutes": 6000,
+    "period": "month"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: an hour in any 3 hours",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-chat.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "rolling",
+    "minutes": 60,
+    "hours": 3
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: rotate 10 on, 50 off",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-mail.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "rotate",
+    "allowed_minutes": 10,
+    "blocked_minutes": 50
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: allowed, behind a long prompt",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-shop.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [
+    "exe:gnome-calculator"
+   ],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "unlimited"
+   },
+   "reminders": [],
+   "prompt": {
+    "wait_secs": 432007,
+    "ask_intent": true,
+    "max_minutes": 20,
+    "per_day": 4,
+    "cooldown_secs": 3600
+   }
+  },
+  {
+   "name": "Test: allowed, no prompt",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-free.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "unlimited"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: autostart of every kind",
+   "kind": "blocker",
+   "enabled": false,
+   "web": {
+    "block": [
+     "example-news.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "autostart": [
+    {
+     "type": "sign_in",
+     "minutes": 60
+    },
+    {
+     "type": "wake",
+     "minutes": 30
+    },
+    {
+     "type": "daily",
+     "time": 1290,
+     "days": [
+      0,
+      2,
+      4
+     ],
+     "minutes": 90
+    },
+    {
+     "type": "once",
+     "at": "@now+2d",
+     "minutes": 45
+    }
+   ]
+  },
+  {
+   "name": "Test: code lock, never while in force",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [
+     "09:00-17:00"
+    ],
+    "tue": [],
+    "wed": [],
+    "thu": [],
+    "fri": [],
+    "sat": [],
+    "sun": []
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kind": {
+     "type": "code",
+     "length": 64
+    },
+    "hold_while_active": true
+   }
+  },
+  {
+   "name": "Test: cooldown lock",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kind": {
+     "type": "cooldown",
+     "wait_secs": 1800,
+     "relock_secs": 3600
+    }
+   }
+  },
+  {
+   "name": "Test: own password lock",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kind": {
+     "type": "password",
+     "new_password": "test-lock-password"
+    }
+   }
+  },
+  {
+   "name": "Test: restart lock",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kind": {
+     "type": "restart"
+    }
+   }
+  },
+  {
+   "name": "Test: outside its schedule",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [],
+    "tue": [
+     "08:00-18:00"
+    ],
+    "wed": [],
+    "thu": [],
+    "fri": [],
+    "sat": [],
+    "sun": []
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kind": {
+     "type": "outside_schedule"
+    }
+   }
+  },
+  {
+   "name": "Test: locked until later",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kind": {
+     "type": "until",
+     "at": "@now+3h"
+    }
+   }
+  },
+  {
+   "name": "Test: breaks, given and earned",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "breaks": {
+    "minutes": 5,
+    "per_day": 3,
+    "code_chars": 40,
+    "earn_every": 30
+   }
+  },
+  {
+   "name": "Test: do not disturb, blur and reminders",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [
+    "Read a chapter",
+    "Go for a walk"
+   ],
+   "dnd": true,
+   "image_blur": true
+  },
+  {
+   "name": "Test: quick block for an hour",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "ends_at": "@now+60m",
+   "lock": {
+    "kind": {
+     "type": "until",
+     "at": "@now+60m"
+    }
+   }
+  },
+  {
+   "name": "Test: Pomodoro",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [],
+    "allow": [],
+    "keywords": [],
+    "presets": [
+     "social"
+    ],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "cycle",
+    "start": "@now",
+    "work_minutes": 25,
+    "break_minutes": 5,
+    "rounds": 4,
+    "long_break_minutes": 15,
+    "long_every": 2
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "ends_at": "@now+125m"
+  },
+  {
+   "name": "Test: Writer session",
+   "kind": "focus",
+   "enabled": true,
+   "web": {
+    "block": [],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [
+    "class:stillwater-writer"
+   ],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "writer": true,
+   "monk_apps": true,
+   "ends_at": "@now+30m",
+   "lock": {
+    "kind": {
+     "type": "until",
+     "at": "@now+30m"
+    }
+   }
+  }
+ ]
+}
