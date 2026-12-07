@@ -635,7 +635,7 @@ class ItemEditor(Gtk.Dialog):
         tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         tbox.add(tf)
         hint = Gtk.Label(
-            label="One per line: reddit.com · youtube.com/shorts · *.example.com · kw:casino · yt:@channel · "
+            label="One per line: reddit.com · youtube.com/shorts · *.example.com · kw:casino · yt:@channel · yt+:@channel (only these) · "
             + "preset:"
             + "|".join(presets or ["social"])
             + " · exe:steam · flatpak:com.discordapp.Discord · class:Slack · title:Netflix",
