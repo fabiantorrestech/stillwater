@@ -1290,6 +1290,11 @@ impl Daemon {
         if change == Change::Loosen && protection_closed {
             return Err(locked("the protection settings"));
         }
+        // Tamper protection exists to guard the locks: it can't be switched
+        // off while one of them is closed.
+        if old.block_tamper_tools && !new.block_tamper_tools && self.anything_locked(now) {
+            return Err(locked("tamper protection (a block's lock is closed)"));
+        }
         if new.friend_is_master && !self.friend.is_set() {
             return Err(bad("set a friend password first"));
         }
@@ -2608,6 +2613,11 @@ mod tests {
         r.create(i);
         r.advance(1);
         assert_eq!(sigs(&r), vec![(700, Signal::SIGTERM)]);
+        let Reply::Settings { mut settings } = r.ok(R::GetSettings) else {
+            unreachable!()
+        };
+        settings.block_tamper_tools = false;
+        assert_eq!(r.err(R::UpdateSettings { settings }), ErrorCode::Locked);
     }
 
     #[test]
