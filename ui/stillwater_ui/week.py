@@ -1,5 +1,6 @@
 """Week view: when each block is in force this week (like Cold Turkey's
-schedule overview). Days down the side, hours across, one lane per block."""
+schedule overview). Days across, hours down, one lane per block in each
+day's column."""
 
 from __future__ import annotations
 
@@ -18,10 +19,10 @@ from . import model  # noqa: E402
 
 # Distinguishable colours (light and dark themes).
 PALETTE = ["#4e9a8a", "#d08c3a", "#7a6fd0", "#c4556b", "#4f8fd1", "#8aa53a", "#b0679e", "#5aa6a0", "#c9a227", "#8b6d5c"]
-LABEL_W = 90
-HEADER_H = 26
-LANE_H = 16
-DAY_PAD = 6
+LABEL_W = 56
+HEADER_H = 34
+HOUR_H = 22
+DAY_PAD = 4
 
 
 def _rgb(hex_: str) -> tuple[float, float, float]:
@@ -82,15 +83,15 @@ class WeekView(Gtk.Box):
         return max(1, len(self.items))
 
     def _resize(self) -> None:
-        day_h = self._lanes() * LANE_H + DAY_PAD * 2
-        self.area.set_size_request(560, HEADER_H + 7 * day_h + 4)
+        self.area.set_size_request(560, HEADER_H + 24 * HOUR_H + 4)
 
     def _draw(self, w: Gtk.DrawingArea, cr: cairo.Context) -> bool:
         ctx = w.get_style_context()
         fg = ctx.get_color(Gtk.StateFlags.NORMAL)
         width = w.get_allocated_width()
-        grid_w = width - LABEL_W - 8
-        day_h = self._lanes() * LANE_H + DAY_PAD * 2
+        col_w = (width - LABEL_W - 4) / 7
+        grid_h = 24 * HOUR_H
+        lane_w = max(3.0, (col_w - DAY_PAD * 2) / self._lanes())
         now = datetime.now().astimezone()
         start = model.week_start(now) + timedelta(weeks=self.offset)
         end = start + timedelta(days=6)
@@ -98,43 +99,52 @@ class WeekView(Gtk.Box):
         layout = PangoCairo.create_layout(cr)
         layout.set_font_description(Pango.FontDescription("Sans 8"))
 
-        def text(x: float, y: float, s: str, alpha: float = 0.8) -> None:
+        def text(x: float, y: float, s: str, alpha: float = 0.8, centre: float | None = None) -> None:
             layout.set_text(s, -1)
+            if centre is not None:
+                tw = layout.get_pixel_size()[0]
+                x = x + (centre - tw) / 2
             cr.set_source_rgba(fg.red, fg.green, fg.blue, alpha)
             cr.move_to(x, y)
             PangoCairo.show_layout(cr, layout)
 
-        # Hour grid.
-        for h in range(0, 25, 3):
-            x = LABEL_W + grid_w * h / 24
-            cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.15)
-            cr.set_line_width(1)
-            cr.move_to(int(x) + 0.5, HEADER_H - 4)
-            cr.line_to(int(x) + 0.5, HEADER_H + 7 * day_h)
-            cr.stroke()
-            if h < 24:
-                label = model.fmt_time_of_day(datetime(2000, 1, 1, h), model.CLOCK_24H) if h else ("0:00" if model.CLOCK_24H else "12 AM")
-                text(x + 3, 4, label.replace(":00", "") if not model.CLOCK_24H else label, 0.6)
-        # Days.
+        def ymin(m: float) -> float:
+            return HEADER_H + grid_h * m / 1440
+
+        # Day columns.
         for d in range(7):
-            y = HEADER_H + d * day_h
+            x = LABEL_W + d * col_w
             day = start + timedelta(days=d)
             is_today = day.date() == now.date()
             if d % 2 == 0 or is_today:
                 cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.08 if is_today else 0.03)
-                cr.rectangle(0, y, width, day_h)
+                cr.rectangle(x, 0, col_w, HEADER_H + grid_h)
                 cr.fill()
-            text(6, y + day_h / 2 - 7, f"{day:%a %d}", 1.0 if is_today else 0.75)
+            text(x, 8, f"{day:%a %d}", 1.0 if is_today else 0.75, centre=col_w)
+        # Hour lines.
+        for h in range(0, 25, 1):
+            y = ymin(h * 60)
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.15 if h % 3 == 0 else 0.06)
+            cr.set_line_width(1)
+            cr.move_to(LABEL_W - 4, int(y) + 0.5)
+            cr.line_to(width, int(y) + 0.5)
+            cr.stroke()
+            if h < 24 and h % 2 == 0:
+                if model.CLOCK_24H:
+                    label = f"{h:02d}:00"
+                else:
+                    label = f"{h % 12 or 12} {'AM' if h < 12 else 'PM'}"
+                text(4, y - 6, label, 0.6)
         # Blocks.
         for lane, item in enumerate(self.items):
             colour = _rgb(PALETTE[lane % len(PALETTE)])
             kind = model.week_kind(item)
             for d, a, b in model.week_intervals(item, start):
-                x0 = LABEL_W + grid_w * a / 1440
-                x1 = LABEL_W + grid_w * b / 1440
-                y = HEADER_H + d * day_h + DAY_PAD + lane * LANE_H + 2
-                hgt = LANE_H - 4
-                cr.rectangle(x0, y, max(2, x1 - x0), hgt)
+                x0 = LABEL_W + d * col_w + DAY_PAD + lane * lane_w + 1
+                lw = lane_w - 2
+                y0, y1 = ymin(a), ymin(b)
+                hgt = max(2.0, y1 - y0)
+                cr.rectangle(x0, y0, lw, hgt)
                 if kind.startswith("allowance"):
                     cr.set_source_rgba(*colour, 0.25)
                     cr.fill_preserve()
@@ -142,9 +152,9 @@ class WeekView(Gtk.Box):
                     cr.clip()
                     cr.set_source_rgba(*colour, 0.9)
                     cr.set_line_width(2)
-                    for sx in range(int(x0) - hgt, int(x1) + hgt, 7):
-                        cr.move_to(sx, y + hgt)
-                        cr.line_to(sx + hgt, y)
+                    for sy in range(int(y0) - int(lw), int(y0 + hgt) + int(lw), 7):
+                        cr.move_to(x0, sy + lw)
+                        cr.line_to(x0 + lw, sy)
                     cr.stroke()
                     cr.restore()
                     cr.new_path()
@@ -155,19 +165,19 @@ class WeekView(Gtk.Box):
                     cr.set_dash([2, 2])
                     cr.set_source_rgba(*colour, 1)
                     cr.set_line_width(1)
-                    cr.rectangle(x0 + 0.5, y + 0.5, max(2, x1 - x0) - 1, hgt - 1)
+                    cr.rectangle(x0 + 0.5, y0 + 0.5, lw - 1, hgt - 1)
                     cr.stroke()
                     cr.set_dash([])
         # Now.
         if self.offset == 0:
             mins = (now - start).total_seconds() / 60
             d, m = int(mins // 1440), mins % 1440
-            x = LABEL_W + grid_w * m / 1440
-            y = HEADER_H + d * day_h
+            x = LABEL_W + d * col_w
+            y = ymin(m)
             cr.set_source_rgba(0.85, 0.2, 0.2, 0.95)
             cr.set_line_width(2)
             cr.move_to(x, y)
-            cr.line_to(x, y + day_h)
+            cr.line_to(x + col_w, y)
             cr.stroke()
             cr.arc(x, y, 3, 0, 2 * math.pi)
             cr.fill()
