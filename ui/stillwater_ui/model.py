@@ -14,6 +14,15 @@ from typing import Any
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
+def reveal(widget: Any) -> None:
+    """Show a widget and everything in it. GTK's show_all() does nothing on
+    a widget marked no_show_all (the ones shown only on demand), so it is
+    lifted for the call and put back."""
+    widget.set_no_show_all(False)
+    widget.show_all()
+    widget.set_no_show_all(True)
+
+
 def parse_hhmm(text: str) -> int | None:
     """"09:30" -> 570 minutes after midnight; None if not a time."""
     try:
@@ -529,6 +538,8 @@ def summary(item: dict[str, Any]) -> str:
     parts += [f"preset {p}" for p in w.get("presets", [])]
     parts += [f"“{k}”" for k in w.get("keywords", [])]
     parts += [f"YouTube {c}" for c in w.get("youtube_channels", [])]
+    if w.get("youtube_allow"):
+        parts.append("YouTube except " + ", ".join(w["youtube_allow"]))
     parts += [a.split(":", 1)[-1] for a in item.get("apps", [])]
     text = ", ".join(parts) or "nothing yet"
     return text if len(text) <= 120 else text[:117] + "…"

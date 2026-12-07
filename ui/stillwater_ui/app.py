@@ -318,10 +318,10 @@ class MainWindow(Gtk.ApplicationWindow):
         row = self.nav_rows["writer"][1]
         row.set_visible(on)
         if on:
-            row.show_all()
+            model.reveal(row)
         self.focus_writer.set_visible(not on)
         if not on:
-            self.focus_writer.show_all()
+            model.reveal(self.focus_writer)
         if not on and self.stack.get_visible_child_name() == "writer":
             self.show_page("focus")
 
@@ -411,7 +411,7 @@ class MainWindow(Gtk.ApplicationWindow):
         week = self.view_week.get_active()
         self.week.set_visible(week)
         if week:
-            self.week.show_all()
+            model.reveal(self.week)
         self.list.set_visible(not week and bool(self._views))
         self.empty.set_visible(not self._views)
 
@@ -1569,7 +1569,7 @@ class MainWindow(Gtk.ApplicationWindow):
         except DaemonError:
             pass
         view = next((v for v in self._views if item and v["item"]["id"] == item["id"]), None)
-        ed = dialogs.ItemEditor(self, item or preset, sorted(names), client=self.client, view=view)
+        ed = dialogs.ItemEditor(self, item or preset, sorted(names), client=self.client, view=view, others=[v["item"] for v in self._views])
         while ed.run() == Gtk.ResponseType.OK:
             try:
                 new = ed.result()

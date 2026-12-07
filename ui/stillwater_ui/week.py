@@ -59,7 +59,8 @@ class WeekView(Gtk.Box):
         self.items: list[dict[str, Any]] = []
 
     def set_items(self, items: list[dict[str, Any]]) -> None:
-        self.items = [i for i in items if i.get("enabled", True)]
+        # Turned-off rules only show their autostart times.
+        self.items = [i for i in items if i.get("enabled", True) or i.get("autostart")]
         for c in self.legend.get_children():
             self.legend.remove(c)
         for n, item in enumerate(self.items):

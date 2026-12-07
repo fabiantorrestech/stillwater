@@ -1198,14 +1198,41 @@ class ItemEditor(Gtk.Dialog):
         presets: list[str] | None = None,
         client: Client | None = None,
         view: dict[str, Any] | None = None,
+        others: list[dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(title="Edit rule" if item else "New rule", transient_for=parent, modal=True)
         self.set_default_size(560, 640)
         self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
         self.item = item
+        self.others = [o for o in (others or []) if not item or o.get("id") != item.get("id")]
         area = self.get_content_area()
-        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-        area.pack_start(scroll, True, True, 0)
+        # Top right: the week view, live, with this rule among the others.
+        top = Gtk.Box(spacing=6, margin_start=16, margin_end=16, margin_top=8)
+        top.pack_start(Gtk.Label(label=""), True, True, 0)
+        self.preview_btn = Gtk.ToggleButton(label="Week view")
+        self.preview_btn.set_image(Gtk.Image.new_from_icon_name("x-office-calendar-symbolic", Gtk.IconSize.BUTTON))
+        self.preview_btn.set_always_show_image(True)
+        self.preview_btn.set_tooltip_text("See, as you edit, how this rule fits the week with your other rules")
+        self.preview_btn.connect("toggled", lambda _b: self._toggle_preview())
+        top.pack_end(self.preview_btn, False, False, 0)
+        area.pack_start(top, False, False, 0)
+        body = Gtk.Box(spacing=0)
+        area.pack_start(body, True, True, 0)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, hexpand=True)
+        body.pack_start(scroll, True, True, 0)
+        from .week import WeekView
+
+        self.preview = WeekView()
+        pscroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_width=600)
+        pscroll.add(self.preview)
+        self.preview.set_margin_start(12)
+        self.preview.set_margin_end(12)
+        self.preview_box = Gtk.Box(spacing=0)
+        self.preview_box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+        self.preview_box.pack_start(pscroll, True, True, 0)
+        self.preview_box.set_no_show_all(True)
+        body.pack_start(self.preview_box, True, True, 0)
+        self._preview_key = ""
         g = Gtk.Grid(column_spacing=12, row_spacing=10, margin=16)
         scroll.add(g)
         row = 0
@@ -1602,6 +1629,117 @@ class ItemEditor(Gtk.Dialog):
         self._lock_changed()
         self._kind_changed()
         self._prompt_sensitive()
+        # Closing without saving asks first if anything was changed.
+        self._start_state = self._fingerprint()
+        self.connect("response", self._on_response)
+        self._dead = False
+        self.connect("destroy", lambda _w: setattr(self, "_dead", True))
+        GLib.timeout_add(600, self._refresh_preview)
+
+    # -- unsaved changes ---------------------------------------------------
+
+    def _fingerprint(self) -> str:
+        """Everything the editor shows, to tell whether it was changed."""
+        out: list[str] = []
+
+        def walk(w: Gtk.Widget) -> None:
+            if isinstance(w, Gtk.Entry):
+                out.append(w.get_text())
+            elif isinstance(w, Gtk.TextView):
+                b = w.get_buffer()
+                out.append(b.get_text(b.get_start_iter(), b.get_end_iter(), False))
+            elif isinstance(w, Gtk.ToggleButton) and w is not self.preview_btn:
+                out.append(str(w.get_active()))
+            elif isinstance(w, Gtk.ComboBox) and not isinstance(w, TimePicker):
+                out.append(str(w.get_active()))
+            if isinstance(w, Gtk.Container) and w is not self.preview_box:
+                out.append(f"[{len(w.get_children())}")
+                for c in w.get_children():
+                    walk(c)
+
+        walk(self.get_content_area())
+        return "\x1f".join(out)
+
+    def changed(self) -> bool:
+        return self._fingerprint() != self._start_state
+
+    def _on_response(self, _d: Gtk.Dialog, response: int) -> None:
+        if response in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT) and self.changed():
+            if not confirm(self, "Discard your changes?", "You haven't saved this rule. Close without saving?", "Discard"):
+                self.stop_emission_by_name("response")
+
+    # -- live week view ----------------------------------------------------
+
+    def _toggle_preview(self) -> None:
+        on = self.preview_btn.get_active()
+        self.preview_box.set_visible(on)
+        if on:
+            model.reveal(self.preview_box)
+            w, h = self.get_size()
+            self.resize(max(w, 1180), h)
+            self._preview_key = ""
+            self._refresh_preview()
+        else:
+            self.resize(560, self.get_size()[1])
+
+    def draft(self) -> dict[str, Any]:
+        """The rule as the editor shows it now, for the week view (no
+        questions asked; parts that don't make sense yet are left as they
+        were)."""
+        d = dict(self.item or {})
+        d["name"] = "✎ " + (self.name.get_text().strip() or "This rule") + " (editing)"
+        d["kind"] = "focus" if self.focus.get_active() else "blocker"
+        d.setdefault("enabled", True)
+        try:
+            if self._cycle:
+                d["schedule"] = self._cycle
+            elif self.weekly.get_active():
+                d["schedule"] = self.week.schedule(self.dates.dates())
+            else:
+                d["schedule"] = {"type": "always"}
+        except ValueError:
+            pass
+        if self.a_unlimited.get_active():
+            d["allowance"] = {"type": "unlimited"}
+        elif self.a_daily.get_active():
+            d["allowance"] = {"type": "daily", "minutes": 1}
+        elif self.a_rot.get_active():
+            d["allowance"] = {"type": "rotate", "allowed_minutes": 1, "blocked_minutes": 1}
+        else:
+            d["allowance"] = {"type": "none"}
+        if self.p_on.get_active():
+            d["prompt"] = d.get("prompt") or {"wait_secs": 0}
+        else:
+            d.pop("prompt", None)
+        rules = list(self._other_autostart)
+        if self.as_signin.get_active():
+            rules.append({"type": "sign_in", "minutes": int(self.as_signin_min.get_value())})
+        if self.as_wake.get_active():
+            rules.append({"type": "wake", "minutes": int(self.as_wake_min.get_value())})
+        if self.as_daily.get_active():
+            try:
+                days = [n for n, b in enumerate(self.as_days) if b.get_active()]
+                rules.append({"type": "daily", "time": self.as_time.get_minutes(), "days": days, "minutes": int(self.as_daily_min.get_value())})
+            except ValueError:
+                pass
+        d["autostart"] = rules
+        if rules and not self.item:
+            d["enabled"] = False
+        return d
+
+    def _refresh_preview(self) -> bool:
+        if self._dead:
+            return False
+        if not self.preview_btn.get_active():
+            return True
+        import json as _json
+
+        items = [self.draft()] + self.others
+        key = _json.dumps(items, sort_keys=True, default=str)
+        if key != self._preview_key:
+            self._preview_key = key
+            self.preview.set_items(items)
+        return True
 
     def _prompt_sensitive(self) -> None:
         flat = self.a_none.get_active()
