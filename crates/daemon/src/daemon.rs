@@ -761,9 +761,10 @@ impl Daemon {
             .state
             .items
             .iter()
-            .filter(|i| !i.is_finished(now))
+            .filter(|i| !i.is_finished(now) || i.recurs(now))
             .cloned()
             .map(|mut i| {
+                between_runs(&mut i, now);
                 strip(&mut i.lock);
                 hide_phc(&mut i.lock);
                 i.paused_until = None;
@@ -796,10 +797,11 @@ impl Daemon {
         }
         let mut created = Vec::new();
         for mut item in backup.items {
-            if item.is_finished(now) {
+            if item.is_finished(now) && !item.recurs(now) {
                 skipped.push(format!("{}: already ended", item.name));
                 continue;
             }
+            between_runs(&mut item, now);
             // A lock-until in the past would be open anyway.
             if let Some(Lock {
                 kind: LockKind::Until { at },
@@ -1229,7 +1231,8 @@ impl Daemon {
 
     fn delete_item(&mut self, id: ItemId, now: Timestamp) -> Res {
         let item = self.state.item(id).ok_or_else(|| not_found(id))?;
-        if item.enabled && item.is_locked(now, &self.tz) {
+        // An item waiting for its next autostart is still guarded.
+        if (item.enabled || item.recurs(now)) && item.is_locked(now, &self.tz) {
             return Err(locked(&format!("item {id} ({})", item.name)));
         }
         self.state.items.retain(|i| i.id != id);
@@ -1789,7 +1792,7 @@ impl Daemon {
                 .state
                 .items
                 .iter()
-                .filter(|i| i.enabled && i.is_locked(now, &self.tz))
+                .filter(|i| i.enabled && !i.is_finished(now) && i.is_locked(now, &self.tz))
                 .map(|i| format!("{} ({})", i.id, i.name))
                 .collect();
             if !still_locked.is_empty() {
@@ -1858,7 +1861,7 @@ impl Daemon {
             .state
             .items
             .iter()
-            .filter(|i| i.enabled && i.is_locked(now, &self.tz))
+            .filter(|i| (i.enabled || i.recurs(now)) && i.is_locked(now, &self.tz))
             .map(|i| i.name.clone())
             .collect();
         if !locked.is_empty() {
@@ -1993,7 +1996,7 @@ impl Daemon {
                 .state
                 .items
                 .iter()
-                .any(|i| i.enabled && i.is_locked(now, &self.tz))
+                .any(|i| i.enabled && !i.is_finished(now) && i.is_locked(now, &self.tz))
     }
 
     fn warn_once(&mut self, key: String, title: &str, body: &str) {
@@ -2493,6 +2496,8 @@ impl Daemon {
         self.save_runtime(now);
     }
 
+    /// Remove one-shot items (quick blocks, sessions) a while after they
+    /// ended. Items that turn themselves on again are never removed.
     fn clean_finished(&mut self, now: Timestamp) {
         let cutoff = now
             .checked_sub(SignedDuration::from_hours(FINISHED_RETENTION_HOURS))
@@ -2500,7 +2505,7 @@ impl Daemon {
         let before = self.state.items.len();
         self.state
             .items
-            .retain(|i| i.ends_at.is_none_or(|e| e > cutoff));
+            .retain(|i| i.ends_at.is_none_or(|e| e > cutoff) || i.recurs(now));
         if self.state.items.len() != before {
             self.state_rev += 1;
             info!(
@@ -2687,6 +2692,15 @@ fn fmt_wait(secs: i64) -> String {
         format!("{h} h {m} min")
     } else {
         format!("{} min", m.max(1))
+    }
+}
+
+/// An autostart item whose last run is over goes back to waiting for its
+/// next start (as when it was created).
+fn between_runs(item: &mut BlockItem, now: Timestamp) {
+    if item.is_finished(now) && item.recurs(now) {
+        item.enabled = false;
+        item.ends_at = None;
     }
 }
 
@@ -3325,6 +3339,69 @@ mod tests {
         assert!(r.get(id).item.ends_at.is_some());
         r.advance(31 * 60);
         assert!(matches!(r.get(id).status, ItemStatus::Finished));
+    }
+
+    #[test]
+    fn weekday_autostart_survives_the_weekend_and_stays_locked() {
+        let mut r = Rig::new();
+        // The rig starts on Friday 2027-01-15 08:00 UTC.
+        let mut i = item("workdays", &["x.com", "y.com"]);
+        i.enabled = false;
+        i.autostart = vec![stillwater_core::item::Autostart::Daily {
+            time: 9 * 60,
+            days: vec![0, 1, 2, 3, 4],
+            minutes: 60,
+        }];
+        i.lock = Some(Lock {
+            kind: LockKind::Code { length: 8 },
+            state: stillwater_core::LockState::default(),
+            hold_while_active: false,
+        });
+        let id = r.create(i);
+        // A one-shot quick block next to it is still cleaned up.
+        let mut q = item("quick", &["z.com"]);
+        q.ends_at = r.now().checked_add(SignedDuration::from_mins(30)).ok();
+        let quick = r.create(q);
+        // Before the first run the lock already guards deletion.
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        r.advance(60 * 60 + 1);
+        assert!(r.get(id).status.is_blocking());
+        // Saturday, a day after the run ended: still there, still locked.
+        r.advance(25 * 3600);
+        assert!(r.d.state.item(quick).is_none());
+        let v = r.get(id);
+        assert!(matches!(v.status, ItemStatus::Finished));
+        assert!(v.locked);
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        let mut fewer = v.item.clone();
+        fewer.web.block.remove(&wp("y.com"));
+        assert_eq!(r.err(R::UpdateItem { item: fewer }), ErrorCode::Locked);
+        let mut no_autostart = v.item.clone();
+        no_autostart.autostart.clear();
+        assert_eq!(
+            r.err(R::UpdateItem { item: no_autostart }),
+            ErrorCode::Locked
+        );
+        // Tightening is still fine.
+        let mut more = v.item;
+        more.web.block.insert(wp("w.com"));
+        r.ok(R::UpdateItem { item: more });
+        // Monday 09:00: it starts again.
+        r.advance(47 * 3600);
+        assert!(r.get(id).status.is_blocking());
+        assert!(r.hosts().contains("0.0.0.0 y.com"));
+        // Once the code lock is opened, it can go.
+        let t = LockTarget::Item(id);
+        r.advance(3600);
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
+        else {
+            unreachable!()
+        };
+        r.ok(R::Unlock {
+            target: t,
+            proof: Proof::Code { code },
+        });
+        r.ok(R::DeleteItem { id });
     }
 
     #[test]

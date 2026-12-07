@@ -392,9 +392,21 @@ impl BlockItem {
         self.ends_at.is_some_and(|e| now >= e)
     }
 
-    /// Whether a lock currently prevents loosening this item.
+    /// The item turns itself on again later (an autostart rule that can
+    /// still fire), so the end of one run is not the end of the item.
+    pub fn recurs(&self, now: Timestamp) -> bool {
+        self.autostart.iter().any(|a| match a {
+            Autostart::Once { at, minutes } => at
+                .checked_add(jiff::SignedDuration::from_mins(i64::from(*minutes)))
+                .is_ok_and(|end| now < end),
+            Autostart::SignIn { .. } | Autostart::Wake { .. } | Autostart::Daily { .. } => true,
+        })
+    }
+
+    /// Whether a lock currently prevents loosening this item. An item that
+    /// will run again stays guarded between runs.
     pub fn is_locked(&self, now: Timestamp, tz: &jiff::tz::TimeZone) -> bool {
-        !self.is_finished(now)
+        (!self.is_finished(now) || self.recurs(now))
             && self
                 .lock_needs(now, tz)
                 .is_some_and(|n| !matches!(n, crate::lock::LockNeeds::Open { .. }))
