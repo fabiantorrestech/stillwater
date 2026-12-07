@@ -304,6 +304,12 @@ fn second(
     // Window rules (class / title), and "minimise" items by process.
     for w in &xs.windows {
         let proc_ = || w.info.pid.and_then(proc_info);
+        let is_browser = browser_of_class(&w.info.class).is_some();
+        if engine::monk_verdict(&p.state, &p.eval, &w.info, proc_().as_ref(), is_browser).is_some()
+        {
+            minimizes.push(w.id);
+            continue;
+        }
         if engine::minimize_verdict(&p.state, &p.eval, &w.info, proc_().as_ref()).is_some() {
             minimizes.push(w.id);
             continue;

@@ -255,14 +255,21 @@ pub fn is_exempt(page: &Page, block_file_urls: bool) -> bool {
 /// Does a Blocker item's rule set match this page (ignoring time)?
 pub fn blocker_matches(item: &BlockItem, presets: &PresetLibrary, page: &Page) -> bool {
     let w = &item.web;
+    let same = |b: &String, c: &str| {
+        b.trim().eq_ignore_ascii_case(c)
+            || format!("@{}", b.trim().trim_start_matches('@')).eq_ignore_ascii_case(c)
+    };
     let channel_hit = !w.youtube_channels.is_empty()
-        && page.youtube_channel().is_some_and(|c| {
-            w.youtube_channels.iter().any(|b| {
-                b.trim().eq_ignore_ascii_case(&c)
-                    || format!("@{}", b.trim().trim_start_matches('@')).eq_ignore_ascii_case(&c)
-            })
-        });
+        && page
+            .youtube_channel()
+            .is_some_and(|c| w.youtube_channels.iter().any(|b| same(b, &c)));
+    // Channel allowlist: any known channel not on it.
+    let not_allowed = !w.youtube_allow.is_empty()
+        && page
+            .youtube_channel()
+            .is_some_and(|c| !w.youtube_allow.iter().any(|b| same(b, &c)));
     let hit = channel_hit
+        || not_allowed
         || w.block.iter().any(|p| p.matches(page))
         || w.keywords.iter().any(|k| keyword_matches(k, page))
         || w.presets
@@ -422,6 +429,50 @@ pub fn minimize_verdict(
         })
         .find(|(_, rule)| rule.matches_window(w) || p.is_some_and(|p| rule.matches_process(p)))
         .map(|(id, _)| id)
+}
+
+/// Windows Monk mode for apps never touches: the desktop, panels, the
+/// screensaver, Stillwater itself.
+const MONK_ALWAYS: &[&str] = &[
+    "cinnamon",
+    "nemo-desktop",
+    "cinnamon-screensaver",
+    "stillwater",
+    "stillwater-ui",
+    "xfdesktop",
+    "plank",
+    "polkit-gnome-authentication-agent-1",
+];
+
+/// Monk mode for apps: the in-force focus item that wants this window out
+/// of the way, if any. Browsers are left to the website rules.
+pub fn monk_verdict(
+    state: &State,
+    eval: &Evaluation,
+    w: &WindowInfo,
+    p: Option<&ProcInfo>,
+    is_browser: bool,
+) -> Option<ItemId> {
+    if is_browser
+        || w.class.is_empty()
+        || MONK_ALWAYS.iter().any(|c| w.class.eq_ignore_ascii_case(c))
+    {
+        return None;
+    }
+    state
+        .items
+        .iter()
+        .filter(|i| {
+            i.kind == ItemKind::Focus
+                && i.monk_apps
+                && eval.status.get(&i.id).is_some_and(ItemStatus::is_blocking)
+        })
+        .find(|i| {
+            !i.apps
+                .iter()
+                .any(|a| a.matches_window(w) || p.is_some_and(|p| a.matches_process(p)))
+        })
+        .map(|i| i.id)
 }
 
 /// Which blocking item, if any, forbids this window.
@@ -755,6 +806,55 @@ mod tests {
         let other =
             page("https://www.youtube.com/watch?v=2").with_channel(Some("@veritasium".into()));
         assert_eq!(page_verdict(&s, &e, &lib, &other), PageVerdict::Allow);
+    }
+
+    #[test]
+    fn monk_apps() {
+        let mut i = BlockItem::new(ItemId(1), "monk");
+        i.kind = ItemKind::Focus;
+        i.monk_apps = true;
+        i.apps
+            .insert(AppPattern::parse("class:code").unwrap_or(AppPattern::Steam));
+        let s = state_with(i);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        let win = |c: &str| WindowInfo {
+            class: c.into(),
+            title: String::new(),
+            pid: None,
+        };
+        assert_eq!(monk_verdict(&s, &e, &win("Code"), None, false), None);
+        assert_eq!(
+            monk_verdict(&s, &e, &win("discord"), None, false),
+            Some(ItemId(1))
+        );
+        assert_eq!(monk_verdict(&s, &e, &win("Cinnamon"), None, false), None);
+        assert_eq!(
+            monk_verdict(&s, &e, &win("brave-browser"), None, true),
+            None
+        );
+    }
+
+    #[test]
+    fn youtube_allowlist() {
+        let mut i = BlockItem::new(ItemId(1), "yt");
+        i.web.youtube_allow.insert("veritasium".into());
+        let s = state_with(i);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        let lib = PresetLibrary::new();
+        let ok = page("https://www.youtube.com/watch?v=2").with_channel(Some("@Veritasium".into()));
+        assert_eq!(page_verdict(&s, &e, &lib, &ok), PageVerdict::Allow);
+        let other = page("https://www.youtube.com/watch?v=1").with_channel(Some("@MrBeast".into()));
+        assert!(matches!(
+            page_verdict(&s, &e, &lib, &other),
+            PageVerdict::Block { .. }
+        ));
+        // Channel not known yet: not blocked on a guess.
+        let unknown = page("https://www.youtube.com/watch?v=3");
+        assert_eq!(page_verdict(&s, &e, &lib, &unknown), PageVerdict::Allow);
+        assert_eq!(
+            page_verdict(&s, &e, &lib, &page("https://example.com/")),
+            PageVerdict::Allow
+        );
     }
 
     #[test]

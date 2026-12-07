@@ -25,9 +25,9 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V4 ✅ | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |
 | V4 ✅ | On-screen countdowns (Pomodoro phase, timed blocks, blocks starting soon) in the readout | DigitalZen |
 | V5 ✅ | Usage statistics (time per site and app, charts, export, retention) | Cold Turkey |
-| V6 | YouTube channel allowlist; hide YouTube comments / chat / sidebar; Reddit NSFW blocking | DigitalZen, Cold Turkey |
-| V6 | AI image blur on or off per block (e.g. only with the adult block) | — |
-| V6 | Monk mode for apps (allow only chosen apps) | Cold Turkey Micromanager, DigitalZen |
+| V6 ✅ | YouTube channel allowlist; hide YouTube comments / chat / sidebar; Reddit NSFW blocking | DigitalZen, Cold Turkey |
+| V6 ✅ | AI image blur on or off per block (e.g. only with the adult block) | — |
+| V6 ✅ | Monk mode for apps (allow only chosen apps; others are minimised) | Cold Turkey Micromanager, DigitalZen |
 | V7 | Block tamper tools while locked; protection levels; unsupported / extra-profile browser detection; browser allowlist | Cold Turkey, DigitalZen |
 | V8 | Device blocks ("Frozen Turkey"): lock screen, log out or shut down for a set time | Cold Turkey |
 | V9 | Writer mode: full-screen writing you can't leave until a goal is met | Cold Turkey Writer |

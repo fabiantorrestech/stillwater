@@ -1,0 +1,10 @@
+{
+  "id": "youtube-comments",
+  "name": "YouTube: no comments or live chat",
+  "hosts": [
+    "youtube.com"
+  ],
+  "description": "Hides the comments under videos and Shorts, and the live chat next to streams.",
+  "css": "ytd-comments#comments, ytd-comments, #comments, ytd-engagement-panel-section-list-renderer[target-id='engagement-panel-comments-section'], ytd-live-chat-frame, #chat, #chat-container { display: none !important; }",
+  "redirects": []
+}

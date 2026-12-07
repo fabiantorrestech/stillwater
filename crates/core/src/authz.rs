@@ -88,6 +88,23 @@ fn lock_change(old: Option<&Lock>, new: Option<&Lock>) -> Change {
     }
 }
 
+/// Apps: a blocklist, except on a Monk-mode focus item where they are an
+/// allowlist.
+fn apps_change(old: &BlockItem, new: &BlockItem) -> Change {
+    let list = if new.kind == ItemKind::Focus && new.monk_apps && old.monk_apps {
+        // An allowlist: fewer apps is stricter.
+        shrink_set(&old.apps, &new.apps)
+    } else {
+        grow_set(&old.apps, &new.apps)
+    };
+    let mode = if new.kind == ItemKind::Focus {
+        flag(old.monk_apps, new.monk_apps)
+    } else {
+        Change::Neutral
+    };
+    list.join(mode)
+}
+
 /// Classify replacing `old` by `new` (same id). Lock *state* is ignored: the
 /// daemon carries it over and clients cannot set it.
 pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) -> Change {
@@ -102,6 +119,10 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
             .join(grow_set(
                 &old.web.youtube_channels,
                 &new.web.youtube_channels,
+            ))
+            .join(allowlist_change(
+                &old.web.youtube_allow,
+                &new.web.youtube_allow,
             )),
         // Focus items only use the allowlist.
         ItemKind::Focus => shrink_set(&old.web.allow, &new.web.allow),
@@ -169,12 +190,13 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         .join(prompt)
         .join(web_action)
         .join(app_action)
-        .join(grow_set(&old.apps, &new.apps))
+        .join(apps_change(old, new))
         .join(schedule)
         .join(allowance)
         .join(opt_time_later_is_tighter(old.ends_at, new.ends_at))
         .join(paused)
         .join(lock_change(old.lock.as_ref(), new.lock.as_ref()))
+        .join(flag(old.image_blur, new.image_blur))
         // More ways to turn on only tighten; dropping one loosens.
         .join(if old.autostart == new.autostart {
             Change::Neutral
@@ -197,9 +219,11 @@ fn image_filter_change(old: &crate::item::ImageFilter, new: &crate::item::ImageF
         return Change::Loosen;
     }
     // Same backend and model: lower threshold, battery pause off and a
-    // bigger cloud budget each blur more.
+    // bigger cloud budget each blur more; "always" is more than "with
+    // blocks".
     let same_source = old.backend == new.backend && old.model == new.model;
     let tighter = same_source
+        && (old.only_with_blocks || !new.only_with_blocks)
         && new.threshold <= old.threshold
         && (old.pause_on_battery || !new.pause_on_battery)
         && (old.daily_cloud_limit != 0
@@ -253,6 +277,21 @@ pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
         })
 }
 
+/// An allowlist that, once set, blocks everything not on it: setting one
+/// or shrinking it tightens; clearing or growing it loosens.
+fn allowlist_change(
+    old: &std::collections::BTreeSet<String>,
+    new: &std::collections::BTreeSet<String>,
+) -> Change {
+    if old == new {
+        Change::Neutral
+    } else if old.is_empty() || (!new.is_empty() && new.is_subset(old)) {
+        Change::Tighten
+    } else {
+        Change::Loosen
+    }
+}
+
 /// A higher number is stricter.
 fn more(old: u32, new: u32) -> Change {
     match new.cmp(&old) {
@@ -271,6 +310,21 @@ fn stricter_limit(old: u32, new: u32) -> Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_allowlist() {
+        let set = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(allowlist_change(&set(&[]), &set(&["@a"])), Change::Tighten);
+        assert_eq!(
+            allowlist_change(&set(&["@a", "@b"]), &set(&["@a"])),
+            Change::Tighten
+        );
+        assert_eq!(
+            allowlist_change(&set(&["@a"]), &set(&["@a", "@b"])),
+            Change::Loosen
+        );
+        assert_eq!(allowlist_change(&set(&["@a"]), &set(&[])), Change::Loosen);
+    }
 
     #[test]
     fn pause_friction() {

@@ -34,7 +34,7 @@ struct Cli {
 
 const TARGETS_HELP: &str = "Targets are websites (reddit.com, youtube.com/shorts, *.example.com, re:<regex>), \
 apps (exe:NAME, flatpak:APP.ID, class:WMCLASS, title:TEXT, steam), keywords (kw:WORD), \
-presets (preset:social) or YouTube channels (yt:@handle).";
+presets (preset:social) or YouTube channels (yt:@handle; yt+:@handle allows only the listed channels).";
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
@@ -98,6 +98,14 @@ enum Cmd {
         /// Do Not Disturb (no desktop notifications) while it is in force.
         #[arg(long)]
         dnd: bool,
+        /// Blur images while it is in force (image filter set to work only
+        /// with blocks).
+        #[arg(long)]
+        blur: bool,
+        /// With --focus: the apps listed are allowed too, and every other
+        /// app's windows are minimised.
+        #[arg(long, requires = "focus")]
+        monk_apps: bool,
     },
     /// Website lists downloaded from the web: the complete adult list and
     /// your own (use them as `preset:NAME`).
@@ -205,6 +213,9 @@ enum Cmd {
         on: bool,
         #[arg(long)]
         off: bool,
+        /// always | blocks (only while a block made with --blur is in force)
+        #[arg(long, value_parser = ["always", "blocks"])]
+        when: Option<String>,
         /// local | openai-moderation | anthropic | openai | gemini | openrouter
         #[arg(long)]
         backend: Option<String>,
@@ -350,6 +361,7 @@ enum Target {
     Keyword(String),
     Preset(String),
     Channel(String),
+    ChannelAllow(String),
 }
 
 fn parse_target(t: &str) -> Result<Target> {
@@ -359,6 +371,9 @@ fn parse_target(t: &str) -> Result<Target> {
     }
     if let Some(p) = t.strip_prefix("preset:") {
         return Ok(Target::Preset(p.trim().to_owned()));
+    }
+    if let Some(c) = t.strip_prefix("yt+:") {
+        return Ok(Target::ChannelAllow(c.trim().to_owned()));
     }
     if let Some(c) = t.strip_prefix("yt:") {
         return Ok(Target::Channel(c.trim().to_owned()));
@@ -397,7 +412,8 @@ fn apply_targets(
                     w.block.remove(&p)
                 }
             }
-            (Target::App(a), false) => {
+            (Target::App(a), _) => {
+                // On a focus item, apps are its app allowlist (Monk mode for apps).
                 if add {
                     item.apps.insert(a)
                 } else {
@@ -423,6 +439,13 @@ fn apply_targets(
                     w.youtube_channels.insert(c)
                 } else {
                     w.youtube_channels.remove(&c)
+                }
+            }
+            (Target::ChannelAllow(c), false) => {
+                if add {
+                    w.youtube_allow.insert(c)
+                } else {
+                    w.youtube_allow.remove(&c)
                 }
             }
             (_, true) => bail!("only websites can be allowed: {t}"),
@@ -705,6 +728,7 @@ fn summary(i: &BlockItem) -> String {
         parts.extend(w.keywords.iter().map(|k| format!("kw:{k}")));
         parts.extend(w.presets.iter().map(|p| format!("preset:{p}")));
         parts.extend(w.youtube_channels.iter().map(|c| format!("yt:{c}")));
+        parts.extend(w.youtube_allow.iter().map(|c| format!("yt+:{c}")));
     }
     parts.extend(i.apps.iter().map(ToString::to_string));
     join(parts.into_iter())
@@ -1085,6 +1109,8 @@ fn run() -> Result<()> {
             apps,
             autostart,
             dnd,
+            blur,
+            monk_apps,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
             if overlay {
@@ -1118,6 +1144,8 @@ fn run() -> Result<()> {
                 item.prompt = Some(parse_prompt(&p, !no_intent)?);
             }
             item.dnd = dnd;
+            item.image_blur = blur;
+            item.monk_apps = monk_apps;
             for a in &autostart {
                 item.autostart.push(parse_autostart(a)?);
             }
@@ -1433,6 +1461,7 @@ fn run() -> Result<()> {
         Cmd::ImageFilter {
             on,
             off,
+            when,
             backend,
             model,
             threshold,
@@ -1455,6 +1484,9 @@ fn run() -> Result<()> {
             };
             let f = &mut settings.image_filter;
             let before = f.clone();
+            if let Some(w) = &when {
+                f.only_with_blocks = w == "blocks";
+            }
             if on {
                 f.enabled = true;
             }

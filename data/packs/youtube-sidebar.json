@@ -1,0 +1,10 @@
+{
+  "id": "youtube-sidebar",
+  "name": "YouTube: no sidebars",
+  "hosts": [
+    "youtube.com"
+  ],
+  "description": "Hides the column next to videos (suggestions, chat, playlists) and the menu on the left. Use the search box or go to youtube.com/feed/subscriptions directly.",
+  "css": "ytd-watch-flexy #secondary, ytd-watch-flexy #secondary-inner, tp-yt-app-drawer#guide, ytd-mini-guide-renderer, #guide-button { display: none !important; } ytd-app[mini-guide-visible] ytd-page-manager { margin-left: 0 !important; }",
+  "redirects": []
+}

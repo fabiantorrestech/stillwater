@@ -210,6 +210,7 @@
     // Redirects that packs ask for (e.g. YouTube Shorts → normal player).
     for (const p of features.packs ?? []) {
       if (!hostMatches(host, p.hosts ?? [])) continue;
+      if (p.nsfw_check === "reddit") checkRedditNsfw(p.name);
       for (const r of p.redirects ?? []) {
         const m = location.pathname.match(new RegExp(r.from));
         if (m) {
@@ -217,6 +218,28 @@
           return;
         }
       }
+    }
+  }
+
+  // A subreddit marked 18+ gets the block page (Reddit NSFW pack).
+  const nsfwChecked = new Map(); // subreddit -> over18
+  async function checkRedditNsfw(packName) {
+    const m = location.pathname.match(/^\/r\/([A-Za-z0-9_]+)/);
+    if (!m) return;
+    const sub = m[1].toLowerCase();
+    let over18 = nsfwChecked.get(sub);
+    if (over18 === undefined) {
+      try {
+        const r = await fetch(`/r/${sub}/about.json`, { credentials: "omit" });
+        over18 = !!(await r.json())?.data?.over18;
+      } catch {
+        over18 = false;
+      }
+      nsfwChecked.set(sub, over18);
+    }
+    if (over18) {
+      const q = new URLSearchParams({ url: location.href, name: packName });
+      location.replace(api.runtime.getURL(`pages/block.html?${q}`));
     }
   }
 

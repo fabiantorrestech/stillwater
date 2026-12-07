@@ -145,11 +145,30 @@ impl Policy {
         rules
     }
 
+    /// The image filter is on now: always, or (when set to work only with
+    /// blocks) while a block with "blur images" is in force.
+    pub fn image_filter_on(&self) -> bool {
+        let f = &self.state.settings.image_filter;
+        f.enabled
+            && (!f.only_with_blocks
+                || self.state.items.iter().any(|i| {
+                    i.image_blur
+                        && self.eval.status.get(&i.id).is_some_and(|s| {
+                            matches!(
+                                s,
+                                stillwater_core::ItemStatus::Blocking { .. }
+                                    | stillwater_core::ItemStatus::Gated { .. }
+                                    | stillwater_core::ItemStatus::Allowed { .. }
+                            )
+                        })
+                }))
+    }
+
     /// Content features the extension applies inside pages.
     pub fn features(&self) -> Value {
         let s = &self.state.settings;
         let packs: Vec<&Value> = s.packs.iter().filter_map(|id| self.packs.get(id)).collect();
-        json!({ "safe_search": s.safe_search, "block_file_urls": s.block_file_urls, "packs": packs, "image_filter": s.image_filter.enabled, "clock_24h": s.clock_24h, "private_windows": s.private_windows, "extension_version": self.extension_version })
+        json!({ "safe_search": s.safe_search, "block_file_urls": s.block_file_urls, "packs": packs, "image_filter": self.image_filter_on(), "clock_24h": s.clock_24h, "private_windows": s.private_windows, "extension_version": self.extension_version })
     }
 
     pub fn fail_closed(&self) -> bool {
@@ -161,6 +180,38 @@ impl Policy {
 mod tests {
     use super::*;
     use stillwater_core::item::BlockItem;
+
+    #[test]
+    fn image_filter_only_with_blocks() {
+        let mut s = State::default();
+        s.settings.image_filter.enabled = true;
+        s.settings.image_filter.only_with_blocks = true;
+        let mut b = BlockItem::new(ItemId(1), "adult");
+        b.image_blur = true;
+        s.items = vec![b];
+        let mut status = std::collections::BTreeMap::new();
+        status.insert(ItemId(1), stillwater_core::ItemStatus::Disabled);
+        let mut p = Policy::default();
+        p.apply(Snapshot {
+            rev: 1,
+            state: s.clone(),
+            status: status.clone(),
+            presets_rev: 0,
+        });
+        assert!(!p.image_filter_on());
+        status.insert(
+            ItemId(1),
+            stillwater_core::ItemStatus::Blocking { until: None },
+        );
+        p.apply(Snapshot {
+            rev: 2,
+            state: s,
+            status,
+            presets_rev: 0,
+        });
+        assert!(p.image_filter_on());
+        assert_eq!(p.features()["image_filter"], true);
+    }
 
     #[test]
     fn dnr_rules_for_blocker_and_focus() {

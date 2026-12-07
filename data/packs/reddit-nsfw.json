@@ -1,0 +1,11 @@
+{
+  "id": "reddit-nsfw",
+  "name": "Reddit: no NSFW",
+  "hosts": [
+    "reddit.com"
+  ],
+  "description": "Hides posts marked NSFW in feeds and search, and blocks subreddits marked 18+.",
+  "css": "shreddit-post[nsfw], shreddit-post[is-nsfw], shreddit-post[over18], search-telemetry-tracker:has(shreddit-post[nsfw]), faceplate-tracker:has([data-testid='nsfw-badge']), .thing.over18, [data-testid='search-post-unit']:has(span[class*='nsfw']) { display: none !important; }",
+  "redirects": [],
+  "nsfw_check": "reddit"
+}

@@ -37,6 +37,7 @@ class Targets:
     keywords: list[str] = field(default_factory=list)
     presets: list[str] = field(default_factory=list)
     channels: list[str] = field(default_factory=list)
+    channels_allow: list[str] = field(default_factory=list)
 
 
 def split_targets(text: str) -> Targets:
@@ -53,6 +54,8 @@ def split_targets(text: str) -> Targets:
             t.keywords.append(s[3:].strip())
         elif low.startswith("preset:"):
             t.presets.append(s[7:].strip())
+        elif low.startswith("yt+:"):
+            t.channels_allow.append(s[4:].strip())
         elif low.startswith("yt:"):
             t.channels.append(s[3:].strip())
         elif low == "steam" or low.startswith(APP_PREFIXES):
@@ -71,6 +74,7 @@ def join_targets(item: dict[str, Any], allowlist: bool = False) -> str:
     lines += [f"kw:{k}" for k in w.get("keywords", [])]
     lines += [f"preset:{p}" for p in w.get("presets", [])]
     lines += [f"yt:{c}" for c in w.get("youtube_channels", [])]
+    lines += [f"yt+:{c}" for c in w.get("youtube_allow", [])]
     lines += list(item.get("apps", []))
     return "\n".join(lines)
 
@@ -215,6 +219,7 @@ def new_item(name: str, targets: Targets, *, focus: bool = False, allow: list[st
             "keywords": targets.keywords,
             "presets": targets.presets,
             "youtube_channels": targets.channels,
+            "youtube_allow": targets.channels_allow,
         },
         "apps": targets.apps,
         "schedule": {"type": "always"},

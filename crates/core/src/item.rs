@@ -100,6 +100,9 @@ pub struct WebRules {
     /// YouTube channel handles (`@name`) or ids (`UC…`), enforced by the extension.
     #[serde(default)]
     pub youtube_channels: BTreeSet<String>,
+    /// If set, YouTube pages of any other channel are blocked.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub youtube_allow: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +152,14 @@ pub struct BlockItem {
     /// (applied by the tray in your session; display only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dnd: bool,
+    /// Turns the AI image blur on while this item is in force (when the
+    /// filter is set to work only with blocks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_blur: bool,
+    /// Focus items: `apps` is an allowlist too, and every other app's
+    /// windows are minimised while the item is in force.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monk_apps: bool,
 }
 
 /// Turns an item on by itself for a while.
@@ -326,6 +337,8 @@ impl BlockItem {
             prompt: None,
             autostart: Vec::new(),
             dnd: false,
+            image_blur: false,
+            monk_apps: false,
         }
     }
 
@@ -579,6 +592,9 @@ pub struct ImageFilter {
     /// Most cloud requests per day; 0 = no limit.
     #[serde(default = "two_thousand")]
     pub daily_cloud_limit: u32,
+    /// Blur only while a block with "blur images" is in force.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_with_blocks: bool,
 }
 
 fn seventy() -> u8 {
@@ -597,6 +613,7 @@ impl Default for ImageFilter {
             threshold: 70,
             pause_on_battery: true,
             daily_cloud_limit: 2000,
+            only_with_blocks: false,
         }
     }
 }

@@ -529,6 +529,13 @@ class ItemEditor(Gtk.Dialog):
         self.focus.set_active((item or {}).get("kind") == "focus")
         g.attach(self.focus, 1, row, 1, 1)
         row += 1
+        self.monk_apps = Gtk.CheckButton(
+            label="…and minimise every app except the apps listed (the desktop, panel and browsers are left alone)",
+            active=bool((item or {}).get("monk_apps")),
+        )
+        self.monk_apps.set_no_show_all(True)
+        g.attach(self.monk_apps, 1, row, 1, 1)
+        row += 1
 
         self.targets = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True, top_margin=6, bottom_margin=6, left_margin=6)
         if item:
@@ -827,6 +834,12 @@ class ItemEditor(Gtk.Dialog):
         row += 1
         self.dnd = Gtk.CheckButton(label="Do Not Disturb while this block is in force", active=bool((item or {}).get("dnd")))
         g.attach(self.dnd, 1, row, 1, 1)
+        row += 1
+        self.blur = Gtk.CheckButton(
+            label="Blur images while this block is in force (when the image filter is set to work only with blocks)",
+            active=bool((item or {}).get("image_blur")),
+        )
+        g.attach(self.blur, 1, row, 1, 1)
         self.show_all()
         self._lock_changed()
         self._kind_changed()
@@ -839,6 +852,7 @@ class ItemEditor(Gtk.Dialog):
         self.p_note.set_visible(flat and self.p_on.get_active())
 
     def _kind_changed(self) -> None:
+        self.monk_apps.set_visible(self.focus.get_active())
         on = not self.focus.get_active()
         self.exc_label.set_visible(on)
         self.exc_box.set_visible(on)
@@ -953,6 +967,14 @@ class ItemEditor(Gtk.Dialog):
             new["dnd"] = True
         else:
             new.pop("dnd", None)
+        if self.blur.get_active():
+            new["image_blur"] = True
+        else:
+            new.pop("image_blur", None)
+        if self.focus.get_active() and self.monk_apps.get_active():
+            new["monk_apps"] = True
+        else:
+            new.pop("monk_apps", None)
         rules = list(self._other_autostart)
         if self.as_signin.get_active():
             rules.append({"type": "sign_in", "minutes": int(self.as_signin_min.get_value())})

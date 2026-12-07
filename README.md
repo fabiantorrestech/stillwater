@@ -14,7 +14,10 @@ The enforcement runs as a root service. While a block is locked, the account you
 - **Your own blocklists:** add any https list of domains or hosts file (`stillwaterctl lists add NAME URL`, or Settings → Blocklists from the web) and use it as `preset:custom-NAME`. It is kept up to date weekly; removing one needs the settings lock open.
   - Blocks hold through the hosts file even with no browser extension.
   - The extension adds path, keyword and title rules, and shows a block page.
-- **Monk mode:** blocks every website except the ones you list.
+- **Monk mode:** blocks every website except the ones you list. With "minimise every app except those listed" (`--focus --monk-apps`), apps not on the list are minimised too (the desktop, panel and browsers are left alone).
+- **YouTube:** block channels (`yt:@name`), or allow only some (`yt+:@name`: any other channel's videos are blocked). Packs hide recommendations, Shorts, comments and live chat, or the sidebars.
+- **Reddit:** packs hide the home feed, or NSFW posts and 18+ subreddits.
+- **Image blur per block:** set the AI image filter to work "only while a block with Blur images is in force", and tick Blur images on, say, your adult block (`--blur`).
 - **Apps:**
 
   | Matched by | What happens |
