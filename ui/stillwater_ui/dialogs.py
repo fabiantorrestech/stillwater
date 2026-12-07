@@ -289,12 +289,49 @@ def run_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any]
 
 
 def _type_code(parent: Gtk.Window | None, client: Client, target: dict[str, Any], code: str) -> bool:
+    return type_code(
+        parent,
+        code,
+        "Type this code exactly to open the lock. Copy and paste are off on purpose.",
+        "Unlock",
+        lambda typed: client.unlock(target, {"type": "code", "code": typed}),
+    )
+
+
+def take_break(parent: Gtk.Window | None, client: Client, item: dict[str, Any]) -> bool:
+    """Ask for a break (typing the code if the block wants one)."""
+    try:
+        r = client.request_break(item["id"])
+    except DaemonError as e:
+        error(parent, e)
+        return False
+    minutes = (item.get("breaks") or {}).get("minutes", 0)
+    left = r.get("left_today", 0)
+    if not r.get("code"):
+        if not confirm(parent, f"Take a {minutes}-minute break?", f"{left} break(s) left today.", "Take a break"):
+            return False
+        try:
+            client.take_break(item["id"], "")
+            return True
+        except DaemonError as e:
+            error(parent, e)
+            return False
+    return type_code(
+        parent,
+        r["code"],
+        f"Type this code exactly for a {minutes}-minute break from “{item['name']}” ({left} left today). Copy and paste are off on purpose.",
+        "Take a break",
+        lambda typed: client.take_break(item["id"], typed),
+    )
+
+
+def type_code(parent: Gtk.Window | None, code: str, text: str, ok_label: str, submit: Callable[[str], Any]) -> bool:
     d = Gtk.Dialog(title="Type the code", transient_for=parent, modal=True)
-    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Unlock", Gtk.ResponseType.OK)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, ok_label, Gtk.ResponseType.OK)
     box = d.get_content_area()
     box.set_spacing(10)
     box.set_border_width(14)
-    box.add(Gtk.Label(label="Type this code exactly to open the lock. Copy and paste are off on purpose.", xalign=0, wrap=True, max_width_chars=60))
+    box.add(Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=60))
     shown = Gtk.Label(selectable=False, wrap=True, max_width_chars=48, xalign=0)
     # Spaces between groups make it readable; they are not part of the code.
     grouped = " ".join(code[i : i + 4] for i in range(0, len(code), 4))
@@ -314,7 +351,7 @@ def _type_code(parent: Gtk.Window | None, client: Client, target: dict[str, Any]
             return False
         typed = e.get_text().replace(" ", "")
         try:
-            client.unlock(target, {"type": "code", "code": typed})
+            submit(typed)
             d.destroy()
             return True
         except DaemonError as err:
@@ -654,13 +691,18 @@ class ItemEditor(Gtk.Dialog):
         self.daily_period = Gtk.ComboBoxText()
         for k, t in (("day", "a day"), ("week", "a week"), ("month", "a month")):
             self.daily_period.append(k, t)
-        self.daily_period.set_active_id(allow.get("period", "day"))
+        rolls = [1, 2, 3, 4, 6, 8, 12, 24]
+        if allow.get("type") == "rolling" and int(allow.get("hours", 0)) not in rolls:
+            rolls.append(int(allow["hours"]))
+        for h in rolls:
+            self.daily_period.append(f"roll:{h}", f"in any {h} hour{'s' if h > 1 else ''}")
+        self.daily_period.set_active_id(f"roll:{allow['hours']}" if allow.get("type") == "rolling" else allow.get("period", "day"))
         self.a_rot = Gtk.RadioButton.new_with_label_from_widget(self.a_none, "Rotate:")
         self.rot_on = Gtk.SpinButton.new_with_range(1, 1440, 5)
         self.rot_on.set_value(allow.get("allowed_minutes", 10))
         self.rot_off = Gtk.SpinButton.new_with_range(1, 1440, 5)
         self.rot_off.set_value(allow.get("blocked_minutes", 50))
-        {"daily": self.a_daily, "rotate": self.a_rot}.get(allow["type"], self.a_none).set_active(True)
+        {"daily": self.a_daily, "rolling": self.a_daily, "rotate": self.a_rot}.get(allow["type"], self.a_none).set_active(True)
         abox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         abox.add(self.a_none)
         r1 = Gtk.Box(spacing=6)
@@ -840,6 +882,20 @@ class ItemEditor(Gtk.Dialog):
             active=bool((item or {}).get("image_blur")),
         )
         g.attach(self.blur, 1, row, 1, 1)
+        row += 1
+        br = (item or {}).get("breaks") or {}
+        self.br_on = Gtk.CheckButton(label="Allow breaks of", active=bool(br))
+        self.br_min = Gtk.SpinButton.new_with_range(1, 60, 1)
+        self.br_min.set_value(br.get("minutes", 5))
+        self.br_per = Gtk.SpinButton.new_with_range(1, 20, 1)
+        self.br_per.set_value(br.get("per_day", 3))
+        self.br_code = Gtk.SpinButton.new_with_range(0, 400, 10)
+        self.br_code.set_value(br.get("code_chars", 40))
+        brow = Gtk.Box(spacing=6)
+        for w in (self.br_on, self.br_min, Gtk.Label(label="min,"), self.br_per, Gtk.Label(label="a day, after typing a code of"), self.br_code, Gtk.Label(label="characters")):
+            brow.add(w)
+        g.attach(label("Breaks"), 0, row, 1, 1)
+        g.attach(brow, 1, row, 1, 1)
         self.show_all()
         self._lock_changed()
         self._kind_changed()
@@ -929,11 +985,12 @@ class ItemEditor(Gtk.Dialog):
         else:
             new["schedule"] = {"type": "always"}
         if self.a_daily.get_active():
-            new["allowance"] = {
-                "type": "daily",
-                "minutes": model.join_minutes(int(self.daily_min.get_value()), self.daily_unit.get_active_id() or "min"),
-                "period": self.daily_period.get_active_id() or "day",
-            }
+            minutes = model.join_minutes(int(self.daily_min.get_value()), self.daily_unit.get_active_id() or "min")
+            period = self.daily_period.get_active_id() or "day"
+            if period.startswith("roll:"):
+                new["allowance"] = {"type": "rolling", "minutes": minutes, "hours": int(period[5:])}
+            else:
+                new["allowance"] = {"type": "daily", "minutes": minutes, "period": period}
         elif self.a_rot.get_active():
             new["allowance"] = {"type": "rotate", "allowed_minutes": int(self.rot_on.get_value()), "blocked_minutes": int(self.rot_off.get_value())}
         else:
@@ -967,6 +1024,10 @@ class ItemEditor(Gtk.Dialog):
             new["dnd"] = True
         else:
             new.pop("dnd", None)
+        if self.br_on.get_active():
+            new["breaks"] = {"minutes": int(self.br_min.get_value()), "per_day": int(self.br_per.get_value()), "code_chars": int(self.br_code.get_value())}
+        else:
+            new.pop("breaks", None)
         if self.blur.get_active():
             new["image_blur"] = True
         else:

@@ -28,7 +28,13 @@ pub enum Allowance {
         allowed_minutes: u32,
         blocked_minutes: u32,
     },
+    /// Allowed for `minutes` of use in any stretch of `hours` (a rolling
+    /// window rather than calendar days).
+    Rolling { minutes: u32, hours: u32 },
 }
+
+/// Most hours a rolling window may span (a week).
+pub const MAX_ROLLING_HOURS: u32 = 7 * 24;
 
 /// How often a time allowance renews.
 #[derive(
@@ -100,6 +106,21 @@ impl Allowance {
                 },
             ) => a <= b,
             (Self::Rotate { .. }, Self::Daily { .. }) => false,
+            // In any calendar period no longer than the window, a rolling
+            // allowance gives at most its minutes.
+            (Self::Rolling { minutes: a, hours }, Self::Daily { minutes: b, period }) => {
+                a <= b && *period == Period::Day && *hours >= 24
+            }
+            (
+                Self::Rolling {
+                    minutes: a,
+                    hours: h,
+                },
+                Self::Rolling {
+                    minutes: b,
+                    hours: g,
+                },
+            ) => a <= b && h >= g,
             (
                 Self::Rotate {
                     allowed_minutes: a,
@@ -110,6 +131,7 @@ impl Allowance {
                     blocked_minutes: bb,
                 },
             ) => a <= b && ab >= bb,
+            (Self::Rolling { .. } | Self::Daily { .. } | Self::Rotate { .. }, _) => false,
         }
     }
 }
@@ -123,6 +145,14 @@ pub struct ItemUsage {
     /// Rotating mode: blocked until this instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_until: Option<Timestamp>,
+    /// Rolling mode: seconds used per minute (start of the minute).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<(Timestamp, u32)>,
+}
+
+fn window_start(now: Timestamp, hours: u32) -> Timestamp {
+    now.checked_sub(SignedDuration::from_hours(i64::from(hours)))
+        .unwrap_or(now)
 }
 
 /// Where an item's allowance stands right now.
@@ -226,6 +256,16 @@ impl UsageLedger {
             Allowance::Rotate { .. } => usage
                 .filter(|u| u.blocked_until.is_none())
                 .map_or(0, |u| u.used_secs),
+            Allowance::Rolling { hours, .. } => {
+                let from = window_start(now.timestamp(), *hours);
+                usage.map_or(0, |u| {
+                    u.recent
+                        .iter()
+                        .filter(|(t, _)| *t > from)
+                        .map(|(_, s)| u64::from(*s))
+                        .sum()
+                })
+            }
         }
     }
 
@@ -259,6 +299,26 @@ impl UsageLedger {
                 AllowanceState::Remaining {
                     secs: limit.saturating_sub(used),
                 }
+            }
+            Allowance::Rolling { minutes, hours } => {
+                let limit = u64::from(*minutes) * 60;
+                let mut used = self.used(id, allowance, now);
+                if used < limit {
+                    return AllowanceState::Remaining { secs: limit - used };
+                }
+                // Blocked until enough of the oldest use leaves the window.
+                let from = window_start(now.timestamp(), *hours);
+                let window = SignedDuration::from_hours(i64::from(*hours));
+                let until = usage.and_then(|u| {
+                    u.recent
+                        .iter()
+                        .filter(|(t, _)| *t > from)
+                        .find_map(|(t, s)| {
+                            used = used.saturating_sub(u64::from(*s));
+                            (used < limit).then(|| t.checked_add(window).ok()).flatten()
+                        })
+                });
+                AllowanceState::Exhausted { until }
             }
         }
     }
@@ -296,6 +356,18 @@ impl UsageLedger {
                     let block = SignedDuration::from_mins(i64::from(*blocked_minutes));
                     entry.blocked_until = now.timestamp().checked_add(block).ok();
                     entry.used_secs = 0;
+                }
+            }
+            Allowance::Rolling { hours, .. } => {
+                let ts = now.timestamp();
+                let from = window_start(ts, *hours);
+                entry.recent.retain(|(t, _)| *t > from);
+                let minute = Timestamp::from_second(ts.as_second() - ts.as_second().rem_euclid(60))
+                    .unwrap_or(ts);
+                let add = u32::try_from(secs).unwrap_or(u32::MAX);
+                match entry.recent.last_mut() {
+                    Some((t, s)) if *t == minute => *s = s.saturating_add(add),
+                    _ => entry.recent.push((minute, add)),
                 }
             }
         }
@@ -446,5 +518,59 @@ mod tests {
             l.state(ItemId(2), &m, &at("2027-01-01T00:00")),
             AllowanceState::Remaining { secs: 60 }
         );
+    }
+
+    #[test]
+    fn rolling_window() {
+        let a = Allowance::Rolling {
+            minutes: 10,
+            hours: 3,
+        };
+        let id = ItemId(1);
+        let mut l = UsageLedger::default();
+        let z = |s: &str| {
+            s.parse::<jiff::civil::DateTime>()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        for m in 0..6 {
+            l.record(id, &a, 60, &z(&format!("2026-12-07T10:0{m}:00")));
+        }
+        for m in 0..4 {
+            l.record(id, &a, 60, &z(&format!("2026-12-07T11:0{m}:00")));
+        }
+        assert_eq!(l.used(id, &a, &z("2026-12-07T11:05")), 600);
+        let AllowanceState::Exhausted { until } = l.state(id, &a, &z("2026-12-07T11:05")) else {
+            unreachable!()
+        };
+        // The first minute (10:00) leaves the window at 13:00.
+        assert_eq!(until, Some(z("2026-12-07T13:00").timestamp()));
+        assert_eq!(
+            l.state(id, &a, &z("2026-12-07T13:00:30")),
+            AllowanceState::Remaining { secs: 60 }
+        );
+        assert!(a.is_at_most(&Allowance::Rolling {
+            minutes: 10,
+            hours: 2
+        }));
+        assert!(!a.is_at_most(&Allowance::Rolling {
+            minutes: 9,
+            hours: 3
+        }));
+        assert!(
+            Allowance::Rolling {
+                minutes: 10,
+                hours: 24
+            }
+            .is_at_most(&Allowance::Daily {
+                minutes: 10,
+                period: Period::Day
+            })
+        );
+        assert!(!a.is_at_most(&Allowance::Daily {
+            minutes: 10,
+            period: Period::Day
+        }));
     }
 }

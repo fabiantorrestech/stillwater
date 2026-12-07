@@ -163,6 +163,19 @@ pub struct BlockItem {
     /// A Writer session: Stillwater Writer ends it when the goal is met.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writer: bool,
+    /// Short breaks you may take while it is in force, even when locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaks: Option<BreakRule>,
+}
+
+/// Breaks from a block in force: `minutes` long, `per_day` of them, each
+/// after typing a random code of `code_chars` characters (0: no code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakRule {
+    pub minutes: u32,
+    pub per_day: u32,
+    #[serde(default)]
+    pub code_chars: u32,
 }
 
 /// Turns an item on by itself for a while.
@@ -343,6 +356,7 @@ impl BlockItem {
             image_blur: false,
             monk_apps: false,
             writer: false,
+            breaks: None,
         }
     }
 
@@ -420,6 +434,26 @@ impl BlockItem {
         {
             return Err(PolicyError::Item(
                 "rotating allowance needs 1–1440 minutes in total".into(),
+            ));
+        }
+        if let Some(b) = self.breaks
+            && (!(1..=60).contains(&b.minutes)
+                || !(1..=20).contains(&b.per_day)
+                || b.code_chars > 400)
+        {
+            return Err(PolicyError::Item(
+                "breaks: 1–60 minutes, 1–20 a day, a code of at most 400 characters".into(),
+            ));
+        }
+        if let Allowance::Rolling { minutes, hours } = self.allowance
+            && (minutes == 0
+                || hours == 0
+                || hours > crate::allowance::MAX_ROLLING_HOURS
+                || minutes > hours * 60)
+        {
+            return Err(PolicyError::Item(
+                "rolling allowance needs a window of 1–168 hours and no more minutes than it holds"
+                    .into(),
             ));
         }
         if self.reminders.len() > 50 || self.reminders.iter().any(|r| r.len() > 500) {

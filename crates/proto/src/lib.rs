@@ -149,6 +149,17 @@ pub enum Request {
     WriterDone {
         id: ItemId,
     },
+    /// Ask for a break from an item with a break rule: returns the code to
+    /// type (empty when none is needed).
+    RequestBreak {
+        id: ItemId,
+    },
+    /// Take the break (with the code typed back).
+    TakeBreak {
+        id: ItemId,
+        #[serde(default)]
+        code: String,
+    },
     /// End a device block early: needs the friend password.
     DeviceRelease {
         password: String,
@@ -338,6 +349,10 @@ pub enum Reply {
     Device {
         until: Timestamp,
         trial: bool,
+    },
+    BreakCode {
+        code: String,
+        left_today: u32,
     },
     Backup {
         backup: Backup,

@@ -106,6 +106,12 @@ class Client:
     def nuclear_release(self, password: str) -> None:
         self.call({"op": "nuclear_release", "password": password})
 
+    def request_break(self, item_id: int) -> dict[str, Any]:
+        return self.call({"op": "request_break", "id": item_id})
+
+    def take_break(self, item_id: int, code: str) -> None:
+        self.call({"op": "take_break", "id": item_id, "code": code})
+
     def device(self, action: str, minutes: int) -> dict[str, Any]:
         return self.call({"op": "device", "action": action, "minutes": minutes})
 

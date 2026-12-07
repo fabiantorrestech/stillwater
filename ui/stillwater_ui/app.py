@@ -99,6 +99,10 @@ class ItemRow(Gtk.ListBoxRow):
         self.start_round.connect("clicked", self._start_round)
         self.start_round.set_no_show_all(True)
         buttons.add(self.start_round)
+        self.brk = Gtk.Button(label="Break", tooltip_text="Take a short break (allowed even while locked)")
+        self.brk.connect("clicked", self._break)
+        self.brk.set_no_show_all(True)
+        buttons.add(self.brk)
         if item.get("prompt"):
             self.visit = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
             self.visit.set_relief(Gtk.ReliefStyle.NONE)
@@ -137,6 +141,7 @@ class ItemRow(Gtk.ListBoxRow):
         ctx.add_class({"blocking": "sw-status-blocking", "gated": "sw-status-blocking", "allowed": "sw-status-allowed"}.get(st["type"], "sw-status-idle"))
         cycle = view.get("cycle")
         self.start_round.set_visible(bool(cycle and cycle["phase"] == "waiting"))
+        self.brk.set_visible(bool(view["item"].get("breaks")) and st["type"] in ("blocking", "gated"))
         phase = model.cycle_text(cycle) or model.elapsed_text(view["item"], now()) or ""
         self.phase.set_text(phase)
         self.phase.set_visible(bool(phase))
@@ -151,6 +156,10 @@ class ItemRow(Gtk.ListBoxRow):
             self.win.client.start_round(self.item_id)
         except DaemonError as e:
             dialogs.error(self.win, e)
+        self.win.refresh(True)
+
+    def _break(self, _b: Gtk.Button) -> None:
+        dialogs.take_break(self.win, self.win.client, self.view["item"])
         self.win.refresh(True)
 
     def _visit(self, _b: Gtk.Button) -> None:

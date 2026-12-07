@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 
-use crate::item::{AppAction, BlockItem, ItemKind, PrivateWindows, Settings, WebAction};
+use crate::item::{AppAction, BlockItem, BreakRule, ItemKind, PrivateWindows, Settings, WebAction};
 use crate::lock::Lock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,6 +80,23 @@ fn lock_change(old: Option<&Lock>, new: Option<&Lock>) -> Change {
             if a.kind == b.kind && a.hold_while_active == b.hold_while_active {
                 Change::Neutral
             } else if Lock::stronger_or_equal(b, a) {
+                Change::Tighten
+            } else {
+                Change::Loosen
+            }
+        }
+    }
+}
+
+/// Breaks: fewer, shorter breaks behind a longer code tighten.
+fn breaks_change(old: Option<&BreakRule>, new: Option<&BreakRule>) -> Change {
+    match (old, new) {
+        (None, None) => Change::Neutral,
+        (Some(_), None) => Change::Tighten,
+        (None, Some(_)) => Change::Loosen,
+        (Some(o), Some(n)) if o == n => Change::Neutral,
+        (Some(o), Some(n)) => {
+            if n.minutes <= o.minutes && n.per_day <= o.per_day && n.code_chars >= o.code_chars {
                 Change::Tighten
             } else {
                 Change::Loosen
@@ -191,6 +208,7 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         .join(web_action)
         .join(app_action)
         .join(apps_change(old, new))
+        .join(breaks_change(old.breaks.as_ref(), new.breaks.as_ref()))
         .join(flag(new.writer, old.writer))
         .join(schedule)
         .join(allowance)
@@ -322,6 +340,38 @@ fn stricter_limit(old: u32, new: u32) -> Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn break_rules() {
+        let r = |m, n, c| {
+            Some(BreakRule {
+                minutes: m,
+                per_day: n,
+                code_chars: c,
+            })
+        };
+        let rule = |x: Option<BreakRule>| x;
+        assert_eq!(
+            breaks_change(None, rule(r(5, 3, 0)).as_ref()),
+            Change::Loosen
+        );
+        assert_eq!(
+            breaks_change(rule(r(5, 3, 0)).as_ref(), None),
+            Change::Tighten
+        );
+        assert_eq!(
+            breaks_change(r(5, 3, 0).as_ref(), r(5, 2, 40).as_ref()),
+            Change::Tighten
+        );
+        assert_eq!(
+            breaks_change(r(5, 3, 40).as_ref(), r(5, 3, 10).as_ref()),
+            Change::Loosen
+        );
+        assert_eq!(
+            breaks_change(r(5, 3, 40).as_ref(), r(10, 3, 40).as_ref()),
+            Change::Loosen
+        );
+    }
 
     #[test]
     fn protection_settings() {

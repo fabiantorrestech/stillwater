@@ -32,6 +32,9 @@ pub struct Runtime {
     pub device: Option<crate::device::DeviceBlock>,
     #[serde(default)]
     pub device_trial_done: bool,
+    /// Breaks taken per item on a local day.
+    #[serde(default)]
+    pub breaks: std::collections::BTreeMap<stillwater_core::item::ItemId, (jiff::civil::Date, u32)>,
 }
 
 #[derive(Debug, Clone)]

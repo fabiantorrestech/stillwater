@@ -61,8 +61,9 @@ enum Cmd {
         /// unless --per says otherwise.
         #[arg(long, conflicts_with = "rotate")]
         daily: Option<String>,
-        /// The allowance period: day | week | month.
-        #[arg(long, value_parser = ["day", "week", "month"], requires = "daily")]
+        /// The allowance period: day | week | month, or a rolling window of
+        /// hours such as `3h` (that much use in any 3 hours).
+        #[arg(long, requires = "daily")]
         per: Option<String>,
         /// Gentle prompt in front of an allowance (needs --daily):
         /// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h = wait 30 s, say
@@ -102,6 +103,10 @@ enum Cmd {
         /// with blocks).
         #[arg(long)]
         blur: bool,
+        /// Breaks allowed while it is in force (even locked):
+        /// MINUTES/PER_DAY[:CODE_CHARS], e.g. `5/3:40`.
+        #[arg(long)]
+        breaks: Option<String>,
         /// With --focus: the apps listed are allowed too, and every other
         /// app's windows are minimised.
         #[arg(long, requires = "focus")]
@@ -177,6 +182,10 @@ enum Cmd {
     Pause {
         id: u64,
         duration: String,
+    },
+    /// Take a break from a block that allows breaks (works while locked).
+    Break {
+        id: u64,
     },
     /// Add or strengthen a lock on an item.
     Lock {
@@ -872,6 +881,25 @@ fn print_view(v: &ItemView) {
             period.noun()
         );
     }
+    if let Some(b) = &i.breaks {
+        println!(
+            "    breaks: {} min, {} a day{}",
+            b.minutes,
+            b.per_day,
+            if b.code_chars > 0 {
+                format!(", after typing a {}-character code", b.code_chars)
+            } else {
+                String::new()
+            }
+        );
+    }
+    if let Allowance::Rolling { minutes, hours } = &i.allowance {
+        println!(
+            "    allowance: {} used of {} in any {hours} hours",
+            fmt_minutes((v.used_secs / 60) as usize),
+            fmt_minutes(*minutes as usize),
+        );
+    }
     if let Some(p) = &i.prompt {
         println!(
             "    gentle prompt: wait {}, up to {} per visit{}{}{}",
@@ -953,6 +981,19 @@ fn target_of(s: &str) -> Result<LockTarget> {
             s.parse().context("expected an item id or `protection`")?,
         )))
     }
+}
+
+/// `5/3` or `5/3:40`: minutes per break, breaks a day, code length.
+fn parse_breaks(s: &str) -> Result<stillwater_core::item::BreakRule> {
+    let (main, code) = s.split_once(':').unwrap_or((s, "0"));
+    let (m, n) = main
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("--breaks: MINUTES/PER_DAY[:CODE_CHARS], e.g. 5/3:40"))?;
+    Ok(stillwater_core::item::BreakRule {
+        minutes: m.trim_end_matches('m').parse()?,
+        per_day: n.parse()?,
+        code_chars: code.parse()?,
+    })
 }
 
 fn prompt_secret(prompt: &str) -> Result<String> {
@@ -1133,6 +1174,7 @@ fn run() -> Result<()> {
             autostart,
             dnd,
             blur,
+            breaks,
             monk_apps,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
@@ -1154,12 +1196,28 @@ fn run() -> Result<()> {
                 item.ends_at = Some(Timestamp::now().checked_add(parse_duration(d)?)?);
             }
             if let Some(m) = daily {
-                item.allowance = Allowance::Daily {
-                    minutes: parse_minutes(&m)?,
-                    period: match per.as_deref() {
-                        Some("week") => stillwater_core::allowance::Period::Week,
-                        Some("month") => stillwater_core::allowance::Period::Month,
-                        _ => stillwater_core::allowance::Period::Day,
+                let minutes = parse_minutes(&m)?;
+                item.allowance = match per.as_deref() {
+                    None | Some("day") => Allowance::Daily {
+                        minutes,
+                        period: stillwater_core::allowance::Period::Day,
+                    },
+                    Some("week") => Allowance::Daily {
+                        minutes,
+                        period: stillwater_core::allowance::Period::Week,
+                    },
+                    Some("month") => Allowance::Daily {
+                        minutes,
+                        period: stillwater_core::allowance::Period::Month,
+                    },
+                    Some(h) => Allowance::Rolling {
+                        minutes,
+                        hours: h
+                            .strip_suffix('h')
+                            .and_then(|n| n.parse().ok())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("--per: day, week, month or hours such as 3h")
+                            })?,
                     },
                 };
             }
@@ -1169,6 +1227,9 @@ fn run() -> Result<()> {
             item.dnd = dnd;
             item.image_blur = blur;
             item.monk_apps = monk_apps;
+            if let Some(b) = &breaks {
+                item.breaks = Some(parse_breaks(b)?);
+            }
             for a in &autostart {
                 item.autostart.push(parse_autostart(a)?);
             }
@@ -1313,6 +1374,26 @@ fn run() -> Result<()> {
         }
         Cmd::Delete { id } => {
             c.call(&Request::DeleteItem { id: ItemId(id) })?;
+        }
+        Cmd::Break { id } => {
+            let id = ItemId(id);
+            let Reply::BreakCode { code, left_today } = c.call(&Request::RequestBreak { id })?
+            else {
+                bail!("unexpected reply")
+            };
+            let typed = if code.is_empty() {
+                String::new()
+            } else {
+                println!(
+                    "Type this code to take the break ({left_today} left today):\n\n    {code}\n"
+                );
+                prompt_line("Code: ")?
+            };
+            c.call(&Request::TakeBreak {
+                id,
+                code: typed.trim().replace(' ', ""),
+            })?;
+            println!("Break started.");
         }
         Cmd::Pause { id, duration } => {
             let minutes = (parse_duration(&duration)?.as_secs() / 60).max(1) as u32;

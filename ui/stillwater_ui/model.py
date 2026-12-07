@@ -392,6 +392,8 @@ def schedule_text(item: dict[str, Any]) -> str:
         out.append(f"Pomodoro {s['work_minutes']}/{s['break_minutes']} × {s['rounds']}")
     if a["type"] == "daily":
         out.append(f"{fmt_minutes(a['minutes'])} a {a.get('period', 'day')}")
+    elif a["type"] == "rolling":
+        out.append(f"{fmt_minutes(a['minutes'])} in any {a['hours']} h")
     if item.get("prompt"):
         out.append("gentle prompt")
     elif a["type"] == "rotate":
@@ -536,6 +538,10 @@ def hud_rows(view: dict[str, Any], now: datetime) -> list[str]:
         limit = int(a["minutes"])
         left = max(0, limit - used)
         lines.append(f"{item['name']}: {fmt_minutes(used)} used · {fmt_minutes(left)} left this {a.get('period', 'day')}")
+    elif a["type"] == "rolling" and status.get("type") in ("allowed", "gated", "blocking"):
+        used = int(view.get("used_secs", 0)) // 60
+        left = max(0, int(a["minutes"]) - used)
+        lines.append(f"{item['name']}: {fmt_minutes(used)} used · {fmt_minutes(left)} left in the last {a['hours']} h")
     return lines
 
 

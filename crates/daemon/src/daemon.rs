@@ -99,6 +99,8 @@ pub struct Daemon {
     tz: TimeZone,
     backends: Backends,
     pending_codes: BTreeMap<LockTarget, PendingCode>,
+    /// Codes handed out for breaks, by item.
+    break_codes: BTreeMap<ItemId, PendingCode>,
     /// pid → when to escalate to SIGKILL.
     terminating: BTreeMap<i32, Timestamp>,
     hosts_entries: usize,
@@ -254,6 +256,7 @@ impl Daemon {
             tz: TimeZone::system(),
             backends,
             pending_codes: BTreeMap::new(),
+            break_codes: BTreeMap::new(),
             terminating: BTreeMap::new(),
             hosts_entries: 0,
             state_rev: 0,
@@ -364,6 +367,8 @@ impl Daemon {
             Request::CreateItem { item } => self.create_item(item, now),
             Request::UpdateItem { item } => self.update_item(item, now),
             Request::DeleteItem { id } => self.delete_item(id, now),
+            Request::RequestBreak { id } => self.request_break(id, now),
+            Request::TakeBreak { id, code } => self.take_break(id, &code, now),
             Request::WriterDone { id } => {
                 let item = self.state.item(id).ok_or_else(|| not_found(id))?;
                 if !item.writer {
@@ -1133,6 +1138,82 @@ impl Daemon {
         self.pending_codes.remove(&LockTarget::Item(id));
         info!(%id, "item deleted");
         self.persist()?;
+        Ok(Reply::Done)
+    }
+
+    /// Breaks left today for an item with a break rule.
+    fn breaks_left(
+        &self,
+        id: ItemId,
+        now: Timestamp,
+    ) -> Result<(stillwater_core::item::BreakRule, u32), (ErrorCode, String)> {
+        let item = self.state.item(id).ok_or_else(|| not_found(id))?;
+        let rule = item.breaks.ok_or_else(|| bad("this block has no breaks"))?;
+        let today = self.zoned(now).date();
+        let taken = match self.runtime.breaks.get(&id) {
+            Some((d, n)) if *d == today => *n,
+            _ => 0,
+        };
+        let left = rule.per_day.saturating_sub(taken);
+        if left == 0 {
+            return Err(bad(format!(
+                "no breaks left today ({} a day)",
+                rule.per_day
+            )));
+        }
+        Ok((rule, left))
+    }
+
+    fn request_break(&mut self, id: ItemId, now: Timestamp) -> Res {
+        let (rule, left) = self.breaks_left(id, now)?;
+        let mut rng = rand::rng();
+        let code: String = (0..rule.code_chars)
+            .map(|_| char::from(CODE_CHARSET[rng.random_range(0..CODE_CHARSET.len())]))
+            .collect();
+        let expires = now
+            .checked_add(SignedDuration::from_secs(CODE_TTL_SECS))
+            .unwrap_or(now);
+        self.break_codes.insert(
+            id,
+            PendingCode {
+                code: code.clone(),
+                expires,
+            },
+        );
+        Ok(Reply::BreakCode {
+            code,
+            left_today: left,
+        })
+    }
+
+    fn take_break(&mut self, id: ItemId, typed: &str, now: Timestamp) -> Res {
+        let (rule, _) = self.breaks_left(id, now)?;
+        if rule.code_chars > 0 {
+            let ok = self
+                .break_codes
+                .get(&id)
+                .is_some_and(|p| p.expires > now && p.code == typed);
+            if !ok {
+                return Err(bad(
+                    "that is not the code (ask for a new one if it expired)",
+                ));
+            }
+        }
+        self.break_codes.remove(&id);
+        let today = self.zoned(now).date();
+        let item = self.state.item_mut(id).ok_or_else(|| not_found(id))?;
+        item.paused_until = now
+            .checked_add(SignedDuration::from_mins(i64::from(rule.minutes)))
+            .ok();
+        item.pause_from = None;
+        info!(%id, minutes = rule.minutes, "break taken");
+        self.persist()?;
+        let e = self.runtime.breaks.entry(id).or_insert((today, 0));
+        if e.0 != today {
+            *e = (today, 0);
+        }
+        e.1 += 1;
+        self.save_runtime(now);
         Ok(Reply::Done)
     }
 
@@ -2765,6 +2846,38 @@ mod tests {
             r.ok(R::RequestUnlock { target: t }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
+    }
+
+    #[test]
+    fn breaks_from_a_locked_block() {
+        let mut r = Rig::new();
+        let mut i = item("b", &["x.com"]);
+        i.lock =
+            Some(Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}")));
+        i.breaks = Some(stillwater_core::item::BreakRule {
+            minutes: 5,
+            per_day: 1,
+            code_chars: 6,
+        });
+        let id = r.create(i);
+        let Reply::BreakCode { code, left_today } = r.ok(R::RequestBreak { id }) else {
+            unreachable!()
+        };
+        assert_eq!((code.len(), left_today), (6, 1));
+        assert_eq!(
+            r.err(R::TakeBreak {
+                id,
+                code: "wrong!".into()
+            }),
+            ErrorCode::BadRequest
+        );
+        r.ok(R::TakeBreak { id, code });
+        assert!(r.d.state.item(id).is_some_and(|i| i.paused_until.is_some()));
+        assert_eq!(
+            r.err(R::RequestBreak { id }),
+            ErrorCode::BadRequest,
+            "one a day"
+        );
     }
 
     #[test]

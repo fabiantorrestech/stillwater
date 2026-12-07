@@ -240,3 +240,9 @@ def test_writer_helpers():
     assert item["kind"] == "focus" and item["monk_apps"] and item["writer"]
     assert item["apps"] == ["class:stillwater-writer"]
     assert item["lock"]["kind"]["type"] == "until"
+
+
+def test_rolling_allowance_text():
+    item = model.new_item("x", model.Targets(web=["a.com"]))
+    item["allowance"] = {"type": "rolling", "minutes": 30, "hours": 3}
+    assert "in any 3 h" in model.schedule_text(item)
