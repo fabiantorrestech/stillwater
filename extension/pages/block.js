@@ -1,14 +1,58 @@
 "use strict";
 const api = globalThis.browser ?? globalThis.chrome;
 const q = new URLSearchParams(location.search);
-const url = q.get("url") ?? "";
 const $ = (id) => document.getElementById(id);
+
+// The blocked address: `url`, or, when a network rule sent the tab here,
+// the fragment (`block.html?item=…#https://site/path`). Only web addresses.
+function webAddress(s) {
+  try {
+    const u = new URL(s);
+    return ["http:", "https:", "file:"].includes(u.protocol) ? u.href : "";
+  } catch {
+    return "";
+  }
+}
+const url = webAddress(q.get("url") || location.hash.slice(1));
+// In a frame of another page (a network rule on a frame) rather than a tab
+// or a cover: never turns into a prompt there.
+const embedded = window.top !== window && !q.get("overlay");
+
+// What the page shows, from its address: the rule, the service's reason
+// (re-entry wait), when it ends and whether it is a prompt. When the block
+// as it stands now differs, the page is replaced by a fresh one.
+const blockKind = (p) => [p.get("item") ?? "", p.get("why") ?? "", p.get("until") ?? "", p.get("prompt") ? 1 : 0].join("|");
+
+// Not too often in this tab for `key`: a network rule that is not lifted yet
+// (or one stricter than the rule itself) sends the address straight back
+// here. The first time at once, then after 15 s, 30 s, … up to 10 min;
+// after a quiet spell, at once again.
+function notTooOften(key, ms) {
+  try {
+    const k = `stillwater:${key}`;
+    const now = Date.now();
+    const last = JSON.parse(sessionStorage.getItem(k) ?? "null");
+    let n = 0;
+    if (last && Number.isFinite(last.t) && Number.isFinite(last.n)) {
+      const gap = Math.min(ms * 2 ** last.n, 600_000);
+      if (now - last.t < gap) return false;
+      n = now - last.t < gap + 60_000 ? last.n + 1 : 0;
+    }
+    sessionStorage.setItem(k, JSON.stringify({ t: now, n }));
+  } catch {
+    /* no storage: go ahead */
+  }
+  return true;
+}
 
 if (q.get("offline")) {
   $("title").textContent = "Stillwater is not responding";
   $("url").textContent = "Browsing is paused until the Stillwater service is back. It restarts by itself; if this lasts, check `systemctl status stillwater-watch`.";
-  $("foot").hidden = true;
+  if (url) $("foot").textContent = "This page opens by itself once Stillwater is back and it is not blocked.";
+  else $("foot").hidden = true;
 } else {
+  // Without the address the page cannot check again or reopen it.
+  if (!url) $("foot").hidden = true;
   const name = q.get("name");
   if (name) $("title").textContent = `Blocked by “${name}”`;
   try {
@@ -38,8 +82,16 @@ if (q.get("offline")) {
     const end = new Date(until);
     const el = $("until");
     el.hidden = false;
+    let ended = false;
     const render = () => {
       const s = Math.max(0, Math.round((end - Date.now()) / 1000));
+      if (s === 0 && !ended) {
+        // Over: see at once what comes next (open, a prompt, another block),
+        // and again shortly in case Stillwater has not caught up yet.
+        ended = true;
+        setTimeout(poll, 300);
+        setTimeout(poll, 3000);
+      }
       const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
       const left = h ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m ${String(sec).padStart(2, "0")}s`;
       const at = Object.assign(document.createElement("strong"), { textContent: end.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: !clock24 }) });
@@ -125,9 +177,12 @@ if (promptInfo && !q.get("offline")) {
     }
   };
   tick();
-  $("leave").addEventListener("click", () => {
-    if (history.length > 1) history.back();
-    else window.close();
+  // Not history.back(): the entry before may be the blocked address, which
+  // bounces straight back here. The background opens the last page found
+  // not blocked in this tab, or a new tab page.
+  $("leave").addEventListener("click", async () => {
+    const r = await api.runtime.sendMessage({ type: "leave", url }).catch(() => null);
+    if (!r?.ok && !q.get("overlay")) location.replace("about:blank");
   });
   $("prompt-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -152,24 +207,45 @@ if (promptInfo && !q.get("offline")) {
   });
 }
 
-// Go back to the page once it is no longer blocked. (As an overlay the
-// background takes the cover off instead.) The question goes to whoever
-// blocked the page: a block the extension made itself carries a `reason`
-// and is re-checked by the extension; otherwise the Stillwater service is
-// asked, with the title and YouTube channel the page was blocked on.
+// Go back to the page once it is no longer blocked, and follow changes to
+// the block (a re-entry wait ended and the rule is now behind a prompt, an
+// allowance renewed, a countdown appeared). (As an overlay the content
+// script does this for the cover.) The question goes to whoever blocked the
+// page: a block the extension made itself carries a `reason` and is
+// re-checked by the extension; otherwise the Stillwater service is asked,
+// with the title and YouTube channel the page was blocked on.
 async function poll() {
-  if (!url || q.get("overlay") || q.get("offline")) return;
+  if (!url || q.get("overlay")) return;
+  let r;
   try {
-    const r = await api.runtime.sendMessage({
+    r = await api.runtime.sendMessage({
       type: "still-blocked",
       url,
       reason: q.get("reason"),
       title: q.get("t"),
       channel: q.get("ch"),
     });
-    if (r && r.blocked === false) location.replace(url);
   } catch {
-    /* background asleep */
+    return; // background asleep
+  }
+  if (r?.blocked === false) {
+    if (notTooOften(`reopen:${url}`, 15_000)) location.replace(url);
+  } else if (r?.blocked === true && typeof r.href === "string" && !embedded && !q.get("reason")) {
+    let next;
+    try {
+      next = new URL(r.href);
+    } catch {
+      return;
+    }
+    if (next.origin !== location.origin || next.pathname !== location.pathname) return;
+    if ((q.get("offline") || blockKind(next.searchParams) !== blockKind(q)) && notTooOften(`swap:${url}`, 3000)) {
+      location.replace(next.href);
+    }
   }
 }
+poll();
 setInterval(poll, 10000);
+// The background asks when Stillwater says the rules changed.
+api.runtime.onMessage.addListener((m) => {
+  if (m?.type === "recheck-page") setTimeout(poll, 200 + Math.random() * 800);
+});
