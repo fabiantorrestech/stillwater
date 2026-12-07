@@ -659,6 +659,151 @@ class AppPicker(Gtk.Dialog):
         return out
 
 
+class TimePicker(Gtk.Box):
+    """A time of day: hour, minute and (in 12-hour style) AM/PM."""
+
+    def __init__(self, minutes: int) -> None:
+        super().__init__(spacing=2)
+        self.h24 = model.CLOCK_24H
+        self.hour = Gtk.SpinButton.new_with_range(0 if self.h24 else 1, 23 if self.h24 else 12, 1)
+        self.hour.set_wrap(True)
+        self.hour.set_width_chars(2)
+        self.minute = Gtk.SpinButton.new_with_range(0, 59, 5)
+        self.minute.set_wrap(True)
+        self.minute.set_width_chars(2)
+        self.minute.connect("output", self._two_digits)
+        if self.h24:
+            self.hour.connect("output", self._two_digits)
+        self.add(self.hour)
+        self.add(Gtk.Label(label=":"))
+        self.add(self.minute)
+        self.ampm = Gtk.ComboBoxText()
+        self.ampm.append("am", "AM")
+        self.ampm.append("pm", "PM")
+        if not self.h24:
+            self.add(self.ampm)
+        self.set_minutes(minutes)
+
+    @staticmethod
+    def _two_digits(spin: Gtk.SpinButton) -> bool:
+        spin.set_text(f"{int(spin.get_value()):02d}")
+        return True
+
+    def set_minutes(self, minutes: int) -> None:
+        h, m = divmod(int(minutes) % 1440, 60)
+        self.minute.set_value(m)
+        if self.h24:
+            self.hour.set_value(h)
+        else:
+            self.hour.set_value(h % 12 or 12)
+            self.ampm.set_active_id("am" if h < 12 else "pm")
+
+    def get_minutes(self) -> int:
+        for s in (self.hour, self.minute):
+            s.update()
+        h, m = int(self.hour.get_value()), int(self.minute.get_value())
+        if not self.h24:
+            h = h % 12 + (12 if self.ampm.get_active_id() == "pm" else 0)
+        return h * 60 + m
+
+
+class WeekEditor(Gtk.Grid):
+    """Time slots for each day of the week; several per day."""
+
+    def __init__(self, schedule: dict[str, Any] | None) -> None:
+        super().__init__(column_spacing=10, row_spacing=6)
+        self.slots: dict[str, Gtk.Box] = {}
+        self.empty: dict[str, Gtk.Label] = {}
+        for n, d in enumerate(model.DAYS):
+            day = Gtk.Label(xalign=0, yalign=0, margin_top=6, width_chars=4)
+            day.set_markup(f"<b>{d.title()}</b>")
+            self.attach(day, 0, n, 1, 1)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+            empty = Gtk.Label(label="Not in force", xalign=0, margin_top=6)
+            empty.get_style_context().add_class("dim-label")
+            empty.set_no_show_all(True)
+            col.add(empty)
+            self.empty[d] = empty
+            self.slots[d] = col
+            self.attach(col, 1, n, 1, 1)
+            btns = Gtk.Box(spacing=4, valign=Gtk.Align.START)
+            add = Gtk.Button(label="Add time", tooltip_text=f"Add a time slot on {model.DAY_NAMES[d]}")
+            add.connect("clicked", lambda _b, d=d: self._add_default(d))
+            btns.add(add)
+            copy = Gtk.MenuButton(label="Copy to", tooltip_text=f"Give other days the same slots as {model.DAY_NAMES[d]}")
+            menu = Gtk.Menu()
+            for text, targets in (
+                ("Every other day", [x for x in model.DAYS if x != d]),
+                ("Weekdays (Mon–Fri)", [x for x in model.DAYS[:5] if x != d]),
+                ("Weekend (Sat–Sun)", [x for x in model.DAYS[5:] if x != d]),
+            ):
+                mi = Gtk.MenuItem(label=text)
+                mi.connect("activate", lambda _m, d=d, t=targets: self._copy(d, t))
+                menu.append(mi)
+            menu.show_all()
+            copy.set_popup(menu)
+            btns.add(copy)
+            self.attach(btns, 2, n, 1, 1)
+        sched = schedule or {}
+        loaded = False
+        if sched.get("type") == "weekly":
+            for d in model.DAYS:
+                for r in sched.get(d) or []:
+                    try:
+                        a, b = model.range_minutes(r)
+                    except ValueError:
+                        continue
+                    self.add_slot(d, a, b)
+                    loaded = True
+        if not loaded:
+            for d in model.DAYS[:5]:
+                self.add_slot(d, 9 * 60, 17 * 60)
+        for d in model.DAYS:
+            self._update_empty(d)
+
+    def _add_default(self, d: str) -> None:
+        have = self.get_slots().get(d, [])
+        start = have[-1][1] % 1440 if have else 9 * 60
+        self.add_slot(d, start, min(start + 60, 1440))
+        self._update_empty(d)
+
+    def add_slot(self, d: str, start: int, end: int) -> None:
+        row = Gtk.Box(spacing=6)
+        a, b = TimePicker(start), TimePicker(end)
+        row.pickers = (a, b)  # type: ignore[attr-defined]
+        row.add(a)
+        row.add(Gtk.Label(label="to"))
+        row.add(b)
+        rm = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        rm.set_relief(Gtk.ReliefStyle.NONE)
+        rm.set_tooltip_text("Remove this time slot")
+        rm.connect("clicked", lambda _b: (row.destroy(), self._update_empty(d)))
+        row.add(rm)
+        self.slots[d].add(row)
+        row.show_all()
+
+    def _rows(self, d: str) -> list[Gtk.Box]:
+        return [r for r in self.slots[d].get_children() if hasattr(r, "pickers")]
+
+    def _update_empty(self, d: str) -> None:
+        self.empty[d].set_visible(not self._rows(d))
+
+    def _copy(self, src: str, targets: list[str]) -> None:
+        slots = self.get_slots().get(src, [])
+        for d in targets:
+            for r in self._rows(d):
+                r.destroy()
+            for a, b in slots:
+                self.add_slot(d, a, b)
+            self._update_empty(d)
+
+    def get_slots(self) -> dict[str, list[tuple[int, int]]]:
+        return {d: [(r.pickers[0].get_minutes(), r.pickers[1].get_minutes()) for r in self._rows(d)] for d in model.DAYS}  # type: ignore[attr-defined]
+
+    def schedule(self) -> dict[str, Any]:
+        return model.weekly_slots(self.get_slots())
+
+
 class ItemEditor(Gtk.Dialog):
     """Create or edit a block. `result()` gives the item to send."""
 
@@ -678,6 +823,12 @@ class ItemEditor(Gtk.Dialog):
             lab = Gtk.Label(label=text, xalign=1, yalign=0)
             lab.get_style_context().add_class("dim-label")
             return lab
+
+        def gap() -> None:
+            # A clear break between groups of settings.
+            nonlocal row
+            g.attach(Gtk.Separator(margin_top=10, margin_bottom=10), 0, row, 2, 1)
+            row += 1
 
         self.name = Gtk.Entry(hexpand=True, text=(item or {}).get("name", ""))
         g.attach(label("Name"), 0, row, 1, 1)
@@ -703,6 +854,7 @@ class ItemEditor(Gtk.Dialog):
         ts = Gtk.ScrolledWindow(min_content_height=150)
         ts.add(self.targets)
         tf.add(ts)
+        gap()
         g.attach(label("Block"), 0, row, 1, 1)
         tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         tbox.add(tf)
@@ -760,6 +912,7 @@ class ItemEditor(Gtk.Dialog):
         act.attach(self.web_action, 1, 0, 1, 1)
         act.attach(Gtk.Label(label="Apps:", xalign=0), 0, 1, 1, 1)
         act.attach(self.app_action, 1, 1, 1, 1)
+        gap()
         g.attach(label("When blocked"), 0, row, 1, 1)
         g.attach(act, 1, row, 1, 1)
         row += 1
@@ -767,34 +920,29 @@ class ItemEditor(Gtk.Dialog):
         # Schedule
         sched = (item or {}).get("schedule", {"type": "always"})
         self.always = Gtk.RadioButton.new_with_label(None, "Always")
-        self.weekly = Gtk.RadioButton.new_with_label_from_widget(self.always, "Only on")
-        self.days = {d: Gtk.ToggleButton(label=d.title()) for d in model.DAYS}
-        self.ranges = Gtk.Entry(text="09:00-17:00", width_chars=24, tooltip_text="Comma-separated, e.g. 09:00-12:00,13:00-17:00")
+        self.weekly = Gtk.RadioButton.new_with_label_from_widget(self.always, "Only at these times:")
+        self.week = WeekEditor(sched)
+        self.week.set_margin_start(24)
         if sched.get("type") == "weekly":
             self.weekly.set_active(True)
-            on = [d for d in model.DAYS if sched.get(d)]
-            for d in on:
-                self.days[d].set_active(True)
-            if on:
-                self.ranges.set_text(",".join(sched[on[0]]))
-        else:
-            for d in model.DAYS[:5]:
-                self.days[d].set_active(True)
         sbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         sbox.add(self.always)
-        wrow = Gtk.Box(spacing=4)
-        wrow.add(self.weekly)
-        for b in self.days.values():
-            wrow.add(b)
-        sbox.add(wrow)
-        rrow = Gtk.Box(spacing=6)
-        rrow.add(Gtk.Label(label="between"))
-        rrow.add(self.ranges)
-        sbox.add(rrow)
+        sbox.add(self.weekly)
+        sbox.add(self.week)
+        wh = Gtk.Label(
+            label="A slot that ends earlier than it starts runs past midnight into the next day. A day with no slots isn't blocked.",
+            xalign=0, wrap=True, max_width_chars=60, margin_start=24,
+        )
+        wh.get_style_context().add_class("dim-label")
+        sbox.add(wh)
+        self.weekly.connect("toggled", lambda w: (self.week.set_sensitive(w.get_active()), wh.set_sensitive(w.get_active())))
+        self.week.set_sensitive(self.weekly.get_active())
+        wh.set_sensitive(self.weekly.get_active())
         self._cycle = sched if sched.get("type") == "cycle" else None
         if self._cycle:
             sbox.set_sensitive(False)
             sbox.add(Gtk.Label(label=model.schedule_text(item or {}), xalign=0))
+        gap()
         g.attach(label("When"), 0, row, 1, 1)
         g.attach(sbox, 1, row, 1, 1)
         row += 1
@@ -802,9 +950,12 @@ class ItemEditor(Gtk.Dialog):
         # Allowance
         allow = (item or {}).get("allowance", {"type": "none"})
         self.a_none = Gtk.RadioButton.new_with_label(None, "Blocked the whole time")
+        self.a_unlimited = Gtk.RadioButton.new_with_label_from_widget(self.a_none, "Allowed (no time limit; add a prompt below to pause before each visit)")
         self.a_daily = Gtk.RadioButton.new_with_label_from_widget(self.a_none, "Allow")
         amount, unit = model.split_minutes(allow.get("minutes", 30))
-        self.daily_min = Gtk.SpinButton.new_with_range(1, 744, 1)
+        # Wide enough for any valid allowance; impossible ones are refused
+        # on Save with a reason, never cut down quietly.
+        self.daily_min = Gtk.SpinButton.new_with_range(1, model.PERIOD_MINUTES["month"], 1)
         self.daily_min.set_value(amount)
         self.daily_unit = Gtk.ComboBoxText()
         self.daily_unit.append("min", "minutes")
@@ -824,9 +975,10 @@ class ItemEditor(Gtk.Dialog):
         self.rot_on.set_value(allow.get("allowed_minutes", 10))
         self.rot_off = Gtk.SpinButton.new_with_range(1, 1440, 5)
         self.rot_off.set_value(allow.get("blocked_minutes", 50))
-        {"daily": self.a_daily, "rolling": self.a_daily, "rotate": self.a_rot}.get(allow["type"], self.a_none).set_active(True)
+        {"daily": self.a_daily, "rolling": self.a_daily, "rotate": self.a_rot, "unlimited": self.a_unlimited}.get(allow["type"], self.a_none).set_active(True)
         abox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         abox.add(self.a_none)
+        abox.add(self.a_unlimited)
         r1 = Gtk.Box(spacing=6)
         for w in (self.a_daily, self.daily_min, self.daily_unit, self.daily_period, Gtk.Label(label="then block")):
             r1.add(w)
@@ -835,6 +987,7 @@ class ItemEditor(Gtk.Dialog):
         for w in (self.a_rot, self.rot_on, Gtk.Label(label="min allowed, then"), self.rot_off, Gtk.Label(label="min blocked")):
             r2.add(w)
         abox.add(r2)
+        gap()
         g.attach(label("Allowance"), 0, row, 1, 1)
         g.attach(abox, 1, row, 1, 1)
         row += 1
@@ -845,7 +998,7 @@ class ItemEditor(Gtk.Dialog):
         self.p_on.set_active(bool(pr))
         pr = pr or {"wait_secs": 15, "ask_intent": True, "max_minutes": 15, "per_day": 0, "cooldown_secs": 0}
 
-        def amount(secs: int, units: tuple[str, ...], hi: int = 999) -> tuple[Gtk.SpinButton, Gtk.ComboBoxText]:
+        def amount(secs: int, units: tuple[str, ...], hi: int = model.MAX_PROMPT_WAIT_SECS) -> tuple[Gtk.SpinButton, Gtk.ComboBoxText]:
             n, unit = model.split_secs(int(secs), units)
             spin = Gtk.SpinButton.new_with_range(0, hi, 1)
             spin.set_value(n)
@@ -877,23 +1030,25 @@ class ItemEditor(Gtk.Dialog):
             self.p_details.add(r)
         self.p_details.add(self.p_intent)
         ph = Gtk.Label(
-            label="The page asks you to pause and say why you came, then lets you in. Only the time you actually spend "
-            "on the site comes out of the allowance: use 10 minutes of a 20-minute visit and only 10 are gone.",
+            label="The page (or, for an app, a window over it) asks you to pause and say why you came, then lets you in. "
+            "With a time allowance, only the time you actually spend comes out of it: use 10 minutes of a 20-minute "
+            "visit and only 10 are gone.",
             xalign=0, wrap=True, max_width_chars=60,
         )
         ph.get_style_context().add_class("dim-label")
         self.p_details.add(ph)
         pbox.add(self.p_details)
         self.p_note = Gtk.Label(
-            label="Prompts work in front of an allowance. While this block is set to “Blocked the whole time”, "
+            label="Prompts work in front of an allowance or “Allowed”. While this block is set to “Blocked the whole time”, "
             "the stricter setting wins and the prompt is off.",
             xalign=0, wrap=True, max_width_chars=60,
         )
         self.p_note.get_style_context().add_class("dim-label")
         self.p_note.set_no_show_all(True)
         pbox.add(self.p_note)
-        for w in (self.p_on, self.a_none, self.a_daily, self.a_rot):
+        for w in (self.p_on, self.a_none, self.a_unlimited, self.a_daily, self.a_rot):
             w.connect("toggled", lambda _w: self._prompt_sensitive())
+        gap()
         g.attach(label("Prompt"), 0, row, 1, 1)
         g.attach(pbox, 1, row, 1, 1)
         row += 1
@@ -933,7 +1088,7 @@ class ItemEditor(Gtk.Dialog):
         r2.add(days_box)
         r2.add(Gtk.Label(label="at"))
         t = daily["time"] if daily else 9 * 60
-        self.as_time = Gtk.Entry(text=f"{t // 60:02d}:{t % 60:02d}", width_chars=6, max_length=5)
+        self.as_time = TimePicker(t)
         r2.add(self.as_time)
         r2.add(Gtk.Label(label="for"))
         self.as_daily_min = Gtk.SpinButton.new_with_range(1, 1440, 15)
@@ -948,6 +1103,7 @@ class ItemEditor(Gtk.Dialog):
         )
         ah.get_style_context().add_class("dim-label")
         abox.add(ah)
+        gap()
         g.attach(label("Autostart"), 0, row, 1, 1)
         g.attach(abox, 1, row, 1, 1)
         row += 1
@@ -984,6 +1140,7 @@ class ItemEditor(Gtk.Dialog):
         lbox.add(self.code_box)
         lbox.add(self.wait_box)
         self.lock.connect("changed", lambda _w: self._lock_changed())
+        gap()
         g.attach(label("Lock"), 0, row, 1, 1)
         g.attach(lbox, 1, row, 1, 1)
         row += 1
@@ -1001,6 +1158,7 @@ class ItemEditor(Gtk.Dialog):
         g.attach(lh, 1, row, 1, 1)
         row += 1
 
+        gap()
         self.reminders = Gtk.Entry(hexpand=True, placeholder_text="e.g. Read a chapter; Go for a walk", text="; ".join((item or {}).get("reminders", [])))
         g.attach(label("Block page"), 0, row, 1, 1)
         g.attach(self.reminders, 1, row, 1, 1)
@@ -1025,6 +1183,7 @@ class ItemEditor(Gtk.Dialog):
         brow = Gtk.Box(spacing=6)
         for w in (self.br_on, self.br_min, Gtk.Label(label="min,"), self.br_per, Gtk.Label(label="a day, after typing a code of"), self.br_code, Gtk.Label(label="characters")):
             brow.add(w)
+        gap()
         g.attach(label("Breaks"), 0, row, 1, 1)
         g.attach(brow, 1, row, 1, 1)
         row += 1
@@ -1116,10 +1275,7 @@ class ItemEditor(Gtk.Dialog):
         if self._cycle:
             new["schedule"] = self._cycle
         elif self.weekly.get_active():
-            days = [d for d, b in self.days.items() if b.get_active()]
-            if not days:
-                raise ValueError("pick at least one day")
-            new["schedule"] = model.weekly(days, [r.strip() for r in self.ranges.get_text().split(",") if r.strip()])
+            new["schedule"] = self.week.schedule()
         else:
             new["schedule"] = {"type": "always"}
         if self.a_daily.get_active():
@@ -1131,8 +1287,11 @@ class ItemEditor(Gtk.Dialog):
                 new["allowance"] = {"type": "daily", "minutes": minutes, "period": period}
         elif self.a_rot.get_active():
             new["allowance"] = {"type": "rotate", "allowed_minutes": int(self.rot_on.get_value()), "blocked_minutes": int(self.rot_off.get_value())}
+        elif self.a_unlimited.get_active():
+            new["allowance"] = {"type": "unlimited"}
         else:
             new["allowance"] = {"type": "none"}
+        model.check_allowance(new["allowance"])
         if self.p_on.get_active():
             new["prompt"] = {
                 "wait_secs": model.join_secs(int(self.p_wait.get_value()), self.p_wait_unit.get_active_id() or "sec"),
@@ -1141,6 +1300,7 @@ class ItemEditor(Gtk.Dialog):
                 "per_day": int(self.p_day.get_value()),
                 "cooldown_secs": model.join_secs(int(self.p_cool.get_value()), self.p_cool_unit.get_active_id() or "min"),
             }
+            model.check_prompt(new["prompt"])
         else:
             new.pop("prompt", None)
         k = self.lock.get_active_id() or "none"
@@ -1201,13 +1361,10 @@ class ItemEditor(Gtk.Dialog):
             rules.append({"type": "wake", "minutes": int(self.as_wake_min.get_value())})
         if self.as_daily.get_active():
             days = [n for n, b in enumerate(self.as_days) if b.get_active()]
-            hm = model.parse_hhmm(self.as_time.get_text())
+            hm = self.as_time.get_minutes()
             if not days:
                 raise ValueError("pick at least one day for the autostart")
-            if hm is None:
-                raise ValueError("the autostart time must look like 09:00")
-            if True:
-                rules.append({"type": "daily", "time": hm, "days": days, "minutes": int(self.as_daily_min.get_value())})
+            rules.append({"type": "daily", "time": hm, "days": days, "minutes": int(self.as_daily_min.get_value())})
         if rules:
             new["autostart"] = rules
             if not self.item:

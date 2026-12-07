@@ -285,7 +285,9 @@ class WriterWindow:
             tmp.write_text(self.text())
             tmp.replace(p)
             self.dirty = False
-            self.saved.set_text(f"Saved {datetime.now():%H:%M}")
+            from . import model
+
+            self.saved.set_text(f"Saved {model.fmt_time_of_day(datetime.now())}")
         return True
 
     def _quit(self) -> None:
@@ -310,12 +312,16 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     Gdk, GLib, Gtk = _gtk()
     GLib.set_prgname(APP_CLASS)
-    from . import scrollfix
+    from . import model, scrollfix
 
     scrollfix.install()
     from .client import Client, DaemonError
 
     client = Client()
+    try:
+        model.CLOCK_24H = bool(client.settings().get("clock_24h"))
+    except (DaemonError, OSError):
+        pass  # keep the default clock style
     s = Session.load()
     if s and session_alive(client, s.item_id) is False:
         Session.clear()

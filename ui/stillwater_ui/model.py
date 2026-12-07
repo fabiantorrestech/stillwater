@@ -68,9 +68,9 @@ def split_targets(text: str) -> Targets:
 def join_targets(item: dict[str, Any], allowlist: bool = False) -> str:
     """The inverse of :func:`split_targets`, for editing an item."""
     w = item.get("web", {})
-    if allowlist:
-        return "\n".join(w.get("allow", []))
-    lines = list(w.get("block", []))
+    # Monk mode keeps its allowed sites in web.allow; everything else
+    # (keywords, presets, channels, apps) is the same as for a blocker.
+    lines = list(w.get("allow", [])) if allowlist else list(w.get("block", []))
     lines += [f"kw:{k}" for k in w.get("keywords", [])]
     lines += [f"preset:{p}" for p in w.get("presets", [])]
     lines += [f"yt:{c}" for c in w.get("youtube_channels", [])]
@@ -176,6 +176,87 @@ def weekly(days: list[str], ranges: list[str]) -> dict[str, Any]:
         if not re.fullmatch(r"\d\d:\d\d-\d\d:\d\d", r):
             raise ValueError(f"time ranges look like 09:00-17:00, not {r!r}")
     return {"type": "weekly", **{d: (list(ranges) if d in days else []) for d in DAYS}}
+
+
+DAY_NAMES = {"mon": "Monday", "tue": "Tuesday", "wed": "Wednesday", "thu": "Thursday", "fri": "Friday", "sat": "Saturday", "sun": "Sunday"}
+
+
+def range_minutes(r: str) -> tuple[int, int]:
+    """"09:00-17:30" -> (540, 1050). The end may be 24:00 (1440)."""
+    a, b = r.split("-")
+    start, end = parse_hhmm(a), (1440 if b.strip() == "24:00" else parse_hhmm(b))
+    if start is None or end is None:
+        raise ValueError(f"{r!r} is not a time range")
+    return start, end
+
+
+def make_range(start: int, end: int) -> str:
+    """A range for the daemon from minutes after midnight. An end of
+    midnight (0 or 1440) runs to the end of the day; an end earlier than
+    the start runs past midnight into the next day."""
+    if not (0 <= start < 1440 and 0 <= end <= 1440):
+        raise ValueError("times must be within the day")
+    if end == 0 or (start == 0 and end == 1440):
+        end = 1440
+    if start == end:
+        raise ValueError("a time slot can't start and end at the same time")
+    return f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
+
+
+def weekly_slots(slots: dict[str, list[tuple[int, int]]]) -> dict[str, Any]:
+    """A weekly schedule with its own time slots on each day."""
+    out: dict[str, Any] = {"type": "weekly"}
+    for d in DAYS:
+        ranges = [make_range(a, b) for a, b in sorted(slots.get(d, []))]
+        if len(set(ranges)) != len(ranges):
+            raise ValueError(f"{DAY_NAMES[d]} has the same time slot twice")
+        out[d] = ranges
+    if not any(out[d] for d in DAYS):
+        raise ValueError("add at least one time slot, or choose “Always”")
+    return out
+
+
+def fmt_hm(minutes: int, clock_24h: bool | None = None) -> str:
+    """Minutes after midnight as a time of day in the chosen clock style."""
+    h, m = divmod(int(minutes) % 1440, 60)
+    h24 = CLOCK_24H if clock_24h is None else clock_24h
+    if h24:
+        return f"{h:02d}:{m:02d}"
+    return f"{h % 12 or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+
+
+def fmt_range(r: str, clock_24h: bool | None = None) -> str:
+    """"09:00-17:00" -> "9:00 AM–5:00 PM" (or "09:00–17:00")."""
+    try:
+        a, b = range_minutes(r)
+    except ValueError:
+        return r
+    if a == 0 and b == 1440:
+        return "all day"
+    return f"{fmt_hm(a, clock_24h)}–{fmt_hm(b, clock_24h)}"
+
+
+def parse_time_text(text: str) -> int | None:
+    """What someone types for a time: "9", "9:30", "9pm", "9:30 PM",
+    "21:30", "noon", "midnight". Minutes after midnight, or None."""
+    t = text.strip().lower().replace(".", "")
+    if t in ("noon", "midday"):
+        return 720
+    if t == "midnight":
+        return 0
+    m = re.fullmatch(r"(\d{1,2})(?::?(\d{2}))?\s*(am|pm|a|p)?", t)
+    if not m:
+        return None
+    h, mm, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if mm > 59:
+        return None
+    if ap:
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if ap.startswith("p") else 0)
+    elif h > 23:
+        return None
+    return h * 60 + mm
 
 
 def iso(t: datetime) -> str:
@@ -396,13 +477,12 @@ def schedule_text(item: dict[str, Any]) -> str:
     a = item.get("allowance", {"type": "none"})
     out = []
     if s["type"] == "weekly":
-        days = [d for d in DAYS if s.get(d)]
-        if days:
-            ranges = sorted({r for d in days for r in s[d]})
-            out.append(f"{_day_span(days)} {', '.join(ranges)}")
+        out.extend(week_text(s))
     elif s["type"] == "cycle":
         out.append(f"Pomodoro {s['work_minutes']}/{s['break_minutes']} × {s['rounds']}")
-    if a["type"] == "daily":
+    if a["type"] == "unlimited":
+        out.append("allowed")
+    elif a["type"] == "daily":
         out.append(f"{fmt_minutes(a['minutes'])} a {a.get('period', 'day')}")
     elif a["type"] == "rolling":
         out.append(f"{fmt_minutes(a['minutes'])} in any {a['hours']} h")
@@ -411,6 +491,23 @@ def schedule_text(item: dict[str, Any]) -> str:
     elif a["type"] == "rotate":
         out.append(f"{a['allowed_minutes']} on / {a['blocked_minutes']} off")
     return " · ".join(out)
+
+
+def week_text(s: dict[str, Any], clock_24h: bool | None = None) -> list[str]:
+    """A weekly schedule in a few words: days with the same slots are
+    grouped ("Mon–Fri 9:00 AM–5:00 PM", "Sat 12:00 AM–2:00 AM, …")."""
+    groups: list[tuple[list[str], tuple[str, ...]]] = []
+    for d in DAYS:
+        ranges = tuple(sorted(s.get(d) or [], key=lambda r: range_minutes(r) if re.fullmatch(r"\d\d:\d\d-\d\d:\d\d", r) else (0, 0)))
+        if not ranges:
+            continue
+        for g in groups:
+            if g[1] == ranges:
+                g[0].append(d)
+                break
+        else:
+            groups.append(([d], ranges))
+    return [f"{_day_span(days)} {', '.join(fmt_range(r, clock_24h) for r in ranges)}" for days, ranges in groups]
 
 
 def _day_span(days: list[str]) -> str:
@@ -523,6 +620,44 @@ def list_status(info: dict[str, Any]) -> str:
     if info.get("error"):
         text += f" — last try failed: {info['error']}"
     return text
+
+
+# Longest allowance for each period, in minutes.
+PERIOD_MINUTES = {"day": 1440, "week": 7 * 1440, "month": 31 * 1440}
+PERIOD_WORDS = {"day": "24 hours a day", "week": "168 hours a week", "month": "744 hours a month"}
+# Longest gentle-prompt wait or cooldown (the daemon's limit): 7 days.
+MAX_PROMPT_WAIT_SECS = 7 * 86400
+
+
+def check_allowance(a: dict[str, Any]) -> None:
+    """Raise ValueError (in plain words) if an allowance can't work."""
+    t = a.get("type")
+    if t == "daily":
+        period = a.get("period", "day")
+        if a["minutes"] < 1:
+            raise ValueError("an allowance needs at least 1 minute")
+        if a["minutes"] > PERIOD_MINUTES[period]:
+            raise ValueError(f"an allowance can't be more than {PERIOD_WORDS[period]}")
+        if a["minutes"] == PERIOD_MINUTES[period] and period == "day":
+            raise ValueError("24 hours a day is the whole day, so it would never block. Choose “Allowed” instead")
+    elif t == "rolling":
+        if not 1 <= a["minutes"] <= a["hours"] * 60:
+            raise ValueError(f"an allowance can't be more than the {a['hours']} hours it is counted over")
+    elif t == "rotate":
+        if a["allowed_minutes"] < 1 or a["blocked_minutes"] < 1:
+            raise ValueError("rotating needs at least 1 minute allowed and 1 minute blocked")
+        if a["allowed_minutes"] + a["blocked_minutes"] > 1440:
+            raise ValueError("rotating: allowed and blocked together can be at most 24 hours")
+
+
+def check_prompt(p: dict[str, Any]) -> None:
+    """Raise ValueError (in plain words) if a gentle prompt can't work."""
+    if p["wait_secs"] > MAX_PROMPT_WAIT_SECS:
+        raise ValueError("the prompt's wait can be at most 7 days")
+    if p["cooldown_secs"] > MAX_PROMPT_WAIT_SECS:
+        raise ValueError("the wait between visits can be at most 7 days")
+    if not 1 <= p["max_minutes"] <= 1440:
+        raise ValueError("a visit can last from 1 minute to 24 hours")
 
 
 def split_minutes(minutes: int) -> tuple[int, str]:

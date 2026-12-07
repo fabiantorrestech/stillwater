@@ -1,5 +1,7 @@
 import sys
 import unittest
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -52,7 +54,7 @@ class Building(unittest.TestCase):
         s = model.weekly(["mon", "tue", "wed", "thu", "fri"], ["09:00-17:00"])
         self.assertEqual(s["sat"], [])
         self.assertEqual(s["mon"], ["09:00-17:00"])
-        self.assertEqual(model.schedule_text({"schedule": s}), "Mon–Fri 09:00-17:00")
+        self.assertEqual(model.schedule_text({"schedule": s}), "Mon–Fri 9:00 AM–5:00 PM")
         with self.assertRaises(ValueError):
             model.weekly(["mon"], ["9-5"])
         self.assertIsNone(model.lock_kind("none"))
@@ -252,3 +254,88 @@ def test_password_lock_kind():
     lk = model.lock_kind("password", password="secret1")
     assert lk == {"kind": {"type": "password", "new_password": "secret1"}}
     assert model.lock_text({"kind": {"type": "password", "phc": "x"}}) == "Your password"
+
+
+def test_time_text_follows_clock_style():
+    assert model.fmt_hm(0, False) == "12:00 AM"
+    assert model.fmt_hm(13 * 60 + 5, False) == "1:05 PM"
+    assert model.fmt_hm(13 * 60 + 5, True) == "13:05"
+    assert model.fmt_range("22:30-23:59", False) == "10:30 PM–11:59 PM"
+    assert model.fmt_range("09:00-17:00", True) == "09:00–17:00"
+    assert model.fmt_range("00:00-24:00", False) == "all day"
+
+
+def test_parse_time_text():
+    assert model.parse_time_text("9") == 540
+    assert model.parse_time_text("9pm") == 21 * 60
+    assert model.parse_time_text("12am") == 0
+    assert model.parse_time_text("12:30 PM") == 12 * 60 + 30
+    assert model.parse_time_text("21:30") == 21 * 60 + 30
+    assert model.parse_time_text("noon") == 720
+    assert model.parse_time_text("13pm") is None
+    assert model.parse_time_text("25:00") is None
+
+
+def test_per_day_slots():
+    s = model.weekly_slots({"sat": [(0, 120), (300, 330), (22 * 60 + 30, 23 * 60 + 59)], "mon": [(540, 1020)]})
+    assert s["sat"] == ["00:00-02:00", "05:00-05:30", "22:30-23:59"]
+    assert s["mon"] == ["09:00-17:00"]
+    assert s["sun"] == []
+    # Midnight as an end runs to the end of the day; 0 to 0 is the whole day.
+    assert model.make_range(22 * 60, 0) == "22:00-24:00"
+    assert model.make_range(0, 0) == "00:00-24:00"
+    # Past midnight.
+    assert model.make_range(23 * 60, 60) == "23:00-01:00"
+    with pytest.raises(ValueError):
+        model.make_range(600, 600)
+    with pytest.raises(ValueError):
+        model.weekly_slots({})
+    text = model.week_text(s, clock_24h=False)
+    assert text == ["Mon 9:00 AM–5:00 PM", "Sat 12:00 AM–2:00 AM, 5:00 AM–5:30 AM, 10:30 PM–11:59 PM"]
+
+
+def test_week_text_groups_days_with_the_same_slots():
+    s = model.weekly(["mon", "tue", "wed", "thu", "fri"], ["09:00-12:00", "13:00-17:00"])
+    s["sat"] = ["10:00-11:00"]
+    assert model.week_text(s, clock_24h=True) == ["Mon–Fri 09:00–12:00, 13:00–17:00", "Sat 10:00–11:00"]
+
+
+def test_impossible_allowances_are_refused():
+    with pytest.raises(ValueError, match="24 hours a day"):
+        model.check_allowance({"type": "daily", "minutes": 30 * 60, "period": "day"})
+    with pytest.raises(ValueError, match="168 hours a week"):
+        model.check_allowance({"type": "daily", "minutes": 200 * 60, "period": "week"})
+    with pytest.raises(ValueError, match="Allowed"):
+        model.check_allowance({"type": "daily", "minutes": 1440, "period": "day"})
+    model.check_allowance({"type": "daily", "minutes": 100 * 60, "period": "week"})
+    model.check_allowance({"type": "daily", "minutes": 744 * 60, "period": "month"})
+    with pytest.raises(ValueError):
+        model.check_allowance({"type": "rolling", "minutes": 200, "hours": 3})
+    with pytest.raises(ValueError):
+        model.check_allowance({"type": "rotate", "allowed_minutes": 1000, "blocked_minutes": 1000})
+    model.check_allowance({"type": "unlimited"})
+    model.check_allowance({"type": "none"})
+
+
+def test_long_prompt_waits_are_kept_not_capped():
+    p = {"wait_secs": 5 * 86400 + 1, "cooldown_secs": 0, "max_minutes": 15}
+    model.check_prompt(p)
+    with pytest.raises(ValueError):
+        model.check_prompt(dict(p, wait_secs=8 * 86400))
+
+
+def test_monk_mode_editing_keeps_apps_and_extras():
+    item = {
+        "kind": "focus",
+        "web": {"block": [], "allow": ["docs.python.org"], "keywords": ["casino"], "presets": [], "youtube_channels": [], "youtube_allow": []},
+        "apps": ["exe:code", "exe:gnome-terminal"],
+    }
+    text = model.join_targets(item, allowlist=True)
+    again = model.new_item("x", model.split_targets(text), focus=True)
+    assert again["web"]["allow"] == ["docs.python.org"]
+    assert again["apps"] == ["exe:code", "exe:gnome-terminal"]
+    assert again["web"]["keywords"] == ["casino"]
+
+
+def test_unlimited_allowance_text():
+    assert "allowed" in model.schedule_text({"allowance": {"type": "unlimited"}})
