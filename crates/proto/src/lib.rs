@@ -495,6 +495,10 @@ pub struct AppPromptView {
     /// question, then start it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// A terminal program left running (its rule doesn't close terminal
+    /// programs): its window is kept out of reach until this is answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

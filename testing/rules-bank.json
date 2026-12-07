@@ -1391,6 +1391,31 @@
      0
     ]
    }
+  },
+  {
+   "name": "Test: terminal programs closed when blocked",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [
+    "exe:codex-test-nothing"
+   ],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "app_action": "close",
+   "close_terminal_programs": true
   }
  ]
 }

@@ -170,6 +170,12 @@ pub struct BlockItem {
     /// A Writer session: Stillwater Writer ends it when the goal is met.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writer: bool,
+    /// Programs running in a terminal (Claude Code, Codex…) are closed when
+    /// this rule blocks them. Off (the default): they keep running and
+    /// their windows are kept out of reach (minimised) instead, so no work
+    /// in them is cut off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_terminal_programs: bool,
     /// Short breaks you may take while it is in force, even when locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks: Option<BreakRule>,
@@ -544,6 +550,7 @@ impl BlockItem {
             image_blur: false,
             monk_apps: false,
             writer: false,
+            close_terminal_programs: false,
             breaks: None,
             places: crate::place::Places::default(),
             reentry: None,

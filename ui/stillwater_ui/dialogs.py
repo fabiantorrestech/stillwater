@@ -229,6 +229,7 @@ def gentle_prompt(
     app: str | None = None,
     pids: list[int] | None = None,
     closed: bool = False,
+    terminal: bool = False,
 ) -> bool:
     """Let yourself in through a block's gentle prompt. With `app`, the
     question is about an app Stillwater is holding paused. True if a
@@ -259,8 +260,9 @@ def gentle_prompt(
         intro = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         intro.set_markup(
             f"<b>{GLib.markup_escape_text(app)}</b> is part of “{GLib.markup_escape_text(item['name'])}”, which asks first. "
-            + ("Answer to let it carry on, or choose Never mind to close it." if not closed else
-               "It runs in a terminal, so it was closed. Answer, then start it again in your terminal.")
+            + ("It runs in a terminal, so it was closed. Answer, then start it again in your terminal." if closed else
+               "It keeps running in its terminal; that window is kept out of reach until you answer." if terminal else
+               "Answer to let it carry on, or choose Never mind to close it.")
         )
         box.add(intro)
     head = Gtk.Label(xalign=0)
@@ -1588,11 +1590,18 @@ class ItemEditor(Gtk.Dialog):
         g.attach(self.focus, 1, row, 1, 1)
         row += 1
         self.monk_apps = Gtk.CheckButton(
-            label="…and minimise every app except the apps listed (the desktop, panel and browsers are left alone)",
+            label="…and minimise every app except the apps listed (the desktop, panel and browsers are left alone)*",
             active=bool((item or {}).get("monk_apps")),
         )
         self.monk_apps.set_no_show_all(True)
         g.attach(self.monk_apps, 1, row, 1, 1)
+        row += 1
+        self.monk_note = Gtk.Label(xalign=0, wrap=True, max_width_chars=60, margin_start=24)
+        self.monk_note.set_markup("* <b>(not working with terminal program detection)</b>: it sees the terminal window, "
+                                  "not the program inside it. We may find a way around this later.")
+        self.monk_note.get_style_context().add_class("dim-label")
+        self.monk_note.set_no_show_all(True)
+        g.attach(self.monk_note, 1, row, 1, 1)
         row += 1
 
         self.targets = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True, top_margin=6, bottom_margin=6, left_margin=6)
@@ -1664,7 +1673,7 @@ class ItemEditor(Gtk.Dialog):
         self.app_action = Gtk.ComboBoxText()
         self.app_action.append("auto", "Close them (minimise title matches)")
         self.app_action.append("close", "Always close them")
-        self.app_action.append("minimize", "Minimise their windows")
+        self.app_action.append("minimize", "Minimise their windows*")
         self.app_action.set_active_id((item or {}).get("app_action", "auto"))
         act = Gtk.Grid(column_spacing=8, row_spacing=6)
         act.attach(Gtk.Label(label="Websites:", xalign=0), 0, 0, 1, 1)
@@ -1672,6 +1681,25 @@ class ItemEditor(Gtk.Dialog):
         act.attach(Gtk.Label(label="Apps:", xalign=0), 0, 1, 1, 1)
         act.attach(self.app_action, 1, 1, 1, 1)
         gap()
+        anote = Gtk.Label(xalign=0, wrap=True, max_width_chars=60)
+        anote.set_markup("* Minimising is <b>(not working with terminal program detection)</b>: a program in a terminal "
+                         "has no window of its own. We may find a way around this later.")
+        anote.get_style_context().add_class("dim-label")
+        act.attach(anote, 0, 2, 2, 1)
+        # Programs in a terminal (Claude Code, Codex…): by default they keep
+        # running and their terminal window is kept out of reach.
+        self.close_term = Gtk.CheckButton(label="Close out of a terminal program if it hits a limit",
+                                          active=bool((item or {}).get("close_terminal_programs")))
+        act.attach(self.close_term, 0, 3, 2, 1)
+        tnote = Gtk.Label(xalign=0, wrap=True, max_width_chars=60, margin_start=24)
+        tnote.set_markup(
+            "Off: a blocked terminal program keeps running in the background and its terminal window is kept out of "
+            "reach, so no work in it is cut off.\n"
+            "<b>Can be dangerous if you're running something sensitive that needs to be blocked.</b>\n"
+            "Only check this if you know what you're doing and are sure."
+        )
+        tnote.get_style_context().add_class("dim-label")
+        act.attach(tnote, 0, 4, 2, 1)
         g.attach(label("When blocked"), 0, row, 1, 1)
         g.attach(act, 1, row, 1, 1)
         row += 1
@@ -2357,6 +2385,7 @@ class ItemEditor(Gtk.Dialog):
 
     def _kind_changed(self) -> None:
         self.monk_apps.set_visible(self.focus.get_active())
+        self.monk_note.set_visible(self.focus.get_active())
         on = not self.focus.get_active()
         self.exc_label.set_visible(on)
         self.exc_box.set_visible(on)
@@ -2543,6 +2572,10 @@ class ItemEditor(Gtk.Dialog):
             new["image_blur"] = True
         else:
             new.pop("image_blur", None)
+        if self.close_term.get_active():
+            new["close_terminal_programs"] = True
+        else:
+            new.pop("close_terminal_programs", None)
         if self.focus.get_active() and self.monk_apps.get_active():
             new["monk_apps"] = True
         else:

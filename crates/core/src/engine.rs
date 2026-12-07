@@ -493,6 +493,17 @@ pub fn process_verdict(state: &State, eval: &Evaluation, p: &ProcInfo) -> Option
         .map(|(id, _)| id)
 }
 
+/// Which blocking item, if any, matches a program left running in a
+/// terminal (its rule doesn't close terminal programs): the watcher keeps
+/// that program's terminal window, or its own window, out of reach.
+pub fn terminal_verdict(state: &State, eval: &Evaluation, p: &ProcInfo) -> Option<ItemId> {
+    blocking_app_rules(state, eval)
+        .into_iter()
+        .filter(|(id, _)| state.item(*id).is_some_and(|i| !i.close_terminal_programs))
+        .find(|(_, rule)| rule.matches_process(p))
+        .map(|(id, _)| id)
+}
+
 /// Which "minimise" item, if any, covers this window by its window or by
 /// its process (the watcher can only minimise, not close, for these).
 pub fn minimize_verdict(

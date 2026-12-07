@@ -55,6 +55,14 @@ fn flag(old: bool, new: bool) -> Change {
     }
 }
 
+/// On/off settings where "on" is stricter.
+fn flags_change(old: &BlockItem, new: &BlockItem) -> Change {
+    flag(old.image_blur, new.image_blur).join(flag(
+        old.close_terminal_programs,
+        new.close_terminal_programs,
+    ))
+}
+
 fn opt_time_later_is_tighter(old: Option<Timestamp>, new: Option<Timestamp>) -> Change {
     // `None` means "never ends", the tightest.
     match (old, new) {
@@ -312,7 +320,7 @@ pub fn classify_item_update(
         .join(paused)
         .join(lock_change(old.lock.as_ref(), new.lock.as_ref()))
         .join(crate::place::places_change(&old.places, &new.places))
-        .join(flag(old.image_blur, new.image_blur))
+        .join(flags_change(old, new))
         // More ways to turn on only tighten; dropping one loosens.
         .join(if old.autostart == new.autostart {
             Change::Neutral

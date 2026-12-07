@@ -94,6 +94,42 @@ fn proc_info(pid: i32) -> Option<ProcInfo> {
     })
 }
 
+/// Programs left running in a terminal (their rule doesn't close
+/// terminal programs): the terminal window they run in, or their own
+/// window, is kept out of reach while they are blocked.
+fn keeps_terminal_program_out(p: &Policy, w: &stillwater_core::apps::WindowInfo) -> bool {
+    let Some(pid) = w.pid else { return false };
+    let own = has_tty(pid)
+        && proc_info(pid)
+            .is_some_and(|pi| engine::terminal_verdict(&p.state, &p.eval, &pi).is_some());
+    own || (is_terminal(&w.class)
+        && terminal_programs(pid)
+            .iter()
+            .any(|prog| engine::terminal_verdict(&p.state, &p.eval, prog).is_some()))
+}
+
+/// Items counted for the programs running in a terminal window in front.
+fn terminal_counts(p: &Policy, w: &stillwater_core::apps::WindowInfo) -> Vec<ItemId> {
+    let Some(pid) = w.pid.filter(|_| is_terminal(&w.class)) else {
+        return vec![];
+    };
+    terminal_programs(pid)
+        .iter()
+        .flat_map(|prog| engine::counting_items_for_app(&p.state, &p.eval, Some(prog), w))
+        .collect()
+}
+
+/// Whether a process has a controlling terminal.
+fn has_tty(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            let rest = s.rsplit_once(") ")?.1.to_owned();
+            rest.split_whitespace().nth(4)?.parse::<i64>().ok()
+        })
+        .is_some_and(|t| t != 0)
+}
+
 /// Whether a window class is a terminal emulator.
 fn is_terminal(class: &str) -> bool {
     let c = class.to_lowercase();
@@ -388,6 +424,10 @@ fn second(
             minimizes.push(w.id);
             continue;
         }
+        if keeps_terminal_program_out(&p, &w.info) {
+            minimizes.push(w.id);
+            continue;
+        }
         let Some(item) = engine::window_verdict(&p.state, &p.eval, &w.info) else {
             continue;
         };
@@ -461,17 +501,9 @@ fn second(
         ));
         // A terminal in front: the programs running in it count too (a
         // rule on exe:claude counts while Claude Code is in front).
-        if is_terminal(&active.info.class)
-            && let Some(pid) = active.info.pid
-        {
-            for prog in terminal_programs(pid) {
-                for id in
-                    engine::counting_items_for_app(&p.state, &p.eval, Some(&prog), &active.info)
-                {
-                    if !counted.contains(&id) {
-                        counted.push(id);
-                    }
-                }
+        for id in terminal_counts(&p, &active.info) {
+            if !counted.contains(&id) {
+                counted.push(id);
             }
         }
     }

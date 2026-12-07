@@ -381,3 +381,9 @@ The peer must have the same uid.
 
 - A block page reached through the browser's network rules carries the blocked address in its fragment (`block.html?…#https://…`); one opened by the extension carries it as `url=`. The page asks the extension (`still-blocked`) every 10 s, when a countdown ends and when the watcher sends `recheck`; the answer includes the current page details and a fresh block-page address, and the page replaces itself when the rule's state changed (e.g. from a re-entry wait to its gentle prompt).
 - `leave` (from the prompt's "Never mind") sends the tab to the last page in it that wasn't blocked, else a new tab page.
+
+## Programs in a terminal
+
+- A process with a controlling terminal (Claude Code, Codex, any CLI) that a blocking rule matches keeps running by default: the watcher minimises the terminal window whose tab runs it in the foreground (and the program's own window, if it has one) while the rule blocks it. Behind a gentle prompt it is asked about without being paused (`app_prompts[].terminal: true`); its window comes back within reach once you're let in.
+- Item field `close_terminal_programs: true` closes such programs instead (behind a prompt: closed and asked, `app_prompts[].closed: true`; start it again after answering). Turning it on is a tightening; off, a loosening.
+- Allowance time counts for the foreground programs of a terminal window in front.

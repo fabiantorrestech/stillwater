@@ -337,6 +337,9 @@ struct HeldApps {
     /// A terminal program: closed rather than paused; the question stays
     /// until it is answered, dismissed or times out.
     closed: bool,
+    /// A terminal program left running (the watcher keeps its window out
+    /// of reach); the question stays like for `closed`.
+    terminal: bool,
 }
 
 /// One paused process.
@@ -1066,6 +1069,7 @@ impl Daemon {
                     since: h.since,
                     pids: h.pids.keys().copied().collect(),
                     closed: h.closed,
+                    terminal: h.terminal,
                 })
                 .collect(),
             hosts_entries: self.hosts_entries,
@@ -2749,9 +2753,46 @@ impl Daemon {
                 continue;
             }
             if let Some(item) = engine::process_verdict(&self.state, eval, &p) {
+                // A program in a terminal keeps running unless its rule says
+                // to close terminal programs: the watcher keeps its window
+                // out of reach, and a gentle prompt still asks.
+                let in_terminal = self.backends.procs.stat(p.pid).is_some_and(|s| s.tty != 0);
+                let close = self
+                    .state
+                    .item(item)
+                    .is_some_and(|i| i.close_terminal_programs);
+                if in_terminal && !close {
+                    self.ask_for_terminal(&p, item, eval, now);
+                    continue;
+                }
                 self.hold_or_close(&p, item, eval, now);
             }
         }
+    }
+
+    /// A terminal program left running behind a gentle prompt: ask (the
+    /// watcher keeps its window out of reach meanwhile).
+    fn ask_for_terminal(&mut self, p: &ProcInfo, item: ItemId, eval: &Evaluation, now: Timestamp) {
+        let gated = matches!(
+            eval.status.get(&item),
+            Some(stillwater_core::ItemStatus::Gated { .. })
+        );
+        if !gated || self.held.contains_key(&item) {
+            return;
+        }
+        self.open_prompt(item, now);
+        info!(pid = p.pid, comm = %p.comm, %item, "asking about a terminal program (left running)");
+        self.held.insert(
+            item,
+            HeldApps {
+                pids: BTreeMap::new(),
+                app: p.comm.clone(),
+                since: now,
+                acked: false,
+                closed: false,
+                terminal: true,
+            },
+        );
     }
 
     /// A blocked app was found. Behind a gentle prompt with a short wait it
@@ -2782,6 +2823,7 @@ impl Daemon {
                     since: now,
                     acked: false,
                     closed: true,
+                    terminal: false,
                 });
                 h.closed = true;
                 return;
@@ -2796,6 +2838,7 @@ impl Daemon {
                         since: now,
                         acked: false,
                         closed: false,
+                        terminal: false,
                     });
                     h.pids.insert(
                         p.pid,
@@ -2926,7 +2969,7 @@ impl Daemon {
                     }
                 }
             }
-            if h.pids.is_empty() && !h.closed {
+            if h.pids.is_empty() && !h.closed && !h.terminal {
                 self.held.remove(&id);
                 continue;
             }
@@ -2934,7 +2977,7 @@ impl Daemon {
             let still_gated = matches!(status, Some(stillwater_core::ItemStatus::Gated { .. }));
             let unanswered = (!h.acked && age > HOLD_ACK_SECS) || age > wait + PROMPT_GRACE_SECS;
             if !still_gated || unanswered {
-                if !h.acked && still_gated {
+                if !h.acked && still_gated && !h.terminal {
                     self.backends.notifier.notify(
                         &format!("{} was closed", h.app),
                         "It is behind a gentle prompt, but no Stillwater window answered. Is the Stillwater tray running?",
@@ -4974,6 +5017,59 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_program_keeps_running_by_default() {
+        let mut r = Rig::new();
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.push(ProcInfo {
+                pid: 700,
+                uid: 1000,
+                comm: "codex".into(),
+                exe: Some("/home/u/.local/bin/codex".into()),
+                argv0: Some("codex".into()),
+                flatpak_id: None,
+            });
+            p.ttys.insert(700, 34817);
+        }
+        // Blocked: left running (the watcher hides its window).
+        let mut i = item("ai", &[]);
+        i.apps
+            .insert(AppPattern::parse("exe:codex").unwrap_or(AppPattern::Steam));
+        let id = r.create(i);
+        r.advance(2);
+        let signals = r
+            .procs
+            .0
+            .lock()
+            .map(|p| p.signals.clone())
+            .unwrap_or_default();
+        assert!(signals.is_empty(), "{signals:?}");
+        // Behind a prompt: still running, and asked about.
+        let mut v = r.get(id).item;
+        v.allowance = stillwater_core::allowance::Allowance::Unlimited;
+        v.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 10,
+            ask_intent: false,
+            max_minutes: 10,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        r.ok(R::UpdateItem { item: v });
+        r.advance(1);
+        let signals = r
+            .procs
+            .0
+            .lock()
+            .map(|p| p.signals.clone())
+            .unwrap_or_default();
+        assert!(signals.is_empty(), "{signals:?}");
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        assert_eq!(st.app_prompts.len(), 1);
+        assert!(st.app_prompts[0].terminal && !st.app_prompts[0].closed);
+    }
+
+    #[test]
     fn a_terminal_program_is_closed_and_asked_about() {
         let mut r = Rig::new();
         if let Ok(mut p) = r.procs.0.lock() {
@@ -4990,6 +5086,7 @@ mod tests {
         let mut i = item("ai", &[]);
         i.apps
             .insert(AppPattern::parse("exe:claude").unwrap_or(AppPattern::Steam));
+        i.close_terminal_programs = true;
         i.allowance = stillwater_core::allowance::Allowance::Unlimited;
         i.prompt = Some(stillwater_core::item::Prompt {
             wait_secs: 30,

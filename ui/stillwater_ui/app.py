@@ -1955,7 +1955,7 @@ class StillwaterApp(Gtk.Application):
                 continue
             self.asking.add(p["item"])
             try:
-                if not dialogs.gentle_prompt(None, self.client, view, app=p["app"], pids=p.get("pids"), closed=bool(p.get("closed"))):
+                if not dialogs.gentle_prompt(None, self.client, view, app=p["app"], pids=p.get("pids"), closed=bool(p.get("closed")), terminal=bool(p.get("terminal"))):
                     try:
                         self.client.call({"op": "dismiss_app_prompt", "id": p["item"]})
                     except DaemonError:
