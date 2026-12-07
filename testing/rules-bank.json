@@ -632,6 +632,87 @@
    }
   },
   {
+   "name": "Test: combined lock (friend, cooldown and code)",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kinds": [
+     {
+      "type": "friend"
+     },
+     {
+      "type": "cooldown",
+      "wait_secs": 1800,
+      "relock_secs": 3600
+     },
+     {
+      "type": "code",
+      "length": 64
+     }
+    ],
+    "kind": {
+     "type": "friend"
+    }
+   }
+  },
+  {
+   "name": "Test: combined lock (password and restart, never while in force)",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kinds": [
+     {
+      "type": "password",
+      "new_password": "test-lock-password"
+     },
+     {
+      "type": "restart"
+     }
+    ],
+    "kind": {
+     "type": "password",
+     "new_password": "test-lock-password"
+    },
+    "hold_while_active": true
+   }
+  },
+  {
    "name": "Test: breaks, given and earned",
    "kind": "blocker",
    "enabled": true,

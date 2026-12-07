@@ -10,12 +10,12 @@ use rand::Rng;
 use stillwater_core::authz::{Change, classify_item_update, classify_settings_update};
 use stillwater_core::engine::{self, Evaluation, PresetLibrary};
 use stillwater_core::item::{BlockItem, ItemId, Settings, State};
-use stillwater_core::lock::{Lock, LockKind, LockNeeds};
+use stillwater_core::lock::{Lock, LockKind, LockNeeds, StepKind};
 use stillwater_core::{ProcInfo, TrustedClock};
 use stillwater_proto::watch::{ExtensionReport, FromWatch, Snapshot, ToWatch};
 use stillwater_proto::{
     BACKUP_FORMAT, BACKUP_VERSION, Backup, ErrorCode, ItemView, LockTarget, Proof, Reply, Request,
-    Response, StatusView, UnlockInfo,
+    Response, StatusView, UnlockInfo, UnlockStep,
 };
 use stillwater_sys::clock::ClockSource;
 use stillwater_sys::hosts::{self, HostsBackend};
@@ -222,10 +222,8 @@ const WRITER_MIN_MINUTES: i64 = 5;
 const HIDDEN_PHC: &str = "hidden";
 
 fn hide_phc(lock: &mut Option<Lock>) {
-    if let Some(Lock {
-        kind: LockKind::Password { phc, .. },
-        ..
-    }) = lock
+    if let Some(LockKind::Password { phc, .. }) =
+        lock.as_mut().and_then(|l| l.kind_mut(StepKind::Password))
     {
         HIDDEN_PHC.clone_into(phc);
     }
@@ -234,22 +232,30 @@ fn hide_phc(lock: &mut Option<Lock>) {
 /// A client echoes the hidden marker back: put the real hash back.
 fn restore_phc(new: &mut Option<Lock>, old: Option<&Lock>) {
     if let (
-        Some(Lock {
-            kind:
-                LockKind::Password {
-                    phc,
-                    new_password: None,
-                },
-            ..
+        Some(LockKind::Password {
+            phc,
+            new_password: None,
         }),
-        Some(Lock {
-            kind: LockKind::Password { phc: old_phc, .. },
-            ..
-        }),
-    ) = (new.as_mut(), old)
-        && phc == HIDDEN_PHC
+        Some(LockKind::Password { phc: old_phc, .. }),
+    ) = (
+        new.as_mut().and_then(|l| l.kind_mut(StepKind::Password)),
+        old.and_then(|l| l.kind(StepKind::Password)),
+    ) && phc == HIDDEN_PHC
     {
         phc.clone_from(old_phc);
+    }
+}
+
+/// A lock-until in the past is satisfied anyway: drop it (and the lock, if
+/// it was its only kind).
+fn drop_past_until(lock: &mut Option<Lock>, now: Timestamp) {
+    if let Some(l) = lock
+        && l.until_at().is_some_and(|at| at <= now)
+    {
+        l.kinds.retain(|k| k.step() != StepKind::Until);
+        if l.kinds.is_empty() {
+            *lock = None;
+        }
     }
 }
 
@@ -497,8 +503,12 @@ impl Daemon {
                 Ok(Reply::Done)
             }
             Request::Pause { id, minutes } => self.pause(id, minutes, now),
-            Request::RequestUnlock { target } => self.request_unlock(target, now),
-            Request::Unlock { target, proof } => self.unlock(target, &proof, now),
+            Request::RequestUnlock { target, steps } => self.request_unlock(target, steps, now),
+            Request::Unlock {
+                target,
+                proof,
+                proofs,
+            } => self.unlock(target, proof, proofs, now),
             Request::Relock { target } => {
                 if let Some(l) = self.lock_mut(target)? {
                     l.relock();
@@ -651,7 +661,7 @@ impl Daemon {
                 let end = c.end();
                 if let Some(e) = item.ends_at {
                     if let Some(l) = &mut item.lock
-                        && let LockKind::Until { at } = &mut l.kind
+                        && let Some(LockKind::Until { at }) = l.kind_mut(StepKind::Until)
                         && *at == e
                     {
                         *at = end;
@@ -888,14 +898,7 @@ impl Daemon {
             }
             between_runs(&mut item, now);
             // A lock-until in the past would be open anyway.
-            if let Some(Lock {
-                kind: LockKind::Until { at },
-                ..
-            }) = &item.lock
-                && *at <= now
-            {
-                item.lock = None;
-            }
+            drop_past_until(&mut item.lock, now);
             let name = item.name.clone();
             match self.create_item(item, now) {
                 Ok(Reply::Created { id }) => created.push(id),
@@ -909,13 +912,8 @@ impl Daemon {
             settings
                 .protection_lock
                 .clone_from(&self.state.settings.protection_lock);
-        } else if let Some(Lock {
-            kind: LockKind::Until { at },
-            ..
-        }) = &settings.protection_lock
-            && *at <= now
-        {
-            settings.protection_lock = None;
+        } else {
+            drop_past_until(&mut settings.protection_lock, now);
         }
         if settings.friend_is_master && !self.friend.is_set() {
             settings.friend_is_master = false;
@@ -1239,17 +1237,24 @@ impl Daemon {
         Ok(())
     }
 
+    /// A new or changed lock: hash a password kind, check the kinds, and
+    /// start from a fresh (closed) state.
+    fn fresh_lock(l: &mut Lock) -> Result<(), (ErrorCode, String)> {
+        for k in &mut l.kinds {
+            Self::prepare_password(k)?;
+        }
+        let mut fresh = Lock::with_kinds(l.kinds.clone()).map_err(|e| bad(e.to_string()))?;
+        fresh.hold_while_active = l.hold_while_active;
+        *l = fresh;
+        Ok(())
+    }
+
     fn check_new_lock(item: &mut BlockItem, now: Timestamp) -> Result<(), (ErrorCode, String)> {
         if let Some(l) = &mut item.lock {
-            Self::prepare_password(&mut l.kind)?;
-            let mut fresh = Lock::new(l.kind.clone()).map_err(|e| bad(e.to_string()))?;
-            fresh.hold_while_active = l.hold_while_active;
-            if let LockKind::Until { at } = fresh.kind
-                && at <= now
-            {
+            Self::fresh_lock(l)?;
+            if l.until_at().is_some_and(|at| at <= now) {
                 return Err(bad("a lock-until time must be in the future"));
             }
-            item.lock = Some(fresh);
         }
         Ok(())
     }
@@ -1311,7 +1316,7 @@ impl Daemon {
         restore_phc(&mut new.lock, old.lock.as_ref());
         // Lock state is daemon-owned: carry it over when the lock is unchanged.
         match (&old.lock, &mut new.lock) {
-            (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
+            (Some(o), Some(n)) if Lock::same_kinds(o, n) => n.state = o.state.clone(),
             (_, Some(_)) => Self::check_new_lock(&mut new, now)?,
             _ => {}
         }
@@ -1616,7 +1621,7 @@ impl Daemon {
             }
             let new = due.checked_add(SignedDuration::from_mins(5)).unwrap_or(due);
             if let Some(l) = &mut item.lock
-                && let LockKind::Until { at } = &mut l.kind
+                && let Some(LockKind::Until { at }) = l.kind_mut(StepKind::Until)
                 && *at == old
             {
                 *at = new;
@@ -1693,7 +1698,149 @@ impl Daemon {
         }
     }
 
-    fn request_unlock(&mut self, target: LockTarget, now: Timestamp) -> Res {
+    /// Whether the target's lock is held by its rule being in force (for
+    /// never-while-in-force and outside-schedule steps). The settings lock
+    /// has no schedule: an outside-schedule kind there never opens.
+    fn lock_in_force(
+        &self,
+        target: LockTarget,
+        now: Timestamp,
+    ) -> Result<bool, (ErrorCode, String)> {
+        match target {
+            LockTarget::Item(id) => Ok(self
+                .state
+                .item(id)
+                .ok_or_else(|| not_found(id))?
+                .lock_in_force(now, &self.tz)),
+            LockTarget::Protection => Ok(true),
+        }
+    }
+
+    /// Issue a fresh code for a code lock (or a combined lock's code step).
+    fn issue_code(
+        &mut self,
+        target: LockTarget,
+        length: u16,
+        now: Timestamp,
+    ) -> (String, Timestamp) {
+        let mut rng = rand::rng();
+        let code: String = (0..length)
+            .map(|_| char::from(CODE_CHARSET[rng.random_range(0..CODE_CHARSET.len())]))
+            .collect();
+        let expires = now
+            .checked_add(SignedDuration::from_secs(CODE_TTL_SECS))
+            .unwrap_or(now);
+        self.pending_codes.insert(
+            target,
+            PendingCode {
+                code: code.clone(),
+                expires,
+            },
+        );
+        (code, expires)
+    }
+
+    /// Every step of the target's lock and where it stands, with a code
+    /// just issued (if any).
+    fn steps_reply(
+        &self,
+        target: LockTarget,
+        now: Timestamp,
+        fresh_code: Option<(String, Timestamp)>,
+    ) -> Res {
+        let needs = self.needs_of(target, now)?;
+        let Some(lock) = self.lock_ref(target)? else {
+            return Ok(Reply::Unlock(UnlockInfo::Steps {
+                open: true,
+                open_until: None,
+                held: false,
+                steps: Vec::new(),
+            }));
+        };
+        let (open, open_until) = match needs {
+            Some(LockNeeds::Open { until }) => (true, until),
+            None => (true, None),
+            _ => (false, None),
+        };
+        let in_force = self.lock_in_force(target, now)?;
+        let mut fresh_code = fresh_code;
+        let steps = lock
+            .steps(now, in_force)
+            .into_iter()
+            .map(|step| {
+                let (code, expires) = if step.kind == StepKind::Code && !open {
+                    fresh_code
+                        .take()
+                        .map_or((None, None), |(c, e)| (Some(c), Some(e)))
+                } else {
+                    (None, None)
+                };
+                UnlockStep {
+                    step,
+                    code,
+                    expires,
+                }
+            })
+            .collect();
+        Ok(Reply::Unlock(UnlockInfo::Steps {
+            open,
+            open_until,
+            held: matches!(needs, Some(LockNeeds::OutsideSchedule)),
+            steps,
+        }))
+    }
+
+    /// Start opening a lock. One-kind locks answer as they always have,
+    /// unless the client asks for steps; combined locks always answer with
+    /// their steps: a running cooldown starts, a fresh code is issued for
+    /// a code step not yet done, and the lock opens if every step is done.
+    fn request_unlock(&mut self, target: LockTarget, steps: bool, now: Timestamp) -> Res {
+        let combined = self.lock_ref(target)?.is_some_and(Lock::is_combined);
+        if !combined && !steps {
+            return self.request_unlock_one(target, now);
+        }
+        // Open, no lock, or held while the rule is in force: nothing to do.
+        if matches!(
+            self.needs_of(target, now)?,
+            None | Some(LockNeeds::Open { .. } | LockNeeds::OutsideSchedule)
+        ) {
+            return self.steps_reply(target, now, None);
+        }
+        let in_force = self.lock_in_force(target, now)?;
+        let Some(lock) = self.lock_mut(target)? else {
+            return self.steps_reply(target, now, None);
+        };
+        let cooldown_before = lock.state.cooldown_started;
+        if lock.has(StepKind::Cooldown) {
+            lock.start_cooldown(now).map_err(|e| bad(e.to_string()))?;
+        }
+        let started = lock.state.cooldown_started != cooldown_before;
+        let opened = lock.try_open(now, in_force);
+        let code_len = match lock.kind(StepKind::Code) {
+            Some(LockKind::Code { length })
+                if !opened
+                    && !lock
+                        .steps(now, in_force)
+                        .iter()
+                        .any(|s| s.kind == StepKind::Code && s.done) =>
+            {
+                Some(*length)
+            }
+            _ => None,
+        };
+        let fresh = code_len.map(|len| self.issue_code(target, len, now));
+        if started {
+            info!(?target, "cooldown started");
+        }
+        if opened {
+            info!(?target, "lock opened: every step done");
+        }
+        self.persist()?;
+        self.steps_reply(target, now, fresh)
+    }
+
+    /// `request_unlock` for a one-kind lock, unchanged for older clients.
+    fn request_unlock_one(&mut self, target: LockTarget, now: Timestamp) -> Res {
         let Some(needs) = self.needs_of(target, now)? else {
             return Ok(Reply::Unlock(UnlockInfo::Needs {
                 needs: LockNeeds::Open { until: None },
@@ -1701,20 +1848,7 @@ impl Daemon {
         };
         match needs {
             LockNeeds::Code { length } => {
-                let mut rng = rand::rng();
-                let code: String = (0..length)
-                    .map(|_| char::from(CODE_CHARSET[rng.random_range(0..CODE_CHARSET.len())]))
-                    .collect();
-                let expires = now
-                    .checked_add(SignedDuration::from_secs(CODE_TTL_SECS))
-                    .unwrap_or(now);
-                self.pending_codes.insert(
-                    target,
-                    PendingCode {
-                        code: code.clone(),
-                        expires,
-                    },
-                );
+                let (code, expires) = self.issue_code(target, length, now);
                 Ok(Reply::Unlock(UnlockInfo::Code { code, expires }))
             }
             LockNeeds::StartCooldown { .. } => {
@@ -1732,25 +1866,17 @@ impl Daemon {
         }
     }
 
-    fn friend_opens(&self, lock: &Lock) -> bool {
-        matches!(lock.kind, LockKind::Friend) || self.state.settings.friend_is_master
-    }
-
-    fn unlock(&mut self, target: LockTarget, proof: &Proof, now: Timestamp) -> Res {
-        let lock = self
-            .lock_ref(target)?
-            .cloned()
-            .ok_or_else(|| bad("there is no lock to open"))?;
-        match self.needs_of(target, now)? {
-            Some(LockNeeds::Open { .. }) | None => return Ok(Reply::Done),
-            Some(LockNeeds::OutsideSchedule) => {
-                return Err(locked("this rule while it is in force"));
-            }
-            _ => {}
-        }
+    /// Check one proof against the lock; the step it satisfies.
+    fn check_proof(
+        &mut self,
+        target: LockTarget,
+        lock: &Lock,
+        proof: &Proof,
+        now: Timestamp,
+    ) -> Result<StepKind, (ErrorCode, String)> {
         match proof {
             Proof::Code { code } => {
-                if !matches!(lock.kind, LockKind::Code { .. }) {
+                if !lock.has(StepKind::Code) {
                     return Err(bad("this lock does not take a code"));
                 }
                 let pending = self
@@ -1770,9 +1896,10 @@ impl Daemon {
                     ));
                 }
                 self.pending_codes.remove(&target);
+                Ok(StepKind::Code)
             }
             Proof::Password { password } => {
-                let LockKind::Password { phc, .. } = &lock.kind else {
+                let Some(LockKind::Password { phc, .. }) = lock.kind(StepKind::Password) else {
                     return Err(bad("this lock does not take a password"));
                 };
                 if let Some(t) = self.password_wait.filter(|t| *t > now) {
@@ -1791,41 +1918,131 @@ impl Daemon {
                 }
                 self.password_failures = 0;
                 self.password_wait = None;
+                Ok(StepKind::Password)
             }
             Proof::Friend { password } => {
-                if !self.friend_opens(&lock) {
+                if !lock.has(StepKind::Friend) {
                     return Err(bad("the friend password does not open this lock"));
                 }
                 self.friend
                     .verify(password, now)
                     .map_err(|e| from_secret(&e))?;
+                Ok(StepKind::Friend)
             }
         }
-        if let Some(l) = self.lock_mut(target)? {
-            l.open_for_window(now);
+    }
+
+    /// Give proofs. Each one satisfies its step (for a short while on a
+    /// combined lock); the lock opens once every step is done at the same
+    /// moment. The friend password as a master key opens any lock on its
+    /// own, combined or not.
+    fn unlock(
+        &mut self,
+        target: LockTarget,
+        proof: Option<Proof>,
+        proofs: Option<Vec<Proof>>,
+        now: Timestamp,
+    ) -> Res {
+        let lock = self
+            .lock_ref(target)?
+            .cloned()
+            .ok_or_else(|| bad("there is no lock to open"))?;
+        let want_steps = lock.is_combined() || proofs.is_some();
+        let all: Vec<Proof> = proof
+            .into_iter()
+            .chain(proofs.into_iter().flatten())
+            .collect();
+        let answer = |d: &Self| {
+            if want_steps {
+                d.steps_reply(target, now, None)
+            } else {
+                Ok(Reply::Done)
+            }
+        };
+        match self.needs_of(target, now)? {
+            Some(LockNeeds::Open { .. }) | None => return answer(self),
+            Some(LockNeeds::OutsideSchedule) => {
+                return Err(locked("this rule while it is in force"));
+            }
+            _ => {}
         }
-        info!(?target, "lock opened");
-        self.persist()?;
-        Ok(Reply::Done)
+        if all.is_empty() && !want_steps {
+            return Err(bad(
+                "give a proof: a code, the friend password or the lock password",
+            ));
+        }
+        let step_of = |p: &Proof| match p {
+            Proof::Code { .. } => StepKind::Code,
+            Proof::Friend { .. } => StepKind::Friend,
+            Proof::Password { .. } => StepKind::Password,
+        };
+        let types: BTreeSet<StepKind> = all.iter().map(step_of).collect();
+        if types.len() != all.len() {
+            return Err(bad("give each kind of proof only once"));
+        }
+        // The master key opens every lock on its own.
+        if self.state.settings.friend_is_master
+            && let Some(Proof::Friend { password }) =
+                all.iter().find(|p| matches!(p, Proof::Friend { .. }))
+        {
+            self.friend
+                .verify(password, now)
+                .map_err(|e| from_secret(&e))?;
+            if let Some(l) = self.lock_mut(target)? {
+                l.open_for_window(now);
+            }
+            info!(?target, "lock opened with the friend password (master key)");
+            self.persist()?;
+            return answer(self);
+        }
+        let in_force = self.lock_in_force(target, now)?;
+        let mut given = Vec::new();
+        let mut failed = None;
+        for p in &all {
+            match self.check_proof(target, &lock, p, now) {
+                Ok(step) => given.push(step),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let mut opened = false;
+        if let Some(l) = self.lock_mut(target)? {
+            for step in &given {
+                l.record(*step, now);
+            }
+            if failed.is_none() {
+                opened = l.try_open(now, in_force);
+            }
+        }
+        if !given.is_empty() || opened {
+            // Proofs already accepted keep counting even if a later one failed.
+            self.persist()?;
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if opened {
+            info!(?target, "lock opened");
+        } else if !given.is_empty() {
+            info!(?target, steps = ?given, "lock steps done");
+        }
+        answer(self)
     }
 
     fn update_settings(&mut self, mut new: Settings, now: Timestamp) -> Res {
         let old = self.state.settings.clone();
         restore_phc(&mut new.protection_lock, old.protection_lock.as_ref());
         match (&old.protection_lock, &mut new.protection_lock) {
-            (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
-            (_, Some(n)) => {
-                let hold = n.hold_while_active;
-                Self::prepare_password(&mut n.kind)?;
-                *n = Lock::new(n.kind.clone()).map_err(|e| bad(e.to_string()))?;
-                n.hold_while_active = hold;
-            }
+            (Some(o), Some(n)) if Lock::same_kinds(o, n) => n.state = o.state.clone(),
+            (_, Some(n)) => Self::fresh_lock(n)?,
             _ => {}
         }
         if new
             .protection_lock
             .as_ref()
-            .is_some_and(|l| l.kind == LockKind::OutsideSchedule)
+            .is_some_and(|l| l.has(StepKind::OutsideSchedule))
         {
             return Err(bad("the settings lock has no schedule; pick another kind"));
         }
@@ -1935,7 +2152,8 @@ impl Daemon {
             .as_ref()
             .and_then(|s| crate::nuclear::until(&s.files, now))
             .is_some();
-        let friend_lock = |l: Option<&Lock>| matches!(l.map(|l| &l.kind), Some(LockKind::Friend));
+        // A combined lock with a friend step depends on it too.
+        let friend_lock = |l: Option<&Lock>| l.is_some_and(|l| l.has(StepKind::Friend));
         let protection = self.state.settings.protection_lock.as_ref();
         if !self.friend.is_set() {
             let closed_friend_lock = self
@@ -3155,7 +3373,7 @@ mod tests {
             .checked_add(SignedDuration::from_hours(2))
             .unwrap_or(r.now());
         i.lock = Some(Lock {
-            kind: LockKind::Until { at: until },
+            kinds: vec![LockKind::Until { at: until }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -3176,7 +3394,7 @@ mod tests {
         // Swapping the lock for a weaker one is a loosening too.
         let mut weaker = v.clone();
         weaker.lock = Some(Lock {
-            kind: LockKind::Code { length: 8 },
+            kinds: vec![LockKind::Code { length: 8 }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -3204,7 +3422,7 @@ mod tests {
         let mut r = Rig::new();
         let mut i = item("code", &["x.com"]);
         i.lock = Some(Lock {
-            kind: LockKind::Code { length: 16 },
+            kinds: vec![LockKind::Code { length: 16 }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -3213,14 +3431,17 @@ mod tests {
         assert_eq!(
             r.err(R::Unlock {
                 target: t,
-                proof: Proof::Code {
+                proof: Some(Proof::Code {
                     code: "nope".into()
-                }
+                }),
+                proofs: None
             }),
             ErrorCode::BadRequest
         );
-        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
-        else {
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock {
+            target: t,
+            steps: false,
+        }) else {
             unreachable!()
         };
         assert_eq!(code.len(), 16);
@@ -3228,26 +3449,31 @@ mod tests {
         assert_eq!(
             r.err(R::Unlock {
                 target: t,
-                proof: Proof::Code {
+                proof: Some(Proof::Code {
                     code: "x".repeat(16)
-                }
+                }),
+                proofs: None
             }),
             ErrorCode::WrongProof
         );
         assert_eq!(
             r.err(R::Unlock {
                 target: t,
-                proof: Proof::Code { code: code.clone() }
+                proof: Some(Proof::Code { code: code.clone() }),
+                proofs: None
             }),
             ErrorCode::BadRequest
         );
-        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
-        else {
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock {
+            target: t,
+            steps: false,
+        }) else {
             unreachable!()
         };
         r.ok(R::Unlock {
             target: t,
-            proof: Proof::Code { code },
+            proof: Some(Proof::Code { code }),
+            proofs: None,
         });
         r.ok(R::Pause { id, minutes: 10 });
         assert!(matches!(r.get(id).status, ItemStatus::Paused { .. }));
@@ -3286,14 +3512,20 @@ mod tests {
         let id = r.create(i);
         let t = LockTarget::Item(id);
         assert!(matches!(
-            r.ok(R::RequestUnlock { target: t }),
+            r.ok(R::RequestUnlock {
+                target: t,
+                steps: false,
+            }),
             Reply::Unlock(UnlockInfo::Needs {
                 needs: LockNeeds::OutsideSchedule
             })
         ));
         r.advance(11 * 60);
         assert!(matches!(
-            r.ok(R::RequestUnlock { target: t }),
+            r.ok(R::RequestUnlock {
+                target: t,
+                steps: false,
+            }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
     }
@@ -3405,14 +3637,16 @@ mod tests {
             ErrorCode::BadRequest
         );
         if let Some(l) = &mut i.lock {
-            l.kind = LockKind::Password {
+            l.kinds = vec![LockKind::Password {
                 phc: String::new(),
                 new_password: Some("hunter22".into()),
-            };
+            }];
         }
         let id = r.create(i);
         let stored = r.d.state.item(id).and_then(|i| i.lock.clone());
-        let Some(LockKind::Password { phc, new_password }) = stored.map(|l| l.kind) else {
+        let Some(LockKind::Password { phc, new_password }) =
+            stored.and_then(|l| l.kinds.into_iter().next())
+        else {
             unreachable!()
         };
         assert!(phc.starts_with("$argon2") && new_password.is_none());
@@ -3445,18 +3679,20 @@ mod tests {
         assert_eq!(
             r.err(R::Unlock {
                 target,
-                proof: Proof::Password {
+                proof: Some(Proof::Password {
                     password: "wrong-one".into()
-                }
+                }),
+                proofs: None
             }),
             ErrorCode::WrongProof
         );
         r.advance(6);
         r.ok(R::Unlock {
             target,
-            proof: Proof::Password {
+            proof: Some(Proof::Password {
                 password: "hunter22".into(),
-            },
+            }),
+            proofs: None,
         });
         r.ok(R::DeleteItem { id });
     }
@@ -3666,7 +3902,7 @@ mod tests {
             minutes: 60,
         }];
         i.lock = Some(Lock {
-            kind: LockKind::Code { length: 8 },
+            kinds: vec![LockKind::Code { length: 8 }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -3706,13 +3942,16 @@ mod tests {
         // Once the code lock is opened, it can go.
         let t = LockTarget::Item(id);
         r.advance(3600);
-        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
-        else {
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock {
+            target: t,
+            steps: false,
+        }) else {
             unreachable!()
         };
         r.ok(R::Unlock {
             target: t,
-            proof: Proof::Code { code },
+            proof: Some(Proof::Code { code }),
+            proofs: None,
         });
         r.ok(R::DeleteItem { id });
     }
@@ -3741,17 +3980,20 @@ mod tests {
         let mut r = Rig::new();
         let mut i = item("cool", &["x.com"]);
         i.lock = Some(Lock {
-            kind: LockKind::Cooldown {
+            kinds: vec![LockKind::Cooldown {
                 wait_secs: 600,
                 relock_secs: 60,
-            },
+            }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
         let id = r.create(i);
         let t = LockTarget::Item(id);
         assert!(matches!(
-            r.ok(R::RequestUnlock { target: t }),
+            r.ok(R::RequestUnlock {
+                target: t,
+                steps: false,
+            }),
             Reply::Unlock(UnlockInfo::Needs {
                 needs: LockNeeds::Wait { .. }
             })
@@ -3760,6 +4002,313 @@ mod tests {
         assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
         r.advance(1);
         r.ok(R::DeleteItem { id });
+    }
+
+    // ---- Combined locks (several kinds, all needed).
+
+    #[allow(clippy::unnecessary_wraps)] // reads as `i.lock = combined(..)`
+    fn combined(kinds: Vec<LockKind>) -> Option<Lock> {
+        Some(Lock::with_kinds(kinds).unwrap_or_else(|e| unreachable!("{e}")))
+    }
+
+    fn steps_of(reply: Reply) -> (bool, bool, Vec<UnlockStep>) {
+        let Reply::Unlock(UnlockInfo::Steps {
+            open, held, steps, ..
+        }) = reply
+        else {
+            unreachable!("not a steps reply: {reply:?}")
+        };
+        (open, held, steps)
+    }
+
+    fn friend_password(r: &mut Rig) -> String {
+        let Reply::GeneratedPassword { password } = r.ok(R::GenerateFriendPassword {
+            length: 32,
+            current: None,
+        }) else {
+            unreachable!()
+        };
+        password
+    }
+
+    fn cooldown(wait_secs: u64) -> LockKind {
+        LockKind::Cooldown {
+            wait_secs,
+            relock_secs: 3600,
+        }
+    }
+
+    #[test]
+    fn combined_lock_flow() {
+        use stillwater_core::lock::StepNeeds;
+        let mut r = Rig::new();
+        let pw = friend_password(&mut r);
+        let mut i = item("combo", &["x.com"]);
+        i.lock = combined(vec![
+            LockKind::Friend,
+            cooldown(300),
+            LockKind::Code { length: 8 },
+        ]);
+        let id = r.create(i);
+        let t = LockTarget::Item(id);
+        // A single proof (an older client) is one step, not the whole way.
+        let (open, _, steps) = steps_of(r.ok(R::Unlock {
+            target: t,
+            proof: Some(Proof::Friend {
+                password: pw.clone(),
+            }),
+            proofs: None,
+        }));
+        assert!(!open);
+        assert!(steps[0].step.done);
+        assert_eq!(steps[1].step.needs, Some(StepNeeds::Start));
+        // Asking starts the cooldown and shows a fresh code.
+        let (open, held, steps) = steps_of(r.ok(R::RequestUnlock {
+            target: t,
+            steps: false,
+        }));
+        assert!(!open && !held);
+        assert_eq!(steps[1].step.needs, Some(StepNeeds::Wait));
+        let code = steps[2].code.clone().unwrap_or_default();
+        assert_eq!(code.len(), 8);
+        // Proofs of a kind the lock doesn't have, or twice: refused.
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Some(Proof::Password {
+                    password: "x".into()
+                }),
+                proofs: None,
+            }),
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Some(Proof::Friend {
+                    password: pw.clone()
+                }),
+                proofs: Some(vec![Proof::Friend {
+                    password: pw.clone()
+                }]),
+            }),
+            ErrorCode::BadRequest
+        );
+        let (open, _, steps) = steps_of(r.ok(R::Unlock {
+            target: t,
+            proof: None,
+            proofs: Some(vec![Proof::Code { code }]),
+        }));
+        assert!(!open);
+        assert!(steps[0].step.done && steps[2].step.done && !steps[1].step.done);
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        r.advance(300);
+        // Every step done, but it opens when asked (the moment of opening).
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        let (open, _, _) = steps_of(r.ok(R::Unlock {
+            target: t,
+            proof: None,
+            proofs: Some(vec![]),
+        }));
+        assert!(open);
+        r.ok(R::Pause { id, minutes: 10 });
+        r.ok(R::Relock { target: t });
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+
+        // Proofs run out after 10 minutes.
+        r.ok(R::RequestUnlock {
+            target: t,
+            steps: true,
+        });
+        r.ok(R::Unlock {
+            target: t,
+            proof: Some(Proof::Friend {
+                password: pw.clone(),
+            }),
+            proofs: None,
+        });
+        r.advance(stillwater_core::lock::STEP_WINDOW_SECS);
+        let (open, _, steps) = steps_of(r.ok(R::RequestUnlock {
+            target: t,
+            steps: false,
+        }));
+        assert!(!open);
+        assert_eq!(steps[0].step.needs, Some(StepNeeds::Proof));
+        assert!(steps[1].step.done);
+    }
+
+    #[test]
+    fn combined_lock_strictness_and_master_key() {
+        let mut r = Rig::new();
+        let pw = friend_password(&mut r);
+        let mut i = item("combo", &["x.com"]);
+        i.lock = combined(vec![LockKind::Code { length: 8 }, LockKind::Restart]);
+        let id = r.create(i);
+        let t = LockTarget::Item(id);
+        // Adding a kind while locked is fine; removing or weakening one is not.
+        let mut v = r.get(id).item;
+        v.lock = combined(vec![
+            LockKind::Code { length: 16 },
+            LockKind::Restart,
+            cooldown(60),
+        ]);
+        r.ok(R::UpdateItem { item: v.clone() });
+        let mut w = v.clone();
+        w.lock = combined(vec![LockKind::Code { length: 16 }, LockKind::Restart]);
+        assert_eq!(r.err(R::UpdateItem { item: w }), ErrorCode::Locked);
+        let mut w = v.clone();
+        w.lock = combined(vec![
+            LockKind::Code { length: 8 },
+            LockKind::Restart,
+            cooldown(60),
+        ]);
+        assert_eq!(r.err(R::UpdateItem { item: w }), ErrorCode::Locked);
+        // The friend password opens it only as a master key.
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Some(Proof::Friend {
+                    password: pw.clone()
+                }),
+                proofs: None,
+            }),
+            ErrorCode::BadRequest
+        );
+        r.ok(R::UpdateSettings {
+            settings: Settings {
+                friend_is_master: true,
+                ..Settings::default()
+            },
+        });
+        let (open, _, _) = steps_of(r.ok(R::Unlock {
+            target: t,
+            proof: Some(Proof::Friend { password: pw }),
+            proofs: None,
+        }));
+        assert!(open);
+        r.ok(R::DeleteItem { id });
+    }
+
+    #[test]
+    fn combined_lock_with_friend_guards_the_friend_password() {
+        let mut r = Rig::new();
+        friend_password(&mut r);
+        let mut i = item("combo", &["x.com"]);
+        i.lock = combined(vec![LockKind::Restart, LockKind::Friend]);
+        r.create(i);
+        assert_eq!(
+            r.err(R::GenerateFriendPassword {
+                length: 32,
+                current: None
+            }),
+            ErrorCode::Locked
+        );
+        // No friend password yet, and a closed combined lock with a friend
+        // step: setting a first one is refused.
+        let mut r = Rig::new();
+        let mut i = item("combo", &["x.com"]);
+        i.lock = combined(vec![LockKind::Code { length: 8 }, LockKind::Friend]);
+        r.create(i);
+        assert_eq!(
+            r.err(R::GenerateFriendPassword {
+                length: 32,
+                current: None
+            }),
+            ErrorCode::Locked
+        );
+    }
+
+    #[test]
+    fn combined_lock_held_while_in_force() {
+        let mut r = Rig::new();
+        let pw = friend_password(&mut r);
+        let mut i = item("held", &["x.com"]);
+        let mut l = combined(vec![LockKind::Friend, LockKind::Code { length: 8 }]);
+        if let Some(l) = &mut l {
+            l.hold_while_active = true;
+        }
+        i.lock = l;
+        let id = r.create(i);
+        let t = LockTarget::Item(id);
+        let (open, held, steps) = steps_of(r.ok(R::RequestUnlock {
+            target: t,
+            steps: false,
+        }));
+        assert!(!open && held);
+        assert!(steps.iter().all(|s| s.code.is_none()));
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Some(Proof::Friend { password: pw }),
+                proofs: None,
+            }),
+            ErrorCode::Locked
+        );
+        // An outside-schedule step works the same way.
+        let mut j = item("outside", &["y.com"]);
+        j.lock = combined(vec![LockKind::OutsideSchedule, LockKind::Restart]);
+        let jd = r.create(j);
+        let (_, held, _) = steps_of(r.ok(R::RequestUnlock {
+            target: LockTarget::Item(jd),
+            steps: true,
+        }));
+        assert!(held);
+        assert_eq!(r.err(R::DeleteItem { id: jd }), ErrorCode::Locked);
+    }
+
+    #[test]
+    fn combined_lock_password_and_old_json() {
+        let mut r = Rig::new();
+        // An older client sends `kind`.
+        let mut v = serde_json::to_value(item("old", &["x.com"])).unwrap_or_default();
+        v["lock"] = serde_json::json!({"kind":{"type":"code","length":8}});
+        let old: BlockItem = serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"));
+        let id = r.create(old);
+        let shown = serde_json::to_value(r.get(id).item.lock).unwrap_or_default();
+        assert_eq!(shown["kind"]["type"], "code");
+        assert_eq!(shown["kinds"][0]["type"], "code");
+
+        // A password kind in a combination is hashed, and hidden.
+        let mut i = item("pw", &["y.com"]);
+        i.lock = combined(vec![
+            LockKind::Password {
+                phc: String::new(),
+                new_password: Some("hunter22".into()),
+            },
+            LockKind::Restart,
+        ]);
+        let id = r.create(i);
+        assert!(
+            !serde_json::to_string(&r.d.state)
+                .unwrap_or_default()
+                .contains("hunter22")
+        );
+        let view = r.get(id).item;
+        let shown = serde_json::to_value(&view.lock).unwrap_or_default();
+        assert_eq!(shown["kinds"][0]["phc"], HIDDEN_PHC);
+        assert_eq!(shown["kind"]["phc"], HIDDEN_PHC);
+        // Echoed back unchanged: the same lock (not a loosening).
+        r.ok(R::UpdateItem { item: view });
+        let t = LockTarget::Item(id);
+        assert_eq!(
+            r.err(R::Unlock {
+                target: t,
+                proof: Some(Proof::Password {
+                    password: "wrong-one".into()
+                }),
+                proofs: None,
+            }),
+            ErrorCode::WrongProof
+        );
+        r.d.password_wait = None;
+        let (open, _, steps) = steps_of(r.ok(R::Unlock {
+            target: t,
+            proof: Some(Proof::Password {
+                password: "hunter22".into(),
+            }),
+            proofs: None,
+        }));
+        assert!(!open && steps[0].step.done && !steps[1].step.done);
     }
 
     #[test]
@@ -3781,7 +4330,7 @@ mod tests {
         assert_eq!(password.len(), 64);
         let mut i = item("friend", &["x.com"]);
         i.lock = Some(Lock {
-            kind: LockKind::Friend,
+            kinds: vec![LockKind::Friend],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -3798,28 +4347,30 @@ mod tests {
         assert_eq!(
             r.err(R::Unlock {
                 target: t,
-                proof: Proof::Friend {
+                proof: Some(Proof::Friend {
                     password: "wrong".into()
-                }
+                }),
+                proofs: None
             }),
             ErrorCode::WrongProof
         );
         r.ok(R::Unlock {
             target: t,
-            proof: Proof::Friend {
+            proof: Some(Proof::Friend {
                 password: password.clone(),
-            },
+            }),
+            proofs: None,
         });
         r.ok(R::DeleteItem { id });
         // The friend password does not open other lock kinds unless it is a master key.
         let mut j = item("until", &["y.com"]);
         j.lock = Some(Lock {
-            kind: LockKind::Until {
+            kinds: vec![LockKind::Until {
                 at: r
                     .now()
                     .checked_add(SignedDuration::from_hours(5))
                     .unwrap_or(r.now()),
-            },
+            }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -3828,9 +4379,10 @@ mod tests {
         assert_eq!(
             r.err(R::Unlock {
                 target: tj,
-                proof: Proof::Friend {
+                proof: Some(Proof::Friend {
                     password: password.clone()
-                }
+                }),
+                proofs: None
             }),
             ErrorCode::BadRequest
         );
@@ -3841,7 +4393,8 @@ mod tests {
         r.ok(R::UpdateSettings { settings: s });
         r.ok(R::Unlock {
             target: tj,
-            proof: Proof::Friend { password },
+            proof: Some(Proof::Friend { password }),
+            proofs: None,
         });
         r.ok(R::DeleteItem { id: jd });
     }
@@ -4163,12 +4716,12 @@ mod tests {
         let mut r = Rig::new();
         let mut i = item("locked", &["x.com"]);
         i.lock = Some(Lock {
-            kind: LockKind::Until {
+            kinds: vec![LockKind::Until {
                 at: r
                     .now()
                     .checked_add(SignedDuration::from_hours(1))
                     .unwrap_or(r.now()),
-            },
+            }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -4193,7 +4746,7 @@ mod tests {
         let s = Settings {
             extension_enforcement: true,
             protection_lock: Some(Lock {
-                kind: LockKind::Code { length: 8 },
+                kinds: vec![LockKind::Code { length: 8 }],
                 state: stillwater_core::LockState::default(),
                 hold_while_active: false,
             }),
@@ -4230,7 +4783,7 @@ mod tests {
         let mut i = item("own list", &[]);
         i.web.presets.insert("custom-mine".into());
         i.lock = Some(Lock {
-            kind: LockKind::Code { length: 8 },
+            kinds: vec![LockKind::Code { length: 8 }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -4263,13 +4816,16 @@ mod tests {
 
         // With the block's lock open, the list may go.
         let t = LockTarget::Item(id);
-        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
-        else {
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock {
+            target: t,
+            steps: false,
+        }) else {
             unreachable!()
         };
         r.ok(R::Unlock {
             target: t,
-            proof: Proof::Code { code },
+            proof: Some(Proof::Code { code }),
+            proofs: None,
         });
         r.ok(R::UpdateSettings {
             settings: with(&[extra]),
@@ -4446,7 +5002,7 @@ mod tests {
             .checked_add(SignedDuration::from_hours(2))
             .unwrap_or(r.now());
         i.lock = Some(Lock {
-            kind: LockKind::Until { at: until },
+            kinds: vec![LockKind::Until { at: until }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -4493,7 +5049,7 @@ mod tests {
         let mut r = Rig::new();
         let mut locked = item("locked", &["reddit.com"]);
         locked.lock = Some(Lock {
-            kind: LockKind::Code { length: 8 },
+            kinds: vec![LockKind::Code { length: 8 }],
             state: stillwater_core::LockState::default(),
             hold_while_active: false,
         });
@@ -4526,7 +5082,7 @@ mod tests {
         let s = Settings {
             extension_enforcement: true,
             protection_lock: Some(Lock {
-                kind: LockKind::Code { length: 8 },
+                kinds: vec![LockKind::Code { length: 8 }],
                 state: stillwater_core::LockState::default(),
                 hold_while_active: false,
             }),

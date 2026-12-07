@@ -15,8 +15,8 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
 | `create_item`, `update_item` | `item` |
 | `delete_item` | `id` |
 | `pause` | `id`, `minutes` |
-| `request_unlock` | `target` |
-| `unlock` | `target`, `proof` |
+| `request_unlock` | `target`, `steps?` |
+| `unlock` | `target`, `proof?`, `proofs?` |
 | `relock` | `target` |
 | `get_settings` | none |
 | `update_settings` | `settings` |
@@ -35,7 +35,7 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
 | `forget_network` | `id` |
 
 - `target` is `{"type":"item","id":3}` or `{"type":"protection"}`.
-- `proof` is `{"type":"code","code":"…"}` or `{"type":"friend","password":"…"}`.
+- `proof` is `{"type":"code","code":"…"}`, `{"type":"friend","password":"…"}` or `{"type":"password","password":"…"}`. See [Locks](#locks) for locks with several kinds.
 
 **Response:**
 
@@ -51,7 +51,7 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
  "schedule":{"type":"weekly","mon":["09:00-17:00"],…} | {"type":"always"} | {"type":"cycle","start":"…","work_minutes":25,"break_minutes":5,"rounds":4},
  "allowance":{"type":"none"} | {"type":"unlimited"} | {"type":"daily","minutes":30,"period":"day"|"week"|"month"} | {"type":"rolling","minutes":30,"hours":3} | {"type":"rotate","allowed_minutes":10,"blocked_minutes":50},
  "ends_at":"2026-12-07T11:30:00Z",
- "lock":{"kind":{"type":"code","length":32}} | until{at} | cooldown{wait_secs,relock_secs} | friend,
+ "lock":{"kinds":[{"type":"code","length":32}],"kind":{"type":"code","length":32}},
  "reminders":["Go for a walk"],
  "places":{"mode":"only","networks":["net-ba45f97d26849cfe"]}}
 ```
@@ -80,6 +80,62 @@ Weekly schedules:
 
 - `unlimited`: in force with an unlimited allowance and no prompt; nothing is blocked or counted.
 - With an unlimited allowance and a prompt, the status is `gated` with `remaining_secs: null` until a visit starts, then `allowed` with `remaining_secs` = seconds left in the visit.
+
+### Locks
+
+A lock (an item's `lock`, or the settings' `protection_lock`) has one or several kinds. With several, it opens only when **all** of them are satisfied at the same moment.
+
+```json
+"lock":{"kinds":[{"type":"friend"},
+                 {"type":"cooldown","wait_secs":1800,"relock_secs":3600},
+                 {"type":"code","length":64}],
+        "kind":{"type":"friend"},
+        "hold_while_active":false,
+        "state":{…daemon-owned…}}
+```
+
+Kinds (`type`): `code {length}` (8–512), `cooldown {wait_secs, relock_secs}` (wait 1 s to 30 days; `relock_secs` defaults to 3600), `until {at}`, `friend`, `restart`, `outside_schedule` (not on the settings lock), `password {new_password}` (sent once, at least 6 characters; the daemon stores an Argon2 `phc` and shows it as `"hidden"`; echo `"hidden"` back to keep it).
+
+- Send `kinds`: 1 to 7, each type at most once (else `bad_request`). The daemon writes `kinds` and also `kind` (= the first) for older readers.
+- Older clients sending only `kind` still work (a one-kind lock). If both are sent, `kind` must equal `kinds[0]`, else `bad_request` ("send only `kinds`").
+- `state` is daemon-owned and ignored on input. It is kept while the kinds stay the same (in any order); any change to the kinds starts a closed lock again.
+- `hold_while_active`: the whole lock never opens while its rule is in force.
+
+**Strictness on a locked rule** (a loosening needs the lock open): kinds compare as a set. Adding a kind tightens. Removing a kind loosens. A kind kept follows its own rule: a longer code, a longer cooldown wait with an equal or shorter `relock_secs`, a later `until`, the same password are tighter; anything else, including replacing one kind by another, loosens. Turning `hold_while_active` off loosens. No lock at all is the loosest.
+
+**One-kind locks** work exactly as before: `request_unlock` answers `{"kind":"needs","needs":{…}}` or `{"kind":"code","code":"…","expires":"…"}`, and `unlock` with one `proof` answers `{"reply":"done"}`.
+
+**Steps.** A combined lock, or any lock when the client asks with `"steps":true`, answers `request_unlock` with every step:
+
+```json
+{"op":"request_unlock","target":{"type":"item","id":3},"steps":true}
+```
+
+```json
+{"result":"ok","reply":{"reply":"unlock","kind":"steps","open":false,"steps":[
+  {"type":"friend","done":false,"needs":"proof"},
+  {"type":"cooldown","done":false,"needs":"wait","until":"2026-12-07T12:30:00Z","wait_secs":1800},
+  {"type":"code","done":false,"needs":"proof","length":64,"code":"…64 characters…","expires":"2026-12-07T12:10:00Z"}]}}
+```
+
+- `open` (bool); `open_until` when open and it closes by itself (absent: open until relocked); `held` (true, absent otherwise) when the rule is in force and the lock can't open now (`hold_while_active` or an `outside_schedule` step). While held nothing is started, no code is issued and `unlock` answers `locked`.
+- Each step: `type`; `done`; `needs` when not done: `proof` (code, friend, password), `start` (a cooldown not started or run out), `wait` (until `until`), `restart`, `outside_schedule`; `until`: for `wait` when it ends, for a done proof until when it still counts, for a done cooldown when its open period ends; `length` (code); `wait_secs` (cooldown); `code`, `expires` (a code step, only in the reply that issued it).
+- `request_unlock` on a closed, not held lock: starts the cooldown if it is not running (a running wait is never restarted), issues a fresh code for a code step not yet done (each request issues a new one, valid 10 minutes; a wrong code burns it), and opens the lock if every step is done.
+
+`unlock` takes one proof or several:
+
+```json
+{"op":"unlock","target":{"type":"item","id":3},"proof":{"type":"friend","password":"…"}}
+{"op":"unlock","target":{"type":"item","id":3},"proofs":[{"type":"friend","password":"…"},{"type":"code","code":"…"}]}
+{"op":"unlock","target":{"type":"item","id":3},"proofs":[]}
+```
+
+- Each accepted proof satisfies its step for **10 minutes** (or until `relock`). Time steps (`until`, `restart`, `outside_schedule`, a finished cooldown) are checked at the moment of opening. When every step is done at once the lock opens for 5 minutes, or until the cooldown's open period ends if that is sooner; the proofs are then used up. `"proofs":[]` means "open now if everything is done" (e.g. after the cooldown ended).
+- A combined lock made only of time steps (e.g. `until` + `restart`) is simply open while they all hold.
+- Answer: the same `steps` reply (`open` true or false) for a combined lock or whenever `proofs` is present; `{"reply":"done"}` for a one-kind lock opened by a single `proof`.
+- Errors: `bad_request` (a proof the lock doesn't take: "this lock does not take a code", "the friend password does not open this lock"; the same kind of proof twice; no code requested or it expired; no proof for a one-kind lock; waiting after a wrong lock password), `wrong_proof` (wrong code, friend or lock password), `rate_limited` (friend password locked out), `locked` (held while the rule is in force). Proofs are checked in order; one that fails stops there, and those accepted before it still count.
+- The friend password as a master key (`friend_is_master`) opens any lock on its own, combined or not, whatever its other steps.
+- Anything that depends on the friend password treats a lock with a `friend` step as a friend lock: replacing the friend password needs the current one, and a first one can't be set while such a lock is closed.
 
 ### Where: items that depend on the network
 

@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use stillwater_core::engine::ItemStatus;
 use stillwater_core::item::{BlockItem, ItemId, Settings};
-use stillwater_core::lock::{LockKind, LockNeeds};
+use stillwater_core::lock::{LockKind, LockNeeds, LockStep};
 use stillwater_core::place::{NetworkId, PlaceMode, PlaceReason};
 
 pub const CTL_SOCKET: &str = "/run/stillwater/ctl.sock";
@@ -112,13 +112,24 @@ pub enum Request {
         minutes: u32,
     },
     /// Ask what a lock needs; for code locks this also issues a fresh code,
-    /// and for cooldown locks it starts the cooldown.
+    /// and for cooldown locks it starts the cooldown. A combined lock (two
+    /// or more kinds) answers with [`UnlockInfo::Steps`]; so does any lock
+    /// when `steps` is true.
     RequestUnlock {
         target: LockTarget,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steps: bool,
     },
+    /// Give one proof (`proof`) or several (`proofs`); both may be used.
+    /// A one-kind lock opened by a single `proof` answers `done`; a
+    /// combined lock, or a request with `proofs` (even empty: "open now if
+    /// every step is done"), answers with [`UnlockInfo::Steps`].
     Unlock {
         target: LockTarget,
-        proof: Proof,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<Proof>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proofs: Option<Vec<Proof>>,
     },
     /// Close a lock again straight away.
     Relock {
@@ -522,6 +533,32 @@ pub enum UnlockInfo {
         code: String,
         expires: Timestamp,
     },
+    /// Combined locks (and requests asking for steps): every step and
+    /// where it stands. The lock opens when all are done at once.
+    Steps {
+        open: bool,
+        /// When an open lock closes again (`null`: when relocked).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_until: Option<Timestamp>,
+        /// The rule is in force and the lock never opens then (never while
+        /// in force, or an outside-schedule step): nothing was started, no
+        /// code issued and no proof is taken until its schedule is over.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
+        steps: Vec<UnlockStep>,
+    },
+}
+
+/// One step of a lock, as sent to clients: a [`LockStep`], plus a fresh
+/// code to type for a code step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockStep {
+    #[serde(flatten)]
+    pub step: LockStep,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -659,11 +696,81 @@ mod tests {
         assert_eq!(s, r#"{"op":"pause","id":3,"minutes":5}"#);
         let t = Request::RequestUnlock {
             target: LockTarget::Protection,
+            steps: false,
         };
         assert_eq!(
             serde_json::to_string(&t).unwrap_or_default(),
             r#"{"op":"request_unlock","target":{"type":"protection"}}"#
         );
+    }
+
+    #[test]
+    fn unlock_shapes() {
+        use stillwater_core::lock::{LockStep, StepKind, StepNeeds};
+        // Old clients: one proof.
+        let old: Request = serde_json::from_str(
+            r#"{"op":"unlock","target":{"type":"item","id":3},"proof":{"type":"friend","password":"p"}}"#,
+        )
+        .unwrap_or(Request::Ping);
+        assert!(matches!(
+            old,
+            Request::Unlock {
+                proof: Some(Proof::Friend { .. }),
+                proofs: None,
+                ..
+            }
+        ));
+        // Several at once.
+        let new: Request = serde_json::from_str(
+            r#"{"op":"unlock","target":{"type":"item","id":3},"proofs":[{"type":"friend","password":"p"},{"type":"code","code":"abc"}]}"#,
+        )
+        .unwrap_or(Request::Ping);
+        assert!(
+            matches!(new, Request::Unlock { proof: None, proofs: Some(ref p), .. } if p.len() == 2)
+        );
+        let r: Request = serde_json::from_str(
+            r#"{"op":"request_unlock","target":{"type":"protection"},"steps":true}"#,
+        )
+        .unwrap_or(Request::Ping);
+        assert!(matches!(r, Request::RequestUnlock { steps: true, .. }));
+        // The steps reply.
+        let reply = Reply::Unlock(UnlockInfo::Steps {
+            open: false,
+            open_until: None,
+            held: false,
+            steps: vec![
+                UnlockStep {
+                    step: LockStep {
+                        kind: StepKind::Code,
+                        done: false,
+                        needs: Some(StepNeeds::Proof),
+                        until: None,
+                        length: Some(8),
+                        wait_secs: None,
+                    },
+                    code: Some("abcdefgh".into()),
+                    expires: Some(Timestamp::UNIX_EPOCH),
+                },
+                UnlockStep {
+                    step: LockStep {
+                        kind: StepKind::Friend,
+                        done: true,
+                        needs: None,
+                        until: Some(Timestamp::UNIX_EPOCH),
+                        length: None,
+                        wait_secs: None,
+                    },
+                    code: None,
+                    expires: None,
+                },
+            ],
+        });
+        let s = serde_json::to_string(&Response::ok(reply)).unwrap_or_default();
+        assert_eq!(
+            s,
+            r#"{"result":"ok","reply":{"reply":"unlock","kind":"steps","open":false,"steps":[{"type":"code","done":false,"needs":"proof","length":8,"code":"abcdefgh","expires":"1970-01-01T00:00:00Z"},{"type":"friend","done":true,"until":"1970-01-01T00:00:00Z"}]}}"#
+        );
+        assert!(serde_json::from_str::<Response>(&s).is_ok());
     }
 
     #[test]
