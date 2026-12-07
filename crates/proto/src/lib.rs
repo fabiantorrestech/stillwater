@@ -231,6 +231,9 @@ pub struct StatusView {
     /// Apps held (paused) behind a gentle prompt, waiting for an answer.
     #[serde(default)]
     pub app_prompts: Vec<AppPromptView>,
+    /// Running apps with their own web engine (when that check is on).
+    #[serde(default)]
+    pub web_apps: Vec<String>,
     pub hosts_entries: usize,
     pub friend_password_set: bool,
     pub version: String,

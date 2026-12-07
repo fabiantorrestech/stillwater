@@ -23,6 +23,10 @@ pub trait ProcessTable: Send {
     fn cmdline(&self, _pid: i32) -> Option<Vec<String>> {
         None
     }
+    /// The shared libraries mapped into a process (`/proc/PID/maps` paths).
+    fn libraries(&self, _pid: i32) -> Option<Vec<String>> {
+        None
+    }
     /// The login uid (audit) of a process: the user whose login session it
     /// belongs to, even after `sudo`. `None` for system services.
     fn loginuid(&self, _pid: i32) -> Option<u32> {
@@ -156,6 +160,19 @@ impl ProcessTable for LinuxProcs {
         self.read_one(pid)
     }
 
+    fn libraries(&self, pid: i32) -> Option<Vec<String>> {
+        let text = fs::read_to_string(self.proc_root.join(pid.to_string()).join("maps")).ok()?;
+        let mut out: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(5))
+            .filter(|p| p.contains(".so"))
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
+            .collect();
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
     fn loginuid(&self, pid: i32) -> Option<u32> {
         let v: u32 = read_trim(&self.proc_root.join(pid.to_string()).join("loginuid"))?
             .parse()
@@ -180,6 +197,7 @@ pub struct FakeProcs {
     pub procs: Vec<ProcInfo>,
     pub signals: Vec<(i32, Signal)>,
     pub cmdlines: std::collections::HashMap<i32, Vec<String>>,
+    pub libs: std::collections::HashMap<i32, Vec<String>>,
 }
 
 impl ProcessTable for FakeProcs {
@@ -198,6 +216,9 @@ impl ProcessTable for FakeProcs {
     }
     fn cmdline(&self, pid: i32) -> Option<Vec<String>> {
         self.cmdlines.get(&pid).cloned()
+    }
+    fn libraries(&self, pid: i32) -> Option<Vec<String>> {
+        self.libs.get(&pid).cloned()
     }
 }
 

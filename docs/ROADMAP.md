@@ -28,7 +28,7 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V6 ✅ | YouTube channel allowlist; hide YouTube comments / chat / sidebar; Reddit NSFW blocking | DigitalZen, Cold Turkey |
 | V6 ✅ | AI image blur on or off per block (e.g. only with the adult block) | — |
 | V6 ✅ | Monk mode for apps (allow only chosen apps; others are minimised) | Cold Turkey Micromanager, DigitalZen |
-| V7 | Block tamper tools while locked; protection levels; unsupported / extra-profile browser detection; browser allowlist | Cold Turkey, DigitalZen |
+| V7 ✅ | Block tamper tools while locked; protection levels; apps with their own web engine; browser allowlist (extra-profile check still to do) | Cold Turkey, DigitalZen |
 | V8 | Device blocks ("Frozen Turkey"): lock screen, log out or shut down for a set time | Cold Turkey |
 | V9 | Writer mode: full-screen writing you can't leave until a goal is met | Cold Turkey Writer |
 

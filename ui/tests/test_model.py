@@ -212,3 +212,14 @@ class Display(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_protection_levels():
+    s = {"extension_enforcement": True}
+    assert model.protection_level(s) == "basic"
+    s = model.with_protection_level(s, "maximum")
+    assert model.protection_level(s) == "maximum"
+    s["family_dns"] = False
+    assert model.protection_level(s) == "custom"
+    assert model.protection_level({}) == "none"
+    assert model.parse_name_list("Steam, thunderbird steam") == ["steam", "thunderbird"]

@@ -787,3 +787,65 @@ def week_kind(item: dict[str, Any]) -> str:
     else:
         kind = "allowance"
     return kind
+
+
+# Protection levels: each sets a group of settings (the higher ones include
+# the lower ones). Anything else shows as "custom".
+PROTECTION_LEVELS: dict[str, dict[str, Any]] = {
+    "none": {
+        "extension_enforcement": False,
+        "block_file_urls": False,
+        "block_tamper_tools": False,
+        "web_apps": "allow",
+        "family_dns": False,
+        "safe_search": False,
+    },
+    "basic": {
+        "extension_enforcement": True,
+        "block_file_urls": False,
+        "block_tamper_tools": False,
+        "web_apps": "allow",
+        "family_dns": False,
+        "safe_search": False,
+    },
+    "standard": {
+        "extension_enforcement": True,
+        "block_file_urls": True,
+        "block_tamper_tools": True,
+        "web_apps": "warn",
+        "family_dns": False,
+        "safe_search": False,
+    },
+    "maximum": {
+        "extension_enforcement": True,
+        "block_file_urls": True,
+        "block_tamper_tools": True,
+        "web_apps": "close",
+        "family_dns": True,
+        "safe_search": True,
+    },
+}
+
+
+def protection_level(settings: dict[str, Any]) -> str:
+    """The level these settings match, or "custom"."""
+    for name, group in PROTECTION_LEVELS.items():
+        if all(settings.get(k, "allow" if k == "web_apps" else False) == v for k, v in group.items()):
+            return name
+    return "custom"
+
+
+def with_protection_level(settings: dict[str, Any], level: str) -> dict[str, Any]:
+    out = dict(settings)
+    out.update(PROTECTION_LEVELS[level])
+    return out
+
+
+def parse_name_list(text: str) -> list[str]:
+    """Comma or space separated names, lower-cased, without duplicates."""
+    seen: list[str] = []
+    for part in text.replace(",", " ").split():
+        p = part.strip().lower()
+        if p and p not in seen:
+            seen.append(p)
+    return seen

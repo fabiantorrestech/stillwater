@@ -494,6 +494,30 @@ pub struct Settings {
     /// Count tabs in private windows in the statistics.
     #[serde(default)]
     pub stats_private: bool,
+    /// While any lock is closed, close tools that could undo blocks
+    /// (date & time settings, Timeshift, System Monitor).
+    #[serde(default)]
+    pub block_tamper_tools: bool,
+    /// Apps with a built-in web engine that are not a supported browser.
+    #[serde(default)]
+    pub web_apps: WebApps,
+    /// Executable names of such apps that are fine (Steam, mail…).
+    #[serde(default)]
+    pub web_app_exceptions: BTreeSet<String>,
+    /// Supported browsers you may use (empty = all of them). Others are
+    /// closed while extension enforcement is on.
+    #[serde(default)]
+    pub allowed_browsers: BTreeSet<String>,
+}
+
+/// What to do about apps that can browse the web without Stillwater.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebApps {
+    #[default]
+    Allow,
+    Warn,
+    Close,
 }
 
 fn default_stats_days() -> u32 {
@@ -643,6 +667,10 @@ impl Default for Settings {
             pause_delay_secs: 0,
             stats_keep_days: default_stats_days(),
             stats_private: false,
+            block_tamper_tools: false,
+            web_apps: WebApps::Allow,
+            web_app_exceptions: BTreeSet::new(),
+            allowed_browsers: BTreeSet::new(),
         }
     }
 }

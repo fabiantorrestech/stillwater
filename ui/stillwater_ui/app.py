@@ -618,12 +618,27 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(sp)
 
         box.add(section("Protection"))
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Level:"))
+        self.s_level = Gtk.ComboBoxText()
+        for k, t in (
+            ("none", "None"),
+            ("basic", "Basic: browsers need the extension"),
+            ("standard", "Standard: + local files, tamper tools, warn about web apps"),
+            ("maximum", "Maximum: + family DNS, SafeSearch, close web apps"),
+            ("custom", "Custom"),
+        ):
+            self.s_level.append(k, t)
+        self.s_level.connect("changed", self._level_changed)
+        row.add(self.s_level)
+        box.add(row)
         for key, text in (
             ("extension_enforcement", "Close browsers without the Stillwater extension"),
             ("safe_search", "Force SafeSearch and YouTube Restricted Mode"),
             ("family_dns", "Family-safe DNS (Cloudflare for Families) and block other DNS servers"),
             ("block_file_urls", "Block opening local files in the browser while blocking"),
             ("friend_is_master", "The friend password opens every lock"),
+            ("block_tamper_tools", "While a lock is closed, close tools that could undo blocks (Date & Time, Users, Timeshift, System Monitor)"),
         ):
             sw = Gtk.CheckButton(label=text)
             sw.connect("toggled", self._setting_toggled, key)
@@ -637,6 +652,30 @@ class MainWindow(Gtk.ApplicationWindow):
         pw.connect("changed", self._setting_changed, "private_windows")
         self.s_widgets["private_windows"] = pw
         row.add(pw)
+        box.add(row)
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Other apps that can browse the web:"))
+        wa = Gtk.ComboBoxText()
+        wa.append("allow", "Leave them alone")
+        wa.append("warn", "Warn me")
+        wa.append("close", "Close them")
+        wa.connect("changed", self._setting_changed, "web_apps")
+        self.s_widgets["web_apps"] = wa
+        row.add(wa)
+        box.add(row)
+        self.s_web_exc = Gtk.Entry(placeholder_text="steam, thunderbird …", hexpand=True)
+        self.s_web_exc.connect("activate", lambda w: self._apply_setting("web_app_exceptions", model.parse_name_list(w.get_text())))
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Fine to keep (program names, Enter to save):"))
+        row.add(self.s_web_exc)
+        box.add(row)
+        self.s_web_seen = dim("")
+        box.add(self.s_web_seen)
+        self.s_browsers = Gtk.Entry(placeholder_text="all supported browsers", hexpand=True)
+        self.s_browsers.connect("activate", lambda w: self._apply_setting("allowed_browsers", model.parse_name_list(w.get_text())))
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Browsers you may use (e.g. brave firefox; Enter to save):"))
+        row.add(self.s_browsers)
         box.add(row)
         row = Gtk.Box(spacing=8)
         row.add(Gtk.Label(label="Warn before a scheduled block starts:"))
@@ -828,6 +867,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self._show_banner(model.ERROR_HINTS.get(e.code, e.message))
             return True
         self._show_banner(None)
+        seen = st.get("web_apps", [])
+        self.s_web_seen.set_text(("Running now with their own web engine: " + ", ".join(seen)) if seen else "")
         before = model.CLOCK_24H
         self._update_settings(st, force)
         force = force or model.CLOCK_24H != before
@@ -919,7 +960,7 @@ class MainWindow(Gtk.ApplicationWindow):
             if isinstance(w, Gtk.CheckButton):
                 w.set_active(bool(s.get(k)))
             elif isinstance(w, Gtk.ComboBoxText):
-                w.set_active_id(s.get(k, "disabled"))
+                w.set_active_id(s.get(k, "allow" if k == "web_apps" else "disabled"))
             elif isinstance(w, Gtk.SpinButton):
                 if k == "pause_delay_secs":
                     w.set_value(int(s.get(k, 0)) // 60)
@@ -929,6 +970,11 @@ class MainWindow(Gtk.ApplicationWindow):
                     w.set_value(int(s.get(k, 90)))
                 else:
                     w.set_value(s.get(k, 40 if k == "min_intent_chars" else 5))
+        self.s_level.set_active_id(model.protection_level(s))
+        if not self.s_web_exc.has_focus():
+            self.s_web_exc.set_text(" ".join(s.get("web_app_exceptions", [])))
+        if not self.s_browsers.has_focus():
+            self.s_browsers.set_text(" ".join(s.get("allowed_browsers", [])))
         for pid, cb in self.pack_checks.items():
             cb.set_active(pid in s.get("packs", []))
         f = s.get("image_filter", {})
@@ -981,6 +1027,17 @@ class MainWindow(Gtk.ApplicationWindow):
         packs = set(self._settings_cache.get("packs", []))
         (packs.add if w.get_active() else packs.discard)(pack_id)
         self._apply_setting("packs", sorted(packs))
+
+    def _level_changed(self, w: Gtk.ComboBoxText) -> None:
+        level = w.get_active_id()
+        if self._updating_settings or self._settings_cache is None or level in (None, "custom"):
+            return
+        s = model.with_protection_level(self._settings_cache, level)
+        if s == self._settings_cache:
+            return
+        dialogs.with_unlock(self, self.client, PROTECTION, lambda: self.client.update_settings(s))
+        self._settings_cache = None
+        self.refresh(True)
 
     def _setting_toggled(self, w: Gtk.CheckButton, key: str) -> None:
         self._apply_setting(key, w.get_active())

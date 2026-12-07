@@ -128,6 +128,12 @@ pub struct Daemon {
     pub boot_id: Option<String>,
     /// The day old statistics were last cleaned up.
     stats_pruned: Option<jiff::civil::Date>,
+    /// Web-engine check per pid: (app name, engine) or none.
+    web_engines: std::collections::HashMap<i32, Option<(String, &'static str)>>,
+    /// Apps already warned about (web engines, browsers, tamper tools).
+    protect_warned: BTreeSet<String>,
+    /// Apps with a web engine seen lately, for the UI.
+    web_apps_seen: BTreeSet<String>,
     /// Apps paused behind a gentle prompt, by item.
     held: BTreeMap<ItemId, HeldApps>,
 }
@@ -260,6 +266,9 @@ impl Daemon {
             preset_dirs: Vec::new(),
             presets_rev: 0,
             stats_pruned: None,
+            web_engines: std::collections::HashMap::new(),
+            protect_warned: BTreeSet::new(),
+            web_apps_seen: BTreeSet::new(),
             boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .ok()
                 .map(|s| s.trim().to_owned()),
@@ -753,6 +762,7 @@ impl Daemon {
                 .iter()
                 .map(|i| self.view(i, &eval, now))
                 .collect(),
+            web_apps: self.web_apps_seen.iter().cloned().collect(),
             app_prompts: self
                 .held
                 .iter()
@@ -1426,6 +1436,7 @@ impl Daemon {
         self.sync_hosts(&eval);
 
         // Apps.
+        self.protect(now);
         self.enforce_processes(&eval, now);
         self.settle_held(&eval, now);
 
@@ -1512,6 +1523,120 @@ impl Daemon {
             warn!(error = %e, "could not save runtime state");
         }
         self.last_runtime_save = Some(now);
+    }
+
+    /// Any lock (an item's or the settings lock) is closed right now.
+    fn anything_locked(&self, now: Timestamp) -> bool {
+        self.state
+            .settings
+            .protection_lock
+            .as_ref()
+            .is_some_and(|l| !l.is_open(now))
+            || self
+                .state
+                .items
+                .iter()
+                .any(|i| i.enabled && i.is_locked(now, &self.tz))
+    }
+
+    fn warn_once(&mut self, key: String, title: &str, body: &str) {
+        if self.protect_warned.insert(key) {
+            self.backends.notifier.notify(title, body, false);
+        }
+    }
+
+    /// Tamper tools, apps with their own web engine, browsers not allowed.
+    fn protect(&mut self, now: Timestamp) {
+        let s = self.state.settings.clone();
+        let tamper = s.block_tamper_tools && self.anything_locked(now);
+        let browsers = s.extension_enforcement && !s.allowed_browsers.is_empty();
+        let engines =
+            s.web_apps != stillwater_core::item::WebApps::Allow && self.sysconf_ticks % 30 == 7;
+        if !tamper && !browsers && !engines {
+            return;
+        }
+        let procs: Vec<ProcInfo> = self
+            .backends
+            .procs
+            .list()
+            .into_iter()
+            .filter(|p| self.may_kill(p) && !self.terminating.contains_key(&p.pid))
+            .collect();
+        if engines {
+            let live: std::collections::HashSet<i32> = procs.iter().map(|p| p.pid).collect();
+            self.web_engines.retain(|pid, _| live.contains(pid));
+            self.web_apps_seen.clear();
+        }
+        for p in &procs {
+            let args = self.backends.procs.cmdline(p.pid).unwrap_or_default();
+            if tamper && let Some(what) = crate::protect::tamper_tool(p, &args) {
+                info!(pid = p.pid, comm = %p.comm, what, "closing a tool that could undo blocks");
+                self.warn_once(
+                    format!("tamper:{what}"),
+                    &format!("{what} closed"),
+                    "Tools that could undo blocks stay closed while a lock is closed.",
+                );
+                self.terminate(p.pid, now);
+                continue;
+            }
+            let browser = crate::browsers::identify(p);
+            if browsers
+                && let Some(b) = browser
+                && !s.allowed_browsers.contains(b)
+            {
+                info!(
+                    pid = p.pid,
+                    browser = b,
+                    "closing a browser that is not allowed"
+                );
+                let name = crate::guard::title(b);
+                self.warn_once(
+                    format!("browser:{b}"),
+                    &format!("{name} is not allowed"),
+                    "Only the browsers chosen in Stillwater's settings may run.",
+                );
+                self.terminate(p.pid, now);
+                continue;
+            }
+            if engines
+                && browser.is_none()
+                && !crate::protect::engine_safe(p)
+                && !args.iter().any(|a| a.starts_with("--type="))
+            {
+                let found = if let Some(v) = self.web_engines.get(&p.pid) {
+                    v.clone()
+                } else {
+                    let v = self
+                        .backends
+                        .procs
+                        .libraries(p.pid)
+                        .and_then(|l| crate::protect::web_engine(&l))
+                        .map(|e| (crate::protect::app_name(p), e));
+                    self.web_engines.insert(p.pid, v.clone());
+                    v
+                };
+                let Some((app, engine)) = found else {
+                    continue;
+                };
+                if s.web_app_exceptions.contains(&app) || s.web_app_exceptions.contains(&p.comm) {
+                    continue;
+                }
+                self.web_apps_seen.insert(app.clone());
+                let close = s.web_apps == stillwater_core::item::WebApps::Close;
+                self.warn_once(
+                    format!("engine:{app}"),
+                    &format!("{app} can browse the web without Stillwater"),
+                    &format!(
+                        "It has its own web engine ({engine}).{} Add it to the exceptions in Settings → Protection if it is fine.",
+                        if close { " It was closed." } else { "" }
+                    ),
+                );
+                if close {
+                    info!(pid = p.pid, %app, engine, "closing an app with its own web engine");
+                    self.terminate(p.pid, now);
+                }
+            }
+        }
     }
 
     fn may_kill(&self, p: &ProcInfo) -> bool {
@@ -2448,6 +2573,41 @@ mod tests {
             r.ok(R::RequestUnlock { target: t }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
+    }
+
+    #[test]
+    fn tamper_tools_close_while_locked() {
+        let mut r = Rig::new();
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.push(ProcInfo {
+                pid: 700,
+                uid: 1000,
+                comm: "gnome-system-mo".into(),
+                exe: Some("/usr/bin/gnome-system-monitor".into()),
+                argv0: None,
+                flatpak_id: None,
+            });
+        }
+        let Reply::Settings { mut settings } = r.ok(R::GetSettings) else {
+            unreachable!()
+        };
+        settings.block_tamper_tools = true;
+        r.ok(R::UpdateSettings { settings });
+        r.advance(1);
+        let sigs = |r: &Rig| {
+            r.procs
+                .0
+                .lock()
+                .map(|p| p.signals.clone())
+                .unwrap_or_default()
+        };
+        assert!(sigs(&r).is_empty(), "nothing is locked yet");
+        let mut i = item("locked", &["x.com"]);
+        i.lock =
+            Some(Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}")));
+        r.create(i);
+        r.advance(1);
+        assert_eq!(sigs(&r), vec![(700, Signal::SIGTERM)]);
     }
 
     #[test]

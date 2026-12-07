@@ -266,6 +266,17 @@ pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
             new.pause_limit_per_day,
         ))
         .join(more(old.pause_delay_secs, new.pause_delay_secs))
+        .join(flag(old.block_tamper_tools, new.block_tamper_tools))
+        .join(match new.web_apps.cmp(&old.web_apps) {
+            std::cmp::Ordering::Equal => Change::Neutral,
+            std::cmp::Ordering::Greater => Change::Tighten,
+            std::cmp::Ordering::Less => Change::Loosen,
+        })
+        .join(shrink_set(&old.web_app_exceptions, &new.web_app_exceptions))
+        .join(allowlist_change(
+            &old.allowed_browsers,
+            &new.allowed_browsers,
+        ))
         .join(if new.min_intent_chars >= old.min_intent_chars {
             if new.min_intent_chars == old.min_intent_chars {
                 Change::Neutral
@@ -310,6 +321,27 @@ fn stricter_limit(old: u32, new: u32) -> Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protection_settings() {
+        use crate::item::WebApps;
+        let a = Settings::default();
+        let mut b = a.clone();
+        b.block_tamper_tools = true;
+        b.web_apps = WebApps::Warn;
+        assert_eq!(classify_settings_update(&a, &b), Change::Tighten);
+        assert_eq!(classify_settings_update(&b, &a), Change::Loosen);
+        let mut c = b.clone();
+        c.web_app_exceptions.insert("steam".into());
+        assert_eq!(classify_settings_update(&b, &c), Change::Loosen);
+        let mut d = b.clone();
+        d.allowed_browsers.insert("brave".into());
+        assert_eq!(classify_settings_update(&b, &d), Change::Tighten);
+        let mut e = d.clone();
+        e.allowed_browsers.insert("firefox".into());
+        assert_eq!(classify_settings_update(&d, &e), Change::Loosen);
+        assert_eq!(classify_settings_update(&d, &b), Change::Loosen);
+    }
 
     #[test]
     fn youtube_allowlist() {

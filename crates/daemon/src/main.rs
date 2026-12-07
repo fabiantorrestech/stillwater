@@ -5,6 +5,7 @@ mod daemon;
 mod guard;
 mod lists;
 mod nuclear;
+mod protect;
 mod secrets;
 mod server;
 mod session;

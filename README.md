@@ -18,6 +18,10 @@ The enforcement runs as a root service. While a block is locked, the account you
 - **YouTube:** block channels (`yt:@name`), or allow only some (`yt+:@name`: any other channel's videos are blocked). Packs hide recommendations, Shorts, comments and live chat, or the sidebars.
 - **Reddit:** packs hide the home feed, or NSFW posts and 18+ subreddits.
 - **Image blur per block:** set the AI image filter to work "only while a block with Blur images is in force", and tick Blur images on, say, your adult block (`--blur`).
+- **Protection levels** (Settings → Protection): None, Basic, Standard, Maximum set a group of protections at once. Extra options:
+  - *Tamper tools:* while any lock is closed, Date & Time and Users settings, Timeshift and System Monitor are closed (`block_tamper_tools`).
+  - *Other apps that can browse the web:* apps with their own web engine (Qt WebEngine, CEF, WebKitGTK, Gecko) that aren't a supported browser can be left alone, warned about or closed, with a list of exceptions (`web_apps`, `web_app_exceptions`).
+  - *Browser allowlist:* only the browsers you name may run (`allowed_browsers`, e.g. `stillwaterctl settings set allowed_browsers '["brave"]'`).
 - **Apps:**
 
   | Matched by | What happens |
