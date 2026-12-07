@@ -89,6 +89,20 @@ def combine_targets(parts: list[Targets]) -> Targets:
     return out
 
 
+def session_name(names: list[str], limit: int = 120) -> str:
+    """A focus session's name from what it stacks, kept short:
+    "Social media + Gaming + 3 more"."""
+    if not names:
+        return "Focus session"
+    out = names[0][:limit]
+    for n, name in enumerate(names[1:], 1):
+        more = f" + {len(names) - n} more"
+        if len(out) + 3 + len(name) + (len(more) if n < len(names) - 1 else 0) > limit:
+            return out + more
+        out += f" + {name}"
+    return out
+
+
 def stackable_rules(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Your own rules whose sites and apps a focus session can borrow:
     blockers you made, not Monk mode, Writer or one-off sessions."""
@@ -681,8 +695,6 @@ def check_allowance(a: dict[str, Any]) -> None:
             raise ValueError("an allowance needs at least 1 minute")
         if a["minutes"] > PERIOD_MINUTES[period]:
             raise ValueError(f"an allowance can't be more than {PERIOD_WORDS[period]}")
-        if a["minutes"] == PERIOD_MINUTES[period] and period == "day":
-            raise ValueError("24 hours a day is the whole day, so it would never block. Choose “Allowed” instead")
     elif t == "rolling":
         if not 1 <= a["minutes"] <= a["hours"] * 60:
             raise ValueError(f"an allowance can't be more than the {a['hours']} hours it is counted over")

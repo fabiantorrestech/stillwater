@@ -133,6 +133,11 @@ pub struct NetData {
 pub struct NetStore {
     dir: PathBuf,
     pub data: NetData,
+    /// The file is there but couldn't be read for a reason that may pass
+    /// (an I/O error, the key missing). It is left alone and never
+    /// overwritten; rules that depend on networks are in force
+    /// everywhere meanwhile.
+    pub unavailable: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -180,14 +185,20 @@ impl NetStore {
         let mut s = Self {
             dir: dir.to_owned(),
             data: NetData::default(),
+            unavailable: false,
         };
         match s.read() {
             Ok(Some(d)) => s.data = d,
             Ok(None) => {}
-            Err(e) => {
+            // Damaged or undecryptable: it will never read, so move it aside.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 warn!(error = %e, "saved networks unreadable; moved aside, starting without them");
                 let path = s.dir.join(FILE);
                 let _ = std::fs::rename(&path, s.dir.join(format!("{FILE}.unreadable")));
+            }
+            Err(e) => {
+                warn!(error = %e, "saved networks can't be read right now; rules that use them apply everywhere");
+                s.unavailable = true;
             }
         }
         s
@@ -206,7 +217,15 @@ impl NetStore {
         if rest.len() < 24 {
             return Err(bad("truncated"));
         }
-        let key = self.key(false)?;
+        // Without its key the file can never be read again: damaged, not
+        // a passing problem.
+        let key = self.key(false).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                bad("its key is gone")
+            } else {
+                e
+            }
+        })?;
         let plain = open(&key, STORE_AAD, &rest[..24], &rest[24..])
             .ok_or_else(|| bad("cannot decrypt (wrong key or damaged file)"))?;
         serde_json::from_slice(&plain)
@@ -234,6 +253,11 @@ impl NetStore {
     }
 
     pub fn save(&self) -> io::Result<()> {
+        if self.unavailable {
+            return Err(io::Error::other(
+                "the saved networks can't be read right now, so they can't be changed",
+            ));
+        }
         let key = self.key(true)?;
         let plain = serde_json::to_vec(&self.data).map_err(io::Error::other)?;
         let (nonce, ct) = seal(&key, STORE_AAD, &plain)?;
@@ -308,8 +332,9 @@ pub fn open_with_password(s: &SealedNetworks, password: &str) -> Result<Vec<u8>,
     if s.kdf != "argon2id" || s.cipher != "xchacha20poly1305" {
         return Err(bad("unknown encryption in this backup"));
     }
-    // Refuse costs that would tie the daemon up (a crafted backup).
-    if s.m_cost > 1024 * 1024 || s.t_cost > 16 || s.p_cost > 16 {
+    // Only the settings `seal_with_password` writes: anything costlier
+    // would tie the daemon up (a crafted backup).
+    if s.m_cost != BACKUP_M_COST || s.t_cost != BACKUP_T_COST || s.p_cost != BACKUP_P_COST {
         return Err(bad("this backup's key settings are out of range"));
     }
     let salt = unhex(&s.salt).ok_or_else(|| bad("damaged backup (salt)"))?;
@@ -372,12 +397,34 @@ mod tests {
             open_with_password(&sealed, "wrong horse"),
             Err(OpenError::Wrong)
         );
-        let mut costly = sealed;
+        let mut costly = sealed.clone();
         costly.m_cost = u32::MAX;
         assert!(matches!(
             open_with_password(&costly, "correct horse"),
             Err(OpenError::Bad(_))
         ));
+        // Only exactly what export writes: a few more passes would already
+        // hold the daemon for seconds per try.
+        let mut slower = sealed;
+        slower.t_cost = BACKUP_T_COST + 1;
+        assert!(matches!(
+            open_with_password(&slower, "correct horse"),
+            Err(OpenError::Bad(_))
+        ));
+    }
+
+    #[test]
+    fn a_passing_read_error_keeps_the_file_and_refuses_changes() -> io::Result<()> {
+        let d = tempfile::tempdir()?;
+        // A directory where the file should be: reading fails, but not
+        // because the file is damaged.
+        std::fs::create_dir(d.path().join(FILE))?;
+        let s = NetStore::load(d.path());
+        assert!(s.unavailable);
+        assert!(d.path().join(FILE).exists());
+        assert!(!d.path().join(format!("{FILE}.unreadable")).exists());
+        assert!(s.save().is_err());
+        Ok(())
     }
 
     #[test]

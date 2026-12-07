@@ -314,10 +314,12 @@ def session_alive(client: Any, item_id: int) -> bool | None:
         if (v.get("status") or {}).get("type") in ("finished", "disabled"):
             return False
         ends = item.get("ends_at")
-        if ends:
+        if ends and st.get("now"):
             from .model import parse_time
 
-            if parse_time(ends) <= datetime.now().astimezone():
+            # Stillwater's own (trusted) clock: changing the computer's
+            # clock must not end a session early.
+            if parse_time(ends) <= parse_time(st["now"]):
                 return False
         return True
     return False

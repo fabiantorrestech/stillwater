@@ -175,9 +175,9 @@ def _comm(pid: int) -> str:
         return ""
 
 
-def held_windows(app: str | None = None) -> list[Any]:
+def held_windows(app: str | None = None, pids: list[int] | None = None) -> list[Any]:
     """Windows of apps Stillwater is holding behind a gentle prompt (only
-    those of `app`, a process name, if given)."""
+    those of `pids`, or of `app`, a process name, if given)."""
     try:
         gi.require_version("Wnck", "3.0")
         from gi.repository import Wnck
@@ -190,16 +190,19 @@ def held_windows(app: str | None = None) -> list[Any]:
     out = []
     for w in screen.get_windows():
         pid = w.get_pid()
-        if pid > 0 and _stopped(pid) and (app is None or _comm(pid) == app[:15]):
+        if pids:
+            if pid in pids:
+                out.append(w)
+        elif pid > 0 and _stopped(pid) and (app is None or _comm(pid) == app[:15]):
             out.append(w)
     return out
 
 
-def app_window_area(app: str) -> tuple[int, int, int, int] | None:
+def app_window_area(app: str, pids: list[int] | None = None) -> tuple[int, int, int, int] | None:
     """(x, y, width, height) of the largest visible window of a held app,
     or None if it has no window yet (it was paused as it started)."""
     best = None
-    for w in held_windows(app):
+    for w in held_windows(app, pids):
         if w.is_minimized():
             continue
         x, y, width, height = w.get_geometry()
@@ -219,7 +222,7 @@ def center_on(d: Gtk.Window, area: tuple[int, int, int, int] | None) -> None:
     d.move(x + max(0, (w - dw) // 2), y + max(0, (h - dh) // 2))
 
 
-def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any], app: str | None = None) -> bool:
+def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any], app: str | None = None, pids: list[int] | None = None) -> bool:
     """Let yourself in through a block's gentle prompt. With `app`, the
     question is about an app Stillwater is holding paused. True if a
     session started."""
@@ -310,7 +313,7 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
     if proc:
         # Front and centre over the app it is about (which stays in view,
         # paused, behind it); the middle of the screen if it has no window.
-        center_on(d, app_window_area(proc))
+        center_on(d, app_window_area(proc, pids))
     d.present()
     started = False
     while (answer := d.run()) == Gtk.ResponseType.OK:
@@ -715,7 +718,20 @@ def save_network(parent: Gtk.Window | None, client: Client) -> dict[str, Any] | 
     box.add(sw)
     name = Gtk.Entry(placeholder_text="A name, e.g. Home or Library", activates_default=True)
     box.add(name)
-    lb.connect("row-selected", lambda _l, r: r and not name.get_text() and name.set_text(r.cand["name"]))  # type: ignore[attr-defined]
+    auto = [""]  # the name filled in for the selected row, until you type your own
+
+    def picked(_l: Gtk.ListBox, r: Gtk.ListBoxRow | None) -> None:
+        if r is None:
+            return
+        c = r.cand  # type: ignore[attr-defined]
+        if name.get_text() == auto[0]:
+            auto[0] = "" if c.get("partly_saved_as") else c["name"]
+            name.set_text(auto[0])
+        name.set_placeholder_text(
+            "Adds this access point to the network you saved; its name stays" if c.get("partly_saved_as") else "A name, e.g. Home or Library"
+        )
+
+    lb.connect("row-selected", picked)
     lb.select_row(lb.get_row_at_index(0))
     d.show_all()
     out = None
@@ -725,7 +741,12 @@ def save_network(parent: Gtk.Window | None, client: Client) -> dict[str, Any] | 
             continue
         c = r.cand  # type: ignore[attr-defined]
         try:
-            out = client.save_network(c["key"], name.get_text().strip() or c["name"], add_to=c.get("partly_saved_as"))
+            if c.get("partly_saved_as"):
+                # Another access point of a network already saved: add it
+                # there, keeping that network's name.
+                out = client.save_network(c["key"], "", add_to=c["partly_saved_as"])
+            else:
+                out = client.save_network(c["key"], name.get_text().strip() or c["name"])
             break
         except DaemonError as e:
             error(d, e)
@@ -838,7 +859,16 @@ class TimePicker(Gtk.ComboBoxText):
         entry = self.get_child()
         entry.set_width_chars(8)
         entry.connect("changed", lambda _e: self._check())
+        # Show how a typed time was understood ("5" becomes "5:00 AM").
+        entry.connect("focus-out-event", lambda _e, _ev: self._tidy())
+        entry.connect("activate", lambda _e: self._tidy())
         self.set_minutes(minutes)
+
+    def _tidy(self) -> bool:
+        m = model.parse_time_text(self.get_child().get_text())
+        if m is not None:
+            self.get_child().set_text(model.fmt_hm(m))
+        return False
 
     def _check(self) -> None:
         ok = model.parse_time_text(self.get_child().get_text()) is not None

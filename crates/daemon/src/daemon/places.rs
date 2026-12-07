@@ -283,6 +283,9 @@ impl Daemon {
     /// lost or unreadable networks file) are dropped; an item left with
     /// none needs networks again and is in force everywhere.
     pub(super) fn reconcile_places(&mut self) {
+        if self.places.store.unavailable {
+            return; // keep every rule's networks until the file can be read
+        }
         let ids = self.places.store.ids();
         let mut changed = false;
         for item in &mut self.state.items {
@@ -515,7 +518,13 @@ impl Daemon {
             // NetworkManager refuses scans in quick succession; not fatal.
             info!(error = %e, "Wi-Fi rescan not started");
         }
-        let (links, aps) = self.look(now);
+        // Asking NetworkManager can take seconds while everything else
+        // waits: only when choosing a network to save (rescan).
+        let (links, aps) = if rescan {
+            self.look(now)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let (current, nearby) = candidates(&self.places.store.data.networks, &links, &aps);
         let mut status = self.network_status();
         status.checked = true;
@@ -545,6 +554,11 @@ impl Daemon {
         add_to: Option<&NetworkId>,
         now: Timestamp,
     ) -> Res {
+        if self.places.store.unavailable {
+            return Err(internal(
+                "the saved networks can't be read right now, so they can't be changed",
+            ));
+        }
         let label = label.trim();
         if add_to.is_none() || !label.is_empty() {
             validate_label(label).map_err(bad)?;
@@ -678,6 +692,11 @@ impl Daemon {
     }
 
     pub(super) fn rename_network(&mut self, id: &NetworkId, label: &str) -> Res {
+        if self.places.store.unavailable {
+            return Err(internal(
+                "the saved networks can't be read right now, so they can't be changed",
+            ));
+        }
         let label = label.trim();
         validate_label(label).map_err(bad)?;
         let n = self
@@ -691,6 +710,11 @@ impl Daemon {
     }
 
     pub(super) fn forget_network(&mut self, id: &NetworkId, now: Timestamp) -> Res {
+        if self.places.store.unavailable {
+            return Err(internal(
+                "the saved networks can't be read right now, so they can't be changed",
+            ));
+        }
         if self.places.store.get(id).is_none() {
             return Err((ErrorCode::NotFound, format!("no saved network {id}")));
         }
@@ -700,7 +724,7 @@ impl Daemon {
                 && i.is_locked(now, &self.tz)
             {
                 return Err(locked(&format!(
-                    "item {} ({}), which uses this network,",
+                    "rule {} ({}), which uses this network,",
                     i.id, i.name
                 )));
             }
@@ -1114,7 +1138,7 @@ mod tests {
             }),
             ErrorCode::BadRequest
         );
-        let Reply::Networks(v) = r.ok(R::ListNetworks { rescan: false }) else {
+        let Reply::Networks(v) = r.ok(R::ListNetworks { rescan: true }) else {
             unreachable!()
         };
         assert_eq!(v.saved.len(), 1);

@@ -150,7 +150,7 @@ An item not in force because of where the computer is has the status `{"type":"e
 
 **Renaming:** `{"op":"rename_network","id":"net-ba45f97d26849cfe","label":"Flat"}` → `{"reply":"done"}`.
 
-**Forgetting:** `{"op":"forget_network","id":"net-ba45f97d26849cfe"}` → `{"reply":"done"}`. The network is removed from every item; an item left without networks gets `needs_networks` (in force everywhere). Refused with `locked` if a locked item lists it under `only` (removing it would loosen that item); `not_found` for an unknown id.
+**Forgetting:** `{"op":"forget_network","id":"net-ba45f97d26849cfe"}` → `{"reply":"done"}`. The network is removed from every item; an item left without networks gets `needs_networks` (in force everywhere). Refused with `locked` if a locked item lists it under `only` together with other networks (it would then be in force in fewer places); if it was that item's only network, the item becomes in force everywhere, which is allowed. `not_found` for an unknown id. While the saved networks can't be read (an I/O error; items that use networks are then in force everywhere), saving, renaming and forgetting are refused.
 
 ### Backups
 

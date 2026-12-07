@@ -1645,7 +1645,7 @@ class MainWindow(Gtk.ApplicationWindow):
         parts.append(extra)
         if not names:
             names = (extra.web + extra.apps)[:3]
-        return (" + ".join(names) or "Focus session"), model.combine_targets(parts), bool(monk)
+        return model.session_name(names), model.combine_targets(parts), bool(monk)
 
     def start_session(self, kind: str) -> None:
         name, targets, focus = self._session_targets()
@@ -1706,7 +1706,12 @@ def writer_running() -> bool:
 
 class StillwaterApp(Gtk.Application):
     def __init__(self) -> None:
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        flags = Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+        if os.environ.get("STILLWATER_SOCKET"):
+            # A practice copy (scripts/sandbox.sh): never hand over to the
+            # real Stillwater already running in this session.
+            flags |= Gio.ApplicationFlags.NON_UNIQUE
+        super().__init__(application_id=APP_ID, flags=flags)
         self.client = Client()
         self.window: MainWindow | None = None
         self.tray = None
@@ -1801,7 +1806,7 @@ class StillwaterApp(Gtk.Application):
                 continue
             self.asking.add(p["item"])
             try:
-                if not dialogs.gentle_prompt(None, self.client, view, app=p["app"]):
+                if not dialogs.gentle_prompt(None, self.client, view, app=p["app"], pids=p.get("pids")):
                     try:
                         self.client.call({"op": "dismiss_app_prompt", "id": p["item"]})
                     except DaemonError:

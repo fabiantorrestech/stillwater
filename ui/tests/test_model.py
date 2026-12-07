@@ -305,8 +305,7 @@ def test_impossible_allowances_are_refused():
         model.check_allowance({"type": "daily", "minutes": 30 * 60, "period": "day"})
     with pytest.raises(ValueError, match="168 hours a week"):
         model.check_allowance({"type": "daily", "minutes": 200 * 60, "period": "week"})
-    with pytest.raises(ValueError, match="Allowed"):
-        model.check_allowance({"type": "daily", "minutes": 1440, "period": "day"})
+    model.check_allowance({"type": "daily", "minutes": 1440, "period": "day"})  # odd but valid; old rules have it
     model.check_allowance({"type": "daily", "minutes": 100 * 60, "period": "week"})
     model.check_allowance({"type": "daily", "minutes": 744 * 60, "period": "month"})
     with pytest.raises(ValueError):
@@ -349,7 +348,7 @@ def test_writer_session_ends_when_its_block_finishes():
             self.items = items
 
         def status(self):
-            return {"items": self.items}
+            return {"items": self.items, "now": model.iso(datetime.now(timezone.utc))}
 
     future = model.iso(datetime.now(timezone.utc) + timedelta(minutes=5))
     past = model.iso(datetime.now(timezone.utc) - timedelta(minutes=5))
@@ -381,3 +380,11 @@ def test_focus_session_stacks_lists_and_rules():
     assert [r["id"] for r in model.stackable_rules(views)] == [1]
 def test_unlimited_status():
     assert model.status_text({"type": "unlimited"}, datetime.now(timezone.utc)) == "Allowed — no time limit"
+
+
+def test_session_names_stay_short():
+    assert model.session_name([]) == "Focus session"
+    assert model.session_name(["Social media", "Gaming"]) == "Social media + Gaming"
+    long = model.session_name(["a" * 100, "b" * 60, "c" * 60])
+    assert long == "a" * 100 + " + 2 more"
+    assert len(model.session_name(["x" * 200] * 5)) <= 200

@@ -445,6 +445,9 @@ pub struct AppPromptView {
     /// The app's name, for the question.
     pub app: String,
     pub since: Timestamp,
+    /// The paused processes (so the question can sit over their window).
+    #[serde(default)]
+    pub pids: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

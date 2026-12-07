@@ -291,6 +291,10 @@ struct HeldPid {
     start: Option<u64>,
     /// Times it was found running again and paused once more.
     restopped: u32,
+    /// Seen stopped at least once. A stop takes effect asynchronously, so
+    /// until then "running" means the pause hasn't landed yet, not that
+    /// someone continued it.
+    seen_stopped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,6 +419,22 @@ impl Daemon {
     }
 
     fn evaluation(&self, now: Timestamp) -> Evaluation {
+        if self.places.store.unavailable {
+            // The saved networks can't be read right now: every rule that
+            // depends on a network is in force everywhere until they can.
+            let mut state = self.state.clone();
+            for i in &mut state.items {
+                if !i.places.is_anywhere() {
+                    i.places.needs_networks = true;
+                }
+            }
+            return stillwater_core::place::evaluate_here(
+                &state,
+                &self.runtime.usage,
+                &self.zoned(now),
+                &self.places.here,
+            );
+        }
         stillwater_core::place::evaluate_here(
             &self.state,
             &self.runtime.usage,
@@ -942,6 +962,7 @@ impl Daemon {
                     item: *id,
                     app: h.app.clone(),
                     since: h.since,
+                    pids: h.pids.keys().copied().collect(),
                 })
                 .collect(),
             hosts_entries: self.hosts_entries,
@@ -2283,6 +2304,7 @@ impl Daemon {
                         HeldPid {
                             start,
                             restopped: 0,
+                            seen_stopped: false,
                         },
                     );
                 }
@@ -2367,8 +2389,17 @@ impl Daemon {
                 continue;
             }
             for (pid, state) in states {
+                let seen = h.pids.get(&pid).is_some_and(|hp| hp.seen_stopped);
                 match state {
-                    HeldState::Stopped => {}
+                    HeldState::Stopped => {
+                        if let Some(hp) = h.pids.get_mut(&pid) {
+                            hp.seen_stopped = true;
+                        }
+                    }
+                    HeldState::Running if !seen => {
+                        // The first pause may not have landed yet.
+                        self.backends.procs.signal(pid, Signal::SIGSTOP);
+                    }
                     HeldState::Gone => {
                         h.pids.remove(&pid);
                     }
