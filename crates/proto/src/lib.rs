@@ -319,6 +319,29 @@ pub struct ItemView {
     /// the next wait, and until when it holds the item back now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reentry: Option<stillwater_core::allowance::ReentryInfo>,
+    /// Use of this rule was counted within the last [`IN_USE_SECS`]
+    /// (a matching page or app is open and in use). Absent when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_use: bool,
+    /// While the rule's allowance applies now: when the current allowed
+    /// stretch ends (the earliest of the end of the `allowance_during`
+    /// times, the end of the schedule's current run, and `ends_at`).
+    /// Absent otherwise, or when that is more than 7 days away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ends: Option<Timestamp>,
+    /// Rules with a gentle prompt limited per day: passes left today
+    /// (also while a visit is open).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_left: Option<u32>,
+}
+
+/// A rule counts as in use for this long after its last counted use (the
+/// watcher reports use every 5 s).
+pub const IN_USE_SECS: i64 = 10;
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

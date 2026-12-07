@@ -449,8 +449,9 @@ impl Autostart {
 ///   time actually on the site counts), and once the allowance is used up
 ///   the item blocks.
 /// - With an `Unlimited` allowance every visit goes through the prompt and
-///   ends after `max_minutes`, with `per_day` and `cooldown_secs` honoured,
-///   but there is no budget to use up.
+///   ends after `max_minutes`, with `per_day` honoured, but there is no
+///   budget to use up. The wait between sessions is the item's re-entry
+///   wait.
 ///
 /// An item that blocks the whole time stays fully blocked: the stricter
 /// rule wins.
@@ -467,7 +468,10 @@ pub struct Prompt {
     /// Sessions allowed per day (0 = no limit).
     #[serde(default)]
     pub per_day: u32,
-    /// After a session ends, seconds before another may start.
+    /// After a session ends, seconds before another may start. Accepted
+    /// for compatibility only: the daemon folds it into the item's
+    /// re-entry wait ([`BlockItem::fold_prompt_cooldown`]), so a stored
+    /// item always has 0 here.
     #[serde(default)]
     pub cooldown_secs: u32,
 }
@@ -563,6 +567,35 @@ impl BlockItem {
         } else {
             &Allowance::None
         }
+    }
+
+    /// Move a gentle prompt's cooldown (the wait after the last session)
+    /// into the re-entry wait (the wait after each entry, which with a
+    /// prompt is each session), so there is one setting for the wait
+    /// between entries. Never looser: the new wait is the longer of the
+    /// two (`{cooldown, add 0, per day}` when there was none), and every
+    /// session end counts as an entry, the last one included. Without an
+    /// allowance the cooldown did nothing and is just cleared. A cooldown
+    /// longer than allowed is left for validation to refuse. Returns
+    /// whether anything changed.
+    pub fn fold_prompt_cooldown(&mut self) -> bool {
+        let Some(p) = self.prompt.as_mut() else {
+            return false;
+        };
+        let cooldown = p.cooldown_secs;
+        if cooldown == 0 || cooldown > MAX_PROMPT_WAIT_SECS {
+            return false;
+        }
+        p.cooldown_secs = 0;
+        if self.allowance != Allowance::None {
+            let r = self.reentry.get_or_insert(Reentry {
+                wait_secs: 0,
+                add_secs: 0,
+                reset: ReentryReset::Day,
+            });
+            r.wait_secs = r.wait_secs.max(cooldown);
+        }
+        true
     }
 
     /// Drop calendar dates before `keep_from` from the schedule and from
@@ -1087,6 +1120,16 @@ impl State {
         self.version = STATE_VERSION;
     }
 
+    /// [`BlockItem::fold_prompt_cooldown`] for every item. Returns whether
+    /// anything changed (worth saving).
+    pub fn fold_prompt_cooldowns(&mut self) -> bool {
+        let mut changed = false;
+        for i in &mut self.items {
+            changed |= i.fold_prompt_cooldown();
+        }
+        changed
+    }
+
     pub fn alloc_id(&mut self) -> ItemId {
         let id = ItemId(self.next_id);
         self.next_id += 1;
@@ -1295,6 +1338,56 @@ mod tests {
         let json = r#"{"id":1,"name":"a","allowance":{"type":"daily","minutes":1800}}"#;
         let old: Result<BlockItem, _> = serde_json::from_str(json);
         assert!(old.is_ok_and(|i| i.validate().is_err()));
+    }
+
+    #[test]
+    fn prompt_cooldown_folds_into_the_reentry_wait() {
+        let prompt = |cooldown_secs| Prompt {
+            wait_secs: 30,
+            ask_intent: true,
+            max_minutes: 15,
+            per_day: 3,
+            cooldown_secs,
+        };
+        let r = |wait_secs, add_secs, reset| Reentry {
+            wait_secs,
+            add_secs,
+            reset,
+        };
+        let mut i = BlockItem::new(ItemId(1), "a");
+        i.allowance = Allowance::Unlimited;
+        // No wait yet: the cooldown becomes one, per day, adding nothing.
+        i.prompt = Some(prompt(600));
+        assert!(i.fold_prompt_cooldown());
+        assert_eq!(i.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+        assert_eq!(i.reentry, Some(r(600, 0, ReentryReset::Day)));
+        assert!(i.validate().is_ok());
+        // Folding again changes nothing.
+        assert!(!i.fold_prompt_cooldown());
+        // A longer wait is kept; a shorter one grows to the cooldown; the
+        // increment and reset period stay.
+        i.prompt = Some(prompt(300));
+        i.reentry = Some(r(1800, 900, ReentryReset::Slots));
+        assert!(i.fold_prompt_cooldown());
+        assert_eq!(i.reentry, Some(r(1800, 900, ReentryReset::Slots)));
+        i.prompt = Some(prompt(3600));
+        assert!(i.fold_prompt_cooldown());
+        assert_eq!(i.reentry, Some(r(3600, 900, ReentryReset::Slots)));
+        // Without an allowance the cooldown did nothing: just cleared.
+        let mut none = BlockItem::new(ItemId(2), "b");
+        none.prompt = Some(prompt(600));
+        assert!(none.fold_prompt_cooldown());
+        assert_eq!(none.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+        assert_eq!(none.reentry, None);
+        // Too long: left for validation to refuse.
+        i.prompt = Some(prompt(MAX_PROMPT_WAIT_SECS + 1));
+        assert!(!i.fold_prompt_cooldown());
+        assert!(i.validate().is_err());
+        // No prompt, or no cooldown: nothing to do.
+        i.prompt = None;
+        assert!(!i.fold_prompt_cooldown());
+        i.prompt = Some(prompt(0));
+        assert!(!i.fold_prompt_cooldown());
     }
 
     #[test]

@@ -158,6 +158,9 @@ pub struct Daemon {
     held: BTreeMap<ItemId, HeldApps>,
     /// Saved networks and where the computer is.
     places: places::PlaceState,
+    /// When use of each rule was last counted (from the watcher's usage
+    /// reports; not kept across restarts).
+    last_used: BTreeMap<ItemId, Timestamp>,
 }
 
 /// Daemon-side state of the watcher link.
@@ -371,8 +374,16 @@ impl Daemon {
                 .map(|s| s.trim().to_owned()),
             held: BTreeMap::new(),
             places,
+            last_used: BTreeMap::new(),
         };
         d.runtime.usage.week = d.state.settings.week_start();
+        // A gentle prompt's cooldown is now part of the re-entry wait.
+        if d.state.fold_prompt_cooldowns() {
+            info!("prompt cooldowns moved into re-entry waits");
+            if let Err(e) = d.persist() {
+                warn!(error = ?e, "could not save the state");
+            }
+        }
         d.reconcile_places();
         Ok(d)
     }
@@ -717,18 +728,30 @@ impl Daemon {
     }
 
     fn view(&self, item: &BlockItem, eval: &Evaluation, now: Timestamp) -> ItemView {
+        use stillwater_core::ItemStatus as S;
         let usage = &self.runtime.usage;
+        let z = self.zoned(now);
         let mut shown = item.clone();
         hide_phc(&mut shown.lock);
+        let status = eval.status.get(&item.id).cloned().unwrap_or(S::Disabled);
+        // In force (not paused, elsewhere or off) with an allowance that
+        // applies at this moment: when that stretch ends.
+        let interval_ends = (item.allowance != stillwater_core::Allowance::None
+            && matches!(
+                status,
+                S::Allowed { .. } | S::Unlimited | S::Gated { .. } | S::Blocking { .. }
+            ))
+        .then(|| {
+            item.schedule
+                .allowed_stretch_end(item.allowance_during.as_ref(), &z)
+        })
+        .flatten()
+        .map(|t| item.ends_at.map_or(t, |e| e.min(t)));
         ItemView {
             item: shown,
-            status: eval
-                .status
-                .get(&item.id)
-                .cloned()
-                .unwrap_or(stillwater_core::ItemStatus::Disabled),
+            status,
             locked: item.is_locked(now, &self.tz),
-            used_secs: usage.used(item.id, &item.allowance, &self.zoned(now)),
+            used_secs: usage.used(item.id, &item.allowance, &z),
             session: usage
                 .sessions
                 .get(&item.id)
@@ -754,7 +777,15 @@ impl Daemon {
                 _ => None,
             },
             places: self.item_places_view(item, now),
-            reentry: usage.reentry_info(item, &self.zoned(now)),
+            reentry: usage.reentry_info(item, &z),
+            in_use: self.last_used.get(&item.id).is_some_and(|t| {
+                *t <= now && now.duration_since(*t).as_secs() <= stillwater_proto::IN_USE_SECS
+            }),
+            interval_ends,
+            sessions_left: item.prompt.as_ref().filter(|p| p.per_day > 0).map(|p| {
+                p.per_day
+                    .saturating_sub(usage.sessions_started(item.id, z.date()))
+            }),
         }
     }
 
@@ -901,6 +932,8 @@ impl Daemon {
             between_runs(&mut item, now);
             // A lock-until in the past would be open anyway.
             drop_past_until(&mut item.lock, now);
+            // Older backups may carry a prompt cooldown.
+            item.fold_prompt_cooldown();
             let name = item.name.clone();
             match self.create_item(item, now) {
                 Ok(Reply::Created { id }) => created.push(id),
@@ -1270,6 +1303,8 @@ impl Daemon {
 
     fn create_item(&mut self, mut item: BlockItem, now: Timestamp) -> Res {
         item.prune_dates_before(self.dates_kept_from(now));
+        // An older client may still send a prompt cooldown.
+        item.fold_prompt_cooldown();
         if let Some(r) = &mut item.reenable {
             r.normalize();
         }
@@ -1309,6 +1344,10 @@ impl Daemon {
 
     fn update_item(&mut self, mut new: BlockItem, now: Timestamp) -> Res {
         new.prune_dates_before(self.dates_kept_from(now));
+        // An older client may still send a prompt cooldown: it becomes
+        // (part of) the re-entry wait, never a loosening nor a way to
+        // loosen.
+        new.fold_prompt_cooldown();
         if let Some(r) = &mut new.reenable {
             r.normalize();
         }
@@ -1328,6 +1367,8 @@ impl Daemon {
         drop_past_until(&mut new.lock, now);
         let mut old_cmp = old.clone();
         drop_past_until(&mut old_cmp.lock, now);
+        // Compare like with like (stored items are folded already).
+        old_cmp.fold_prompt_cooldown();
         // Lock state is daemon-owned: carry it over when the lock is unchanged.
         match (&old_cmp.lock, &mut new.lock) {
             (Some(o), Some(n)) if Lock::same_kinds(o, n) => n.state = o.state.clone(),
@@ -3199,8 +3240,14 @@ impl Daemon {
                 for (id, secs) in items {
                     if let Some(i) = self.state.item(id) {
                         entries |= self.runtime.usage.record_item(i, secs.min(60), &z);
+                        if secs > 0 {
+                            self.last_used.insert(id, now);
+                        }
                     }
                 }
+                self.last_used.retain(|_, t| {
+                    now.duration_since(*t).as_secs() <= stillwater_proto::IN_USE_SECS
+                });
                 // A re-entry wait must not get shorter by a restart: keep
                 // the last use on disk.
                 if entries {
@@ -5586,5 +5633,272 @@ mod tests {
             unreachable!()
         };
         assert!(settings.extension_enforcement);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // create, migrate, update and import in turn
+    fn prompt_cooldown_folds_into_the_reentry_wait() {
+        use stillwater_core::allowance::Allowance;
+        use stillwater_core::item::{Prompt, Reentry, ReentryReset};
+        let mut r = Rig::new();
+        let prompt = |cooldown_secs| Prompt {
+            wait_secs: 0,
+            ask_intent: false,
+            max_minutes: 15,
+            per_day: 0,
+            cooldown_secs,
+        };
+        let wait = |wait_secs| {
+            Some(Reentry {
+                wait_secs,
+                add_secs: 0,
+                reset: ReentryReset::Day,
+            })
+        };
+        let secs = |t: Timestamp, s: i64| t.checked_add(SignedDuration::from_secs(s)).ok();
+        // An older client creates a rule with a cooldown: stored as the
+        // re-entry wait.
+        let mut i = item("yt", &["youtube.com"]);
+        i.allowance = Allowance::Unlimited;
+        i.prompt = Some(prompt(600));
+        let id = r.create(i);
+        let v = r.get(id).item;
+        assert_eq!(v.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+        assert_eq!(v.reentry, wait(600));
+        // A visit; once it ends the wait holds.
+        r.ok(R::OpenPrompt { id });
+        let start = r.now();
+        r.ok(R::StartSession {
+            id,
+            minutes: 5,
+            intent: String::new(),
+        });
+        r.advance(300);
+        let ended = start
+            .checked_add(SignedDuration::from_secs(300))
+            .unwrap_or(start);
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Blocking {
+                until: secs(ended, 600)
+            }
+        );
+
+        // An older state file (cooldown in the prompt, no wait) is
+        // migrated when the daemon starts, saved, and the cooldown after
+        // the visit that already ended still holds.
+        if let Some(it) = r.d.state.item_mut(id) {
+            it.prompt = Some(prompt(1800));
+            it.reentry = None;
+        }
+        r.d.store
+            .save_state(&r.d.state)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        restart(&mut r);
+        let on_disk = r.d.store.load_state().unwrap_or_default();
+        let stored = on_disk.item(id).cloned().unwrap_or_else(|| unreachable!());
+        assert_eq!(stored.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+        assert_eq!(stored.reentry, wait(1800));
+        r.advance(60);
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Blocking {
+                until: secs(ended, 1800)
+            }
+        );
+
+        // Locked: an older client re-sending its cooldown is no change; a
+        // shorter one is a loosening; a longer one tightens.
+        let mut locked = r.get(id).item;
+        locked.lock =
+            Some(Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}")));
+        r.ok(R::UpdateItem { item: locked });
+        let old_client = |r: &Rig, cooldown| {
+            let mut i =
+                r.d.state
+                    .item(id)
+                    .cloned()
+                    .unwrap_or_else(|| unreachable!());
+            i.prompt = Some(prompt(cooldown));
+            i.reentry = None;
+            i
+        };
+        let same = old_client(&r, 1800);
+        r.ok(R::UpdateItem { item: same });
+        assert_eq!(r.get(id).item.reentry, wait(1800));
+        let shorter = old_client(&r, 600);
+        assert_eq!(r.err(R::UpdateItem { item: shorter }), ErrorCode::Locked);
+        let longer = old_client(&r, 3600);
+        r.ok(R::UpdateItem { item: longer });
+        let v = r.get(id).item;
+        assert_eq!(v.reentry, wait(3600));
+        assert_eq!(v.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+
+        // A backup with a cooldown comes back with the wait.
+        let Reply::Backup { mut backup } = r.ok(R::Export { password: None }) else {
+            unreachable!()
+        };
+        for b in &mut backup.items {
+            b.prompt = Some(prompt(900));
+            b.reentry = None;
+        }
+        let Reply::Imported { created, .. } = r.ok(R::Import {
+            backup,
+            replace: false,
+            password: None,
+            skip_networks: false,
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(created.len(), 1);
+        let v = r.get(created[0]).item;
+        assert_eq!(v.reentry, wait(900));
+        assert_eq!(v.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+    }
+
+    #[test]
+    fn in_use_follows_usage_reports() {
+        use stillwater_core::allowance::{Allowance, Period};
+        let mut r = Rig::new();
+        let mut i = item("yt", &["youtube.com"]);
+        i.allowance = Allowance::Daily {
+            minutes: 60,
+            period: Period::Day,
+        };
+        let id = r.create(i);
+        r.d.tick();
+        assert!(!r.get(id).in_use);
+        let used = |r: &mut Rig, secs: u64| {
+            r.d.handle_watch(FromWatch::Usage {
+                items: vec![(id, secs)],
+            });
+        };
+        // A report without counted time is not use.
+        used(&mut r, 0);
+        assert!(!r.get(id).in_use);
+        used(&mut r, 5);
+        let v = r.get(id);
+        assert!(v.in_use);
+        let j = serde_json::to_value(&v).unwrap_or_default();
+        assert_eq!(j["in_use"], serde_json::json!(true));
+        r.advance(stillwater_proto::IN_USE_SECS);
+        assert!(r.get(id).in_use);
+        // More than ten seconds after the last use: no longer, and left
+        // out of the JSON.
+        r.advance(1);
+        let v = r.get(id);
+        assert!(!v.in_use);
+        let j = serde_json::to_value(&v).unwrap_or_default();
+        assert!(j.get("in_use").is_none());
+        // Not kept across a restart.
+        used(&mut r, 5);
+        restart(&mut r);
+        assert!(!r.get(id).in_use);
+    }
+
+    #[test]
+    fn interval_ends_with_allowance_during() {
+        use stillwater_core::allowance::{Allowance, Period};
+        use stillwater_core::schedule::{Schedule, TimeRange, WeekSchedule};
+        // Friday 2027-01-15 08:00 UTC.
+        let mut r = Rig::new();
+        let every_day = |s: &str| {
+            let range = s.parse::<TimeRange>().unwrap_or(TimeRange::WHOLE_DAY);
+            WeekSchedule::on_days(&[0, 1, 2, 3, 4, 5, 6], &[range])
+        };
+        let at = |h: i8, m: i8| {
+            jiff::civil::date(2027, 1, 15)
+                .at(h, m, 0, 0)
+                .to_zoned(TimeZone::UTC)
+                .ok()
+                .map(|z| z.timestamp())
+        };
+        let mut i = item("reddit", &["reddit.com"]);
+        i.allowance = Allowance::Daily {
+            minutes: 20,
+            period: Period::Day,
+        };
+        i.allowance_during = Some(every_day("09:00-17:00"));
+        let id = r.create(i);
+        r.d.tick();
+        // 08:00: the allowance doesn't apply yet.
+        let v = r.get(id);
+        assert!(v.status.is_blocking());
+        assert_eq!(v.interval_ends, None);
+        // 09:00: allowed until 17:00.
+        r.advance(3600);
+        let v = r.get(id);
+        assert!(matches!(v.status, ItemStatus::Allowed { .. }));
+        assert_eq!(v.interval_ends, at(17, 0));
+        let j = serde_json::to_value(&v).unwrap_or_default();
+        assert_eq!(
+            j["interval_ends"],
+            serde_json::json!("2027-01-15T17:00:00Z")
+        );
+        // The rule's own run ending sooner ends the stretch sooner.
+        let mut v = r.get(id).item;
+        v.schedule = Schedule::Weekly(every_day("08:00-12:30"));
+        r.ok(R::UpdateItem { item: v.clone() });
+        assert_eq!(r.get(id).interval_ends, at(12, 30));
+        // So does its end time.
+        v.ends_at = at(10, 0);
+        r.ok(R::UpdateItem { item: v.clone() });
+        assert_eq!(r.get(id).interval_ends, at(10, 0));
+        // Allowed all the time, for good: nothing ends within a week.
+        v.ends_at = None;
+        v.schedule = Schedule::Always;
+        v.allowance_during = None;
+        r.ok(R::UpdateItem { item: v.clone() });
+        let v2 = r.get(id);
+        assert_eq!(v2.interval_ends, None);
+        let j = serde_json::to_value(&v2).unwrap_or_default();
+        assert!(j.get("interval_ends").is_none());
+        // No allowance: nothing to report.
+        v.allowance = Allowance::None;
+        v.schedule = Schedule::Weekly(every_day("08:00-12:30"));
+        r.ok(R::UpdateItem { item: v });
+        assert_eq!(r.get(id).interval_ends, None);
+    }
+
+    #[test]
+    fn sessions_left_while_a_session_is_open() {
+        use stillwater_core::allowance::Allowance;
+        let mut r = Rig::new();
+        let mut i = item("yt", &["youtube.com"]);
+        i.allowance = Allowance::Unlimited;
+        i.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 0,
+            ask_intent: false,
+            max_minutes: 15,
+            per_day: 2,
+            cooldown_secs: 0,
+        });
+        let id = r.create(i);
+        r.d.tick();
+        assert_eq!(r.get(id).sessions_left, Some(2));
+        r.ok(R::OpenPrompt { id });
+        r.ok(R::StartSession {
+            id,
+            minutes: 5,
+            intent: String::new(),
+        });
+        // A visit is open: the status no longer says, the view does.
+        let v = r.get(id);
+        assert!(matches!(v.status, ItemStatus::Allowed { .. }));
+        assert_eq!(v.sessions_left, Some(1));
+        let j = serde_json::to_value(&v).unwrap_or_default();
+        assert_eq!(j["sessions_left"], serde_json::json!(1));
+        r.advance(301);
+        assert_eq!(r.get(id).sessions_left, Some(1));
+        // No daily limit: absent.
+        let mut v = r.get(id).item;
+        if let Some(p) = &mut v.prompt {
+            p.per_day = 0;
+        }
+        r.ok(R::UpdateItem { item: v });
+        let v = r.get(id);
+        assert_eq!(v.sessions_left, None);
+        let j = serde_json::to_value(&v).unwrap_or_default();
+        assert!(j.get("sessions_left").is_none());
     }
 }

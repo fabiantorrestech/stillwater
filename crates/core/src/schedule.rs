@@ -718,6 +718,41 @@ impl Schedule {
         None
     }
 
+    /// While this schedule is in force at `now` and an allowance limited
+    /// to `during` (all of the schedule's times if `None`) applies: the end
+    /// of that stretch, the first moment either stops (the schedule's run
+    /// ends, or `during` stops covering), date-aware, on the wall clock. A
+    /// cycle's run is its current work phase. `None` when the allowance
+    /// doesn't apply now, or nothing ends within a week.
+    pub fn allowed_stretch_end(
+        &self,
+        during: Option<&WeekSchedule>,
+        now: &Zoned,
+    ) -> Option<jiff::Timestamp> {
+        if !self.is_active(now) || during.is_some_and(|w| !w.is_active(now)) {
+            return None;
+        }
+        let ts = now.timestamp();
+        let calendar = first_moment(now, |d| {
+            let allowed = during.map_or_else(DayMask::full, |w| w.date_mask(d));
+            allowed.zip(WeekSchedule::in_force_mask(self, d), |a, s| !(a & s))
+        });
+        let work_end = match self {
+            Self::Cycle(c) => match c.phase_at(ts) {
+                Some(CyclePhase::Work { left, .. }) => {
+                    ts.checked_add(jiff::SignedDuration::from_secs(left)).ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let end = match (calendar, work_end) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        (end.duration_since(ts) <= jiff::SignedDuration::from_hours(7 * 24)).then_some(end)
+    }
+
     /// The start of the in-force stretch that `now` lies in, but no earlier
     /// than today's local midnight; `None` when not in force at `now`. A
     /// cycle's stretch is its current work phase; `always` starts at
@@ -1290,6 +1325,18 @@ mod tests {
                 during.next_uncovered_in(&sched, &now),
                 brute(&|t| !during.is_active(t) && sched.is_active(t))
             );
+            // The end of the allowed stretch: the first minute either stops.
+            let week = jiff::SignedDuration::from_hours(7 * 24);
+            let stretch = |during: Option<&WeekSchedule>| {
+                let applies = |t: &Zoned| sched.is_active(t) && during.is_none_or(|w| w.is_active(t));
+                if applies(&now) {
+                    brute(&|t| !applies(t)).filter(|e| e.duration_since(now.timestamp()) <= week)
+                } else {
+                    None
+                }
+            };
+            prop_assert_eq!(sched.allowed_stretch_end(Some(&during), &now), stretch(Some(&during)));
+            prop_assert_eq!(sched.allowed_stretch_end(None, &now), stretch(None));
         }
     }
 }

@@ -546,7 +546,9 @@ mod tests {
         assert_eq!(more(60, 0), Change::Loosen);
     }
     use crate::allowance::Allowance;
-    use crate::engine::{PageVerdict, PresetLibrary, evaluate, page_verdict};
+    use crate::engine::{
+        ItemStatus, PageVerdict, PresetLibrary, evaluate, item_status, page_verdict,
+    };
     use crate::item::{ItemId, State};
     use crate::schedule::{Schedule, TimeRange, WeekSchedule};
     use crate::web::{Page, WebPattern};
@@ -1661,6 +1663,98 @@ mod tests {
                 let before = blocked_with(&old, &ledger);
                 let after = blocked_with(&new, &ledger);
                 prop_assert!(before.is_subset(&after), "classified {:?} but unblocked at {:?}", c, before.difference(&after).take(3).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        /// Folding a gentle prompt's cooldown into the re-entry wait never
+        /// lets anyone in sooner than the old "longer of the two" rule,
+        /// over sampled session histories (finished sessions, one still
+        /// open, ends already counted as entries or not yet). A client
+        /// re-sending the old cooldown changes nothing.
+        #[test]
+        fn folding_the_prompt_cooldown_never_unblocks(
+            base in arb_reentry_item(),
+            cooldown in prop::sample::select(vec![60u32, 600, 1800, 3600, 4 * 3600, 86400]),
+            per_day in 0u32..3,
+            sessions in prop::collection::vec((0i64..(36 * 60), 1i64..90), 0..6),
+            open in prop::option::of(1i64..90),
+            seen_all in any::<bool>(),
+        ) {
+            let mut old = base;
+            old.prompt = Some(crate::item::Prompt {
+                wait_secs: 0,
+                ask_intent: false,
+                max_minutes: 90,
+                per_day,
+                cooldown_secs: cooldown,
+            });
+            let mut folded = old.clone();
+            prop_assert!(folded.fold_prompt_cooldown());
+            prop_assert_eq!(folded.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+            prop_assert!(!folded.clone().fold_prompt_cooldown(), "folding twice changes nothing");
+            if old.validate().is_ok() {
+                prop_assert!(folded.validate().is_ok(), "{:?}", folded.validate());
+            }
+            // Re-sending the old item (folded on arrival) is no change.
+            let mut resent = old.clone();
+            resent.fold_prompt_cooldown();
+            let ts = dates_now().timestamp();
+            prop_assert_eq!(classify_item_update(&folded, &resent, ts, dates_now().time_zone()), Change::Neutral);
+
+            // Sessions before now (minutes ago, length), oldest first.
+            let at = |m: i64| ts.checked_add(jiff::SignedDuration::from_mins(m)).unwrap_or(Timestamp::UNIX_EPOCH);
+            let mut spans: Vec<(Timestamp, Timestamp)> = sessions
+                .iter()
+                .map(|(ago, len)| (at(-ago - len), at(-ago)))
+                .collect();
+            spans.sort_unstable();
+            let mut ledger = UsageLedger::default();
+            let today = dates_now().date();
+            let midnight = dates_now().start_of_day().map_or(ts, |z| z.timestamp());
+            let mut started_today = u32::try_from(spans.iter().filter(|(s, _)| *s >= midnight).count()).unwrap_or(0);
+            let mut ends: Vec<Timestamp> = spans.iter().map(|(_, e)| *e).collect();
+            ends.sort_unstable();
+            if let Some(last) = ends.last() {
+                ledger.last_session_end.insert(ItemId(1), *last);
+            }
+            if let Some(len) = open {
+                ledger.sessions.insert(ItemId(1), crate::allowance::Session {
+                    started: at(-1),
+                    until: at(len),
+                    intent: String::new(),
+                });
+                started_today += 1;
+            }
+            ledger.sessions_today.insert(ItemId(1), (today, started_today));
+            // An item that already had a wait has its session ends counted
+            // as entries (the last perhaps not yet); one without has none.
+            if old.reentry.is_some() && !ends.is_empty() {
+                let counted = if seen_all { ends.len() } else { ends.len() - 1 };
+                ledger.reentry.insert(ItemId(1), crate::allowance::ReentryState {
+                    ends: ends[..counted].to_vec(),
+                    open: None,
+                    session_seen: counted.checked_sub(1).map(|k| ends[k]),
+                });
+            }
+            let before = blocked_with(&old, &ledger);
+            let after = blocked_with(&folded, &ledger);
+            prop_assert!(before.is_subset(&after), "folded but unblocked at {:?}", before.difference(&after).take(3).collect::<Vec<_>>());
+            // Behind a prompt a page is blocked either way: compare how
+            // strict the status is (a full block, the prompt, or in).
+            let strictness = |s: &ItemStatus| match s {
+                ItemStatus::Blocking { .. } => 2,
+                ItemStatus::Gated { .. } => 1,
+                _ => 0,
+            };
+            for step in 0..(2 * 288) {
+                let z = dates_now()
+                    .checked_add(jiff::SignedDuration::from_mins(step * 5))
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+                let (a, b) = (item_status(&old, &ledger, &z), item_status(&folded, &ledger, &z));
+                prop_assert!(strictness(&b) >= strictness(&a), "at step {}: {:?} folded, {:?} before", step, b, a);
             }
         }
     }

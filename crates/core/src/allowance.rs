@@ -18,7 +18,7 @@ pub enum Allowance {
     /// Allowed with no time budget while the item is in force (the
     /// loosest allowance). With a gentle prompt every visit still goes
     /// through the prompt and ends after its `max_minutes`, with its
-    /// `per_day` and `cooldown_secs` honoured; it is never used up.
+    /// `per_day` honoured; it is never used up.
     /// Without a prompt the item blocks nothing.
     Unlimited,
     /// Allowed for `minutes` of use per `period`, then blocked until the

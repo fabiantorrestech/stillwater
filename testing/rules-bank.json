@@ -233,7 +233,12 @@
     "ask_intent": true,
     "max_minutes": 15,
     "per_day": 3,
-    "cooldown_secs": 600
+    "cooldown_secs": 0
+   },
+   "reentry": {
+    "wait_secs": 600,
+    "add_secs": 0,
+    "reset": "day"
    }
   },
   {
@@ -365,7 +370,12 @@
     "ask_intent": true,
     "max_minutes": 20,
     "per_day": 4,
-    "cooldown_secs": 3600
+    "cooldown_secs": 0
+   },
+   "reentry": {
+    "wait_secs": 3600,
+    "add_secs": 0,
+    "reset": "day"
    }
   },
   {
@@ -1155,7 +1165,12 @@
     "ask_intent": true,
     "max_minutes": 10,
     "per_day": 3,
-    "cooldown_secs": 600
+    "cooldown_secs": 0
+   },
+   "reentry": {
+    "wait_secs": 600,
+    "add_secs": 0,
+    "reset": "day"
    }
   },
   {
@@ -1250,7 +1265,7 @@
     "ask_intent": true,
     "max_minutes": 10,
     "per_day": 0,
-    "cooldown_secs": 300
+    "cooldown_secs": 0
    },
    "reentry": {
     "wait_secs": 1800,

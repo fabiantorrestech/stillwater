@@ -69,7 +69,8 @@ enum Cmd {
         /// Gentle prompt in front of an allowance (needs --daily, which may
         /// be `unlimited`):
         /// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h = wait 30 s, say
-        /// why, then up to 15 min, 3 times a day, 1 h between visits.
+        /// why, then up to 15 min, 3 times a day, 1 h between visits. The
+        /// cooldown is the re-entry wait (the longer of it and --reentry).
         #[arg(long, requires = "daily")]
         prompt: Option<String>,
         /// With --prompt: don't ask for an intent.
@@ -1378,16 +1379,11 @@ fn print_view(v: &ItemView) {
     }
     if let Some(p) = &i.prompt {
         println!(
-            "    gentle prompt: wait {}, up to {} per visit{}{}{}",
+            "    gentle prompt: wait {}, up to {} per visit{}{}",
             fmt_secs(p.wait_secs),
             fmt_minutes(p.max_minutes as usize),
             if p.per_day > 0 {
                 format!(", {} a day", p.per_day)
-            } else {
-                String::new()
-            },
-            if p.cooldown_secs > 0 {
-                format!(", {} between visits", fmt_secs(p.cooldown_secs))
             } else {
                 String::new()
             },
@@ -1666,7 +1662,9 @@ fn parse_allowance(amount: &str, per: Option<&str>) -> Result<Allowance> {
     })
 }
 
-/// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h.
+/// WAIT/MAX[/PER_DAY[/COOLDOWN]], e.g. 30s/15m/3/1h. The cooldown is
+/// left in the prompt; [`fold_prompt_cooldown`] turns it into the re-entry
+/// wait.
 fn parse_prompt(s: &str, ask_intent: bool) -> Result<stillwater_core::item::Prompt> {
     let parts: Vec<&str> = s.split('/').collect();
     if !(2..=4).contains(&parts.len()) {
@@ -1683,6 +1681,27 @@ fn parse_prompt(s: &str, ask_intent: bool) -> Result<stillwater_core::item::Prom
             .map(|d| parse_duration(d).map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX)))
             .transpose()?
             .unwrap_or(0),
+    })
+}
+
+/// A `--prompt` cooldown (its 4th field) becomes the rule's re-entry wait,
+/// the longer of the two if `--reentry` was given too. Returns a note to
+/// show when it did.
+fn fold_prompt_cooldown(item: &mut BlockItem) -> Option<String> {
+    let cooldown = item.prompt.as_ref().map_or(0, |p| p.cooldown_secs);
+    if !item.fold_prompt_cooldown() || cooldown == 0 {
+        return None;
+    }
+    Some(match &item.reentry {
+        Some(r) => format!(
+            "note: the prompt's {} between visits is the rule's re-entry wait: {}",
+            fmt_secs(cooldown),
+            reentry_text(r)
+        ),
+        None => format!(
+            "note: the prompt's {} between visits does nothing without an allowance",
+            fmt_secs(cooldown)
+        ),
     })
 }
 
@@ -2066,6 +2085,9 @@ fn run() -> Result<()> {
             item.reentry = reentry.as_deref().map(parse_reentry).transpose()?.flatten();
             if item.reentry.is_some() && item.allowance == Allowance::None {
                 bail!("--reentry needs an allowance (--daily or --rotate)");
+            }
+            if let Some(note) = fold_prompt_cooldown(&mut item) {
+                eprintln!("{note}");
             }
             item.reenable = reenable
                 .as_deref()
@@ -2856,6 +2878,37 @@ mod tests {
             read_blocklist(t),
             vec!["ads.example.com", "reddit.com", "tiktok.com"]
         );
+    }
+
+    #[test]
+    fn prompt_cooldown_becomes_the_reentry_wait() -> Result<()> {
+        use stillwater_core::item::{Reentry, ReentryReset};
+        let mut i = BlockItem::new(ItemId(0), "yt");
+        i.allowance = Allowance::Unlimited;
+        i.prompt = Some(parse_prompt("30s/15m/3/1h", true)?);
+        let note = fold_prompt_cooldown(&mut i).unwrap_or_default();
+        assert!(note.contains("re-entry wait"), "{note}");
+        assert_eq!(i.prompt.as_ref().map(|p| p.cooldown_secs), Some(0));
+        assert_eq!(
+            i.reentry,
+            Some(Reentry {
+                wait_secs: 3600,
+                add_secs: 0,
+                reset: ReentryReset::Day
+            })
+        );
+        // With --reentry too: the longer wait, keeping its other parts.
+        i.prompt = Some(parse_prompt("30s/15m/3/10m", true)?);
+        i.reentry = parse_reentry("30m+15m/slots")?;
+        assert!(fold_prompt_cooldown(&mut i).is_some());
+        assert_eq!(
+            i.reentry.map(|r| (r.wait_secs, r.add_secs)),
+            Some((1800, 900))
+        );
+        // No 4th field: nothing to say.
+        i.prompt = Some(parse_prompt("30s/15m", true)?);
+        assert!(fold_prompt_cooldown(&mut i).is_none());
+        Ok(())
     }
 
     #[test]
