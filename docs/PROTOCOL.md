@@ -376,3 +376,8 @@ The peer must have the same uid.
 | Vision → watcher | `result {id,verdict,score,cached}` |
 
 `verdict` is one of `blur`, `show`, `skip` or `retry`.
+
+## Block pages and the extension (0.2.12)
+
+- A block page reached through the browser's network rules carries the blocked address in its fragment (`block.html?…#https://…`); one opened by the extension carries it as `url=`. The page asks the extension (`still-blocked`) every 10 s, when a countdown ends and when the watcher sends `recheck`; the answer includes the current page details and a fresh block-page address, and the page replaces itself when the rule's state changed (e.g. from a re-entry wait to its gentle prompt).
+- `leave` (from the prompt's "Never mind") sends the tab to the last page in it that wasn't blocked, else a new tab page.
