@@ -270,11 +270,31 @@ const HOLD_ACK_SECS: i64 = 15;
 /// Apps paused behind one item's prompt.
 #[derive(Debug, Clone)]
 struct HeldApps {
-    pids: BTreeSet<i32>,
+    pids: BTreeMap<i32, HeldPid>,
     app: String,
     since: Timestamp,
     /// A Stillwater window opened the question.
     acked: bool,
+}
+
+/// One paused process.
+#[derive(Debug, Clone, Copy)]
+struct HeldPid {
+    /// Start time when it was paused, to tell a reused pid apart.
+    start: Option<u64>,
+    /// Times it was found running again and paused once more.
+    restopped: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldState {
+    Stopped,
+    /// In uninterruptible sleep: the pause takes effect when it wakes.
+    Waiting,
+    /// Running again (continued by someone else, or not stopped yet).
+    Running,
+    /// Exited (or the pid now belongs to another process).
+    Gone,
 }
 
 fn internal(e: impl std::fmt::Display) -> (ErrorCode, String) {
@@ -2150,7 +2170,7 @@ impl Daemon {
             if self.terminating.contains_key(&p.pid) || !self.may_kill(&p) {
                 continue;
             }
-            if self.held.values().any(|h| h.pids.contains(&p.pid)) {
+            if self.held.values().any(|h| h.pids.contains_key(&p.pid)) {
                 continue;
             }
             if let Some(item) = engine::process_verdict(&self.state, eval, &p) {
@@ -2177,13 +2197,20 @@ impl Daemon {
             if wait_left <= HOLD_MAX_WAIT_SECS {
                 if self.backends.procs.signal(p.pid, Signal::SIGSTOP) {
                     info!(pid = p.pid, comm = %p.comm, %item, "holding app behind a gentle prompt");
+                    let start = self.backends.procs.stat(p.pid).map(|s| s.start_time);
                     let h = self.held.entry(item).or_insert_with(|| HeldApps {
-                        pids: BTreeSet::new(),
+                        pids: BTreeMap::new(),
                         app: name,
                         since: now,
                         acked: false,
                     });
-                    h.pids.insert(p.pid);
+                    h.pids.insert(
+                        p.pid,
+                        HeldPid {
+                            start,
+                            restopped: 0,
+                        },
+                    );
                 }
                 return;
             }
@@ -2214,14 +2241,38 @@ impl Daemon {
         }
     }
 
+    /// Where a held process is now. A pid whose start time changed is a
+    /// different process (the held one exited and the pid was reused).
+    fn held_state(&self, pid: i32, start: Option<u64>) -> HeldState {
+        match self.backends.procs.stat(pid) {
+            Some(st) if start.is_some_and(|s| s != st.start_time) => HeldState::Gone,
+            Some(st) if st.stopped() => HeldState::Stopped,
+            Some(st) if matches!(st.state, 'Z' | 'X') => HeldState::Gone,
+            Some(st) if st.state == 'D' => HeldState::Waiting,
+            Some(_) => HeldState::Running,
+            // No stat to read: trust the pause while the pid lives.
+            None if self.backends.procs.alive(pid) => HeldState::Stopped,
+            None => HeldState::Gone,
+        }
+    }
+
     /// Resume held apps once their session starts; close them when the
     /// question goes unanswered or the item no longer lets anyone in.
+    ///
+    /// Every tick, held apps are checked to still be paused. One found
+    /// running (continued behind Stillwater's back with `kill -CONT`) is
+    /// paused again; the second time it is closed.
     fn settle_held(&mut self, eval: &Evaluation, now: Timestamp) {
         let ids: Vec<ItemId> = self.held.keys().copied().collect();
         for id in ids {
-            let Some(h) = self.held.get(&id).cloned() else {
+            let Some(mut h) = self.held.get(&id).cloned() else {
                 continue;
             };
+            let states: Vec<(i32, HeldState)> = h
+                .pids
+                .iter()
+                .map(|(pid, hp)| (*pid, self.held_state(*pid, hp.start)))
+                .collect();
             let age = now.duration_since(h.since).as_secs();
             let wait = self
                 .state
@@ -2232,13 +2283,51 @@ impl Daemon {
             let resume = matches!(status, Some(stillwater_core::ItemStatus::Allowed { .. }))
                 || !status.is_some_and(stillwater_core::ItemStatus::blocks_apps);
             if resume {
-                for pid in &h.pids {
-                    self.backends.procs.signal(*pid, Signal::SIGCONT);
+                for (pid, state) in &states {
+                    if *state != HeldState::Gone {
+                        self.backends.procs.signal(*pid, Signal::SIGCONT);
+                    }
                 }
                 info!(item = %id, "resumed held apps");
                 self.held.remove(&id);
                 continue;
             }
+            for (pid, state) in states {
+                match state {
+                    HeldState::Stopped => {}
+                    HeldState::Gone => {
+                        h.pids.remove(&pid);
+                    }
+                    HeldState::Waiting => {
+                        self.backends.procs.signal(pid, Signal::SIGSTOP);
+                    }
+                    HeldState::Running => {
+                        let first = h.pids.get_mut(&pid).is_some_and(|hp| {
+                            hp.restopped += 1;
+                            hp.restopped == 1
+                        });
+                        if first {
+                            warn!(pid, item = %id, "held app was running again; pausing it again");
+                            self.backends.procs.signal(pid, Signal::SIGSTOP);
+                            continue;
+                        }
+                        h.pids.remove(&pid);
+                        warn!(pid, item = %id, "held app keeps being continued; closing it");
+                        self.terminate(pid, now);
+                        self.backends.notifier.notify_replacing(
+                            &format!("held-resumed-{id}"),
+                            &format!("{} was closed", h.app),
+                            "It kept running while waiting behind a gentle prompt. Answer the prompt in Stillwater to use it.",
+                            false,
+                        );
+                    }
+                }
+            }
+            if h.pids.is_empty() {
+                self.held.remove(&id);
+                continue;
+            }
+            self.held.insert(id, h.clone());
             let still_gated = matches!(status, Some(stillwater_core::ItemStatus::Gated { .. }));
             let unanswered = (!h.acked && age > HOLD_ACK_SECS) || age > wait + PROMPT_GRACE_SECS;
             if !still_gated || unanswered {
@@ -2256,8 +2345,8 @@ impl Daemon {
 
     fn close_held(&mut self, id: ItemId, now: Timestamp) {
         if let Some(h) = self.held.remove(&id) {
-            for pid in h.pids {
-                if self.backends.procs.alive(pid) {
+            for (pid, hp) in h.pids {
+                if self.held_state(pid, hp.start) != HeldState::Gone {
                     self.terminate(pid, now);
                     // A paused process only acts on SIGTERM once it runs again.
                     self.backends.procs.signal(pid, Signal::SIGCONT);
@@ -2638,7 +2727,7 @@ impl Daemon {
                 if let (true, Some(p)) = (legit, self.backends.procs.get(pid))
                     && self.may_kill(&p)
                     && !self.terminating.contains_key(&pid)
-                    && !self.held.values().any(|h| h.pids.contains(&pid))
+                    && !self.held.values().any(|h| h.pids.contains_key(&pid))
                 {
                     info!(pid, comm = %p.comm, %item, %reason, "blocked window's app");
                     self.hold_or_close(&p, item, &eval, now);
@@ -2787,6 +2876,9 @@ mod tests {
         }
         fn cmdline(&self, pid: i32) -> Option<Vec<String>> {
             self.0.lock().ok().and_then(|p| p.cmdline(pid))
+        }
+        fn stat(&self, pid: i32) -> Option<stillwater_sys::procs::ProcStat> {
+            self.0.lock().ok().and_then(|p| p.stat(pid))
         }
     }
 
@@ -3724,6 +3816,99 @@ mod tests {
         assert_eq!(signals(&r), vec![(500, Signal::SIGSTOP)]);
         r.advance(HOLD_ACK_SECS + 2);
         assert!(signals(&r).contains(&(500, Signal::SIGTERM)));
+    }
+
+    #[test]
+    fn held_app_continued_by_hand_is_paused_again_then_closed() {
+        let mut r = Rig::new();
+        let proc_ = |pid, comm: &str| ProcInfo {
+            pid,
+            uid: 1000,
+            comm: comm.into(),
+            exe: Some(format!("/usr/bin/{comm}")),
+            argv0: None,
+            flatpak_id: None,
+        };
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.push(proc_(500, "discord"));
+            p.start_times.insert(500, 111);
+        }
+        let mut i = item("chat", &[]);
+        i.apps
+            .insert(AppPattern::parse("exe:discord").unwrap_or(AppPattern::Steam));
+        i.allowance = stillwater_core::allowance::Allowance::Daily {
+            minutes: 60,
+            period: stillwater_core::allowance::Period::Day,
+        };
+        i.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 60,
+            ask_intent: false,
+            max_minutes: 10,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        let id = r.create(i);
+        let signals = |r: &Rig| {
+            r.procs
+                .0
+                .lock()
+                .map(|p| p.signals.clone())
+                .unwrap_or_default()
+        };
+        let clear = |r: &Rig| {
+            if let Ok(mut p) = r.procs.0.lock() {
+                p.signals.clear();
+            }
+        };
+        let cont_by_hand = |r: &Rig, pid| {
+            if let Ok(mut p) = r.procs.0.lock() {
+                p.stopped.remove(&pid);
+            }
+        };
+        let held = |r: &mut Rig| {
+            let Reply::Status(st) = r.ok(R::Status) else {
+                unreachable!()
+            };
+            st.app_prompts.len()
+        };
+        r.advance(1);
+        r.ok(R::OpenPrompt { id });
+        assert_eq!(signals(&r), vec![(500, Signal::SIGSTOP)]);
+        clear(&r);
+        // Still paused: left alone.
+        r.advance(1);
+        assert_eq!(signals(&r), vec![]);
+        // `kill -CONT 500` from a terminal: paused again on the next tick.
+        cont_by_hand(&r, 500);
+        r.advance(1);
+        assert_eq!(signals(&r), vec![(500, Signal::SIGSTOP)]);
+        assert_eq!(held(&mut r), 1);
+        clear(&r);
+        // Again: now it is closed, without a session or any allowance used.
+        cont_by_hand(&r, 500);
+        r.advance(1);
+        assert!(signals(&r).contains(&(500, Signal::SIGTERM)));
+        assert_eq!(held(&mut r), 0);
+        assert_eq!(r.get(id).used_secs, 0);
+
+        // A held pid that exits and is reused by another program is not
+        // signalled (the start time differs) and is no longer held.
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.push(proc_(600, "discord"));
+            p.start_times.insert(600, 222);
+        }
+        r.advance(1);
+        assert_eq!(held(&mut r), 1);
+        clear(&r);
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.retain(|q| q.pid != 600);
+            p.stopped.remove(&600);
+            p.procs.push(proc_(600, "bash"));
+            p.start_times.insert(600, 333);
+        }
+        r.advance(1);
+        assert_eq!(signals(&r), vec![]);
+        assert_eq!(held(&mut r), 0);
     }
 
     #[test]

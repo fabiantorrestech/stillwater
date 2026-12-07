@@ -32,6 +32,38 @@ pub trait ProcessTable: Send {
     fn loginuid(&self, _pid: i32) -> Option<u32> {
         None
     }
+    /// Run state and start time (`/proc/PID/stat`), if readable.
+    fn stat(&self, _pid: i32) -> Option<ProcStat> {
+        None
+    }
+}
+
+/// A process's run state and start time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcStat {
+    /// `R`, `S`, `T` (stopped), `t` (stopped by a tracer), …
+    pub state: char,
+    /// Clock ticks after boot: with the pid, identifies one process even
+    /// when pids are reused.
+    pub start_time: u64,
+}
+
+impl ProcStat {
+    /// Stopped (by a signal or a tracer): not running.
+    pub fn stopped(&self) -> bool {
+        matches!(self.state, 'T' | 't')
+    }
+}
+
+/// Parse `/proc/PID/stat`. The command name (field 2) may hold spaces
+/// and parentheses, so fields are counted after its last `)`.
+pub fn parse_stat(text: &str) -> Option<ProcStat> {
+    let rest = &text[text.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 22 (starttime) is the 20th after the state (field 3).
+    let start_time = fields.nth(18)?.parse().ok()?;
+    Some(ProcStat { state, start_time })
 }
 
 /// Reads the real `/proc`. Needs root to resolve every process's `exe` and
@@ -180,6 +212,10 @@ impl ProcessTable for LinuxProcs {
         (v != u32::MAX).then_some(v)
     }
 
+    fn stat(&self, pid: i32) -> Option<ProcStat> {
+        parse_stat(&fs::read_to_string(self.proc_root.join(pid.to_string()).join("stat")).ok()?)
+    }
+
     fn cmdline(&self, pid: i32) -> Option<Vec<String>> {
         let raw = fs::read(self.proc_root.join(pid.to_string()).join("cmdline")).ok()?;
         Some(
@@ -198,6 +234,10 @@ pub struct FakeProcs {
     pub signals: Vec<(i32, Signal)>,
     pub cmdlines: std::collections::HashMap<i32, Vec<String>>,
     pub libs: std::collections::HashMap<i32, Vec<String>>,
+    /// Pids stopped by SIGSTOP (and not continued since).
+    pub stopped: std::collections::BTreeSet<i32>,
+    /// Start times by pid (0 when not given).
+    pub start_times: std::collections::HashMap<i32, u64>,
 }
 
 impl ProcessTable for FakeProcs {
@@ -206,10 +246,30 @@ impl ProcessTable for FakeProcs {
     }
     fn signal(&mut self, pid: i32, sig: Signal) -> bool {
         self.signals.push((pid, sig));
-        if sig == Signal::SIGKILL || sig == Signal::SIGTERM {
-            self.procs.retain(|p| p.pid != pid);
+        match sig {
+            Signal::SIGKILL | Signal::SIGTERM => {
+                self.procs.retain(|p| p.pid != pid);
+                self.stopped.remove(&pid);
+            }
+            Signal::SIGSTOP => {
+                self.stopped.insert(pid);
+            }
+            Signal::SIGCONT => {
+                self.stopped.remove(&pid);
+            }
+            _ => {}
         }
         true
+    }
+    fn stat(&self, pid: i32) -> Option<ProcStat> {
+        self.alive(pid).then(|| ProcStat {
+            state: if self.stopped.contains(&pid) {
+                'T'
+            } else {
+                'S'
+            },
+            start_time: self.start_times.get(&pid).copied().unwrap_or(0),
+        })
     }
     fn alive(&self, pid: i32) -> bool {
         self.procs.iter().any(|p| p.pid == pid)
@@ -249,5 +309,21 @@ mod tests {
         let me = std::process::id() as i32;
         let info = p.list().into_iter().find(|i| i.pid == me);
         assert!(info.is_some_and(|i| i.exe.is_some() && !i.comm.is_empty()));
+        let st = p.stat(me);
+        assert!(st.is_some_and(|s| !s.stopped() && s.start_time > 0));
+    }
+
+    #[test]
+    fn stat_parsing() {
+        let line = "4242 (Web Content (x)) T 1 4242 4242 0 -1 4194304 100 0 0 0 5 3 0 0 20 0 30 0 987654 1000 50 18446744073709551615\n";
+        assert_eq!(
+            parse_stat(line),
+            Some(ProcStat {
+                state: 'T',
+                start_time: 987_654
+            })
+        );
+        assert!(parse_stat(line).is_some_and(|s| s.stopped()));
+        assert_eq!(parse_stat("4242 (x) S 1"), None);
     }
 }
