@@ -1759,6 +1759,17 @@ impl Daemon {
         if change == Change::Loosen && protection_closed {
             return Err(locked("the protection settings"));
         }
+        // A list a locked block uses is part of that block: it can't be
+        // removed, renamed or pointed elsewhere until the block's lock opens.
+        let pinned = self.locked_presets(now);
+        if let Some(l) = old
+            .custom_lists
+            .iter()
+            .find(|l| pinned.contains_key(&l.preset()) && !new.custom_lists.contains(*l))
+        {
+            let by = pinned.get(&l.preset()).cloned().unwrap_or_default();
+            return Err(locked(&format!("the list {:?} (used by {by})", l.name)));
+        }
         // Tamper protection exists to guard the locks: it can't be switched
         // off while one of them is closed.
         if old.block_tamper_tools && !new.block_tamper_tools && self.anything_locked(now) {
@@ -1926,7 +1937,8 @@ impl Daemon {
         // Website lists: start due downloads every 10 minutes (or at once
         // after a change), pick up finished ones every second.
         if self.lists.check_now || self.sysconf_ticks % 600 == 3 {
-            self.lists.check(&self.state.settings, now);
+            let pinned = self.locked_presets(now).into_keys().collect();
+            self.lists.check(&self.state.settings, &pinned, now);
         }
         if self.lists.poll() {
             self.reload_presets();
@@ -2039,6 +2051,22 @@ impl Daemon {
                 .items
                 .iter()
                 .any(|i| i.enabled && !i.is_finished(now) && i.is_locked(now, &self.tz))
+    }
+
+    /// Presets used by items whose lock is closed (the same test as for
+    /// editing the item), with the first such item's name. Lists behind
+    /// them may only gain entries.
+    fn locked_presets(&self, now: Timestamp) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for i in &self.state.items {
+            if i.is_locked(now, &self.tz) {
+                for p in &i.web.presets {
+                    out.entry(p.clone())
+                        .or_insert_with(|| format!("{} ({})", i.id, i.name));
+                }
+            }
+        }
+        out
     }
 
     fn warn_once(&mut self, key: String, title: &str, body: &str) {
@@ -4012,6 +4040,69 @@ mod tests {
         let mut tighter = s;
         tighter.safe_search = true;
         r.ok(R::UpdateSettings { settings: tighter });
+    }
+
+    #[test]
+    fn a_locked_blocks_own_list_cannot_be_removed_or_repointed() {
+        use stillwater_core::item::CustomList;
+        let mut r = Rig::new();
+        let mine = CustomList {
+            name: "mine".into(),
+            url: "https://lists.example/mine".into(),
+        };
+        // No settings lock at all: only the block's own lock guards it.
+        let mut s = Settings::default();
+        s.custom_lists.insert(mine.clone());
+        r.ok(R::UpdateSettings {
+            settings: s.clone(),
+        });
+        let mut i = item("own list", &[]);
+        i.web.presets.insert("custom-mine".into());
+        i.lock = Some(Lock {
+            kind: LockKind::Code { length: 8 },
+            state: stillwater_core::LockState::default(),
+            hold_while_active: false,
+        });
+        let id = r.create(i);
+
+        let with = |lists: &[CustomList]| Settings {
+            custom_lists: lists.iter().cloned().collect(),
+            ..s.clone()
+        };
+        let elsewhere = CustomList {
+            url: "https://lists.example/empty".into(),
+            ..mine.clone()
+        };
+        let renamed = CustomList {
+            name: "other".into(),
+            ..mine.clone()
+        };
+        for settings in [with(&[]), with(&[elsewhere]), with(&[renamed])] {
+            assert_eq!(r.err(R::UpdateSettings { settings }), ErrorCode::Locked);
+        }
+        assert!(r.d.state.settings.custom_lists.contains(&mine));
+        // Adding another list is fine.
+        let extra = CustomList {
+            name: "more".into(),
+            url: "https://lists.example/more".into(),
+        };
+        r.ok(R::UpdateSettings {
+            settings: with(&[mine.clone(), extra.clone()]),
+        });
+
+        // With the block's lock open, the list may go.
+        let t = LockTarget::Item(id);
+        let Reply::Unlock(UnlockInfo::Code { code, .. }) = r.ok(R::RequestUnlock { target: t })
+        else {
+            unreachable!()
+        };
+        r.ok(R::Unlock {
+            target: t,
+            proof: Proof::Code { code },
+        });
+        r.ok(R::UpdateSettings {
+            settings: with(&[extra]),
+        });
     }
 
     #[test]

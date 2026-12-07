@@ -4,7 +4,7 @@
 //! written to the lists directory, which overrides the copies shipped with
 //! Stillwater.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +37,9 @@ pub struct ListSource {
     pub min_entries: usize,
     /// Another preset merged into this one (`include:` line).
     pub include: Option<&'static str>,
+    /// A locked block uses this list: a download may add entries but
+    /// never drop ones already saved.
+    pub grow_only: bool,
 }
 
 /// Every list that should exist for these settings.
@@ -47,6 +50,7 @@ pub fn sources(settings: &Settings) -> Vec<ListSource> {
         builtin: true,
         min_entries: 1000,
         include: Some("adult"),
+        grow_only: false,
     }];
     v.extend(settings.custom_lists.iter().map(|l| ListSource {
         preset: l.preset(),
@@ -54,6 +58,7 @@ pub fn sources(settings: &Settings) -> Vec<ListSource> {
         builtin: false,
         min_entries: 1,
         include: None,
+        grow_only: false,
     }));
     v
 }
@@ -190,12 +195,16 @@ impl Lists {
     }
 
     /// Start downloads that are due. Called from the daemon's tick.
-    pub fn check(&mut self, settings: &Settings, now: Timestamp) {
+    /// `pinned`: presets used by locked blocks, which may only grow.
+    pub fn check(&mut self, settings: &Settings, pinned: &BTreeSet<String>, now: Timestamp) {
         let Some(dir) = self.dir.clone() else {
             return;
         };
         self.check_now = false;
-        let wanted = sources(settings);
+        let mut wanted = sources(settings);
+        for src in &mut wanted {
+            src.grow_only = pinned.contains(&src.preset);
+        }
         for src in &wanted {
             if self.due(src, now) {
                 self.start(&dir, src.clone(), now);
@@ -299,16 +308,31 @@ impl Lists {
 /// Check a downloaded list and write it as a preset file. Returns the
 /// number of entries.
 fn store(dir: &Path, src: &ListSource, text: &str, now: Timestamp) -> Result<usize, String> {
-    let preset = Preset::from_lines(text);
-    let mut domains: Vec<&String> = preset.domains.iter().collect();
-    domains.sort();
-    let n = domains.len() + preset.keywords.len();
-    if n < src.min_entries {
+    let path = dir.join(format!("{}.txt", src.preset));
+    let mut preset = Preset::from_lines(text);
+    let fetched = preset.domains.len() + preset.keywords.len();
+    if fetched < src.min_entries {
         return Err(format!(
-            "only {n} entries (expected at least {}); keeping the old copy",
+            "only {fetched} entries (expected at least {}); keeping the old copy",
             src.min_entries
         ));
     }
+    // A locked block uses this list: entries dropped upstream stay until
+    // its lock opens.
+    if src.grow_only
+        && let Ok(old) = std::fs::read_to_string(&path)
+    {
+        let old = Preset::from_lines(&old);
+        preset.domains.extend(old.domains);
+        for k in old.keywords {
+            if !preset.keywords.contains(&k) {
+                preset.keywords.push(k);
+            }
+        }
+    }
+    let mut domains: Vec<&String> = preset.domains.iter().collect();
+    domains.sort();
+    let n = domains.len() + preset.keywords.len();
     let mut out = format!("# Downloaded from {} at {now}\n", src.url);
     if let Some(inc) = src.include {
         out.push_str("include:");
@@ -324,12 +348,8 @@ fn store(dir: &Path, src: &ListSource, text: &str, now: Timestamp) -> Result<usi
         out.push_str(d);
         out.push('\n');
     }
-    stillwater_sys::fsutil::atomic_write(
-        &dir.join(format!("{}.txt", src.preset)),
-        out.as_bytes(),
-        0o644,
-    )
-    .map_err(|e| format!("could not save the list: {e}"))?;
+    stillwater_sys::fsutil::atomic_write(&path, out.as_bytes(), 0o644)
+        .map_err(|e| format!("could not save the list: {e}"))?;
     Ok(n)
 }
 
@@ -375,7 +395,7 @@ mod tests {
             url: "https://broken.example/l".into(),
         });
         let now = Timestamp::from_second(1_800_000_000).unwrap_or(Timestamp::UNIX_EPOCH);
-        l.check(&s, now);
+        l.check(&s, &BTreeSet::new(), now);
         assert!(wait(&mut l));
         let mega = std::fs::read_to_string(d.path().join("adult-mega.txt"))?;
         assert!(mega.contains("include:adult\n") && mega.contains("site42.example"));
@@ -395,6 +415,7 @@ mod tests {
             .map_err(|_| std::io::Error::other("poisoned"))?;
         l.check(
             &s,
+            &BTreeSet::new(),
             now.checked_add(SignedDuration::from_mins(1)).unwrap_or(now),
         );
         assert_eq!(
@@ -405,6 +426,7 @@ mod tests {
         );
         l.check(
             &s,
+            &BTreeSet::new(),
             now.checked_add(SignedDuration::from_hours(24 * 8))
                 .unwrap_or(now),
         );
@@ -418,8 +440,55 @@ mod tests {
 
         // A removed custom list's files go away.
         std::fs::write(d.path().join("custom-old.txt"), "x.example\n")?;
-        l.check(&Settings::default(), now);
+        l.check(&Settings::default(), &BTreeSet::new(), now);
         assert!(!d.path().join("custom-old.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_a_locked_block_uses_only_grows() -> std::io::Result<()> {
+        let d = tempfile::tempdir()?;
+        let body = Arc::new(Mutex::new(String::from(
+            "a.example\nb.example\nkw:casino\n",
+        )));
+        let b2 = Arc::clone(&body);
+        let fetch: Fetcher = Arc::new(move |url: &str| {
+            if url.contains("raw.githubusercontent.com") {
+                return Err("not this one".into());
+            }
+            b2.lock().map(|b| b.clone()).map_err(|_| "poisoned".into())
+        });
+        let mut l = Lists::new(Some(d.path().to_owned()), fetch);
+        let mut s = Settings::default();
+        s.custom_lists.insert(CustomList {
+            name: "mine".into(),
+            url: "https://lists.example/mine".into(),
+        });
+        let now = Timestamp::from_second(1_800_000_000).unwrap_or(Timestamp::UNIX_EPOCH);
+        let pinned: BTreeSet<String> = ["custom-mine".to_owned()].into();
+        l.check(&s, &pinned, now);
+        wait(&mut l);
+        let file = d.path().join("custom-mine.txt");
+        assert!(std::fs::read_to_string(&file)?.contains("b.example"));
+
+        // The list owner empties it upstream: while pinned, nothing is lost.
+        if let Ok(mut b) = body.lock() {
+            "a.example\nc.example\n".clone_into(&mut b);
+        }
+        l.refresh_all();
+        l.check(&s, &pinned, now);
+        wait(&mut l);
+        let text = std::fs::read_to_string(&file)?;
+        for want in ["a.example", "b.example", "c.example", "kw:casino"] {
+            assert!(text.contains(want), "{want} missing:\n{text}");
+        }
+
+        // Not pinned any more: the list follows upstream again.
+        l.refresh_all();
+        l.check(&s, &BTreeSet::new(), now);
+        wait(&mut l);
+        let text = std::fs::read_to_string(&file)?;
+        assert!(text.contains("c.example") && !text.contains("b.example"));
         Ok(())
     }
 }
