@@ -78,6 +78,7 @@ Allowances:
 
 - `only`: in force only on a listed network. `except`: in force everywhere except on the listed networks.
 - `networks` are ids of saved networks (`save_network`). Unknown ids are refused. `only`/`except` need at least one network.
+- `hold_offline` (`only` items, default false; hardcore): when the network can't be identified (Wi-Fi off, cable out, detection failing) and the last confirmed network was listed, the item stays in force until a different network is confirmed. Without it, an unknown network means not in force. Turning it on is a tightening; turning it off on a locked item is refused.
 - `needs_networks` is set by the daemon when an item lost its networks (a backup restored without its password, or a network forgotten). Such an item is in force **everywhere** until networks are picked again; sending `networks` clears it. On a locked item, picking networks again is a loosening and waits for the lock.
 - On a locked item, only changes that put it in force in more places are allowed: `only` gaining networks, `except` losing networks, anything to `anywhere`. Switching between `only` and `except`, `only` losing networks and `except` gaining networks are refused.
 
@@ -93,7 +94,7 @@ An item not in force because of where the computer is has the status `{"type":"e
 ```
 
 - `networks[].kind` is `wifi` or `wired`; `name` is the SSID, or the subnet (`10.0.0.0/24`) for wired.
-- `reason`: `anywhere`, `needs_networks`, `on_listed`, `not_on_listed`, `held_last_network` (`only`, locked, network unknown, last confirmed network was listed), `unknown` (`only`, network unknown), `on_excepted`, `not_on_excepted`. `in_force_here` is false for `not_on_listed`, `unknown` and `on_excepted`.
+- `reason`: `anywhere`, `needs_networks`, `on_listed`, `not_on_listed`, `held_last_network` (`only` with `hold_offline`, network unknown, last confirmed network was listed), `unknown` (`only`, network unknown), `on_excepted`, `not_on_excepted`. `in_force_here` is false for `not_on_listed`, `unknown` and `on_excepted`.
 
 `status` has a `network` field (also in `list_networks`):
 

@@ -771,6 +771,14 @@ class PlacesEditor(Gtk.Box):
             self.add(w)
         self.nets = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12, margin_start=24)
         self.add(self.nets)
+        self.hold = Gtk.CheckButton(
+            label="Hardcore: turning Wi-Fi off or unplugging doesn't end it",
+            active=bool(places.get("hold_offline")),
+            margin_start=24,
+        )
+        self.hold.connect("toggled", lambda _w: self._sync())
+        self.hold.set_no_show_all(True)
+        self.add(self.hold)
         self.checks: dict[str, Gtk.CheckButton] = {}
         row = Gtk.Box(spacing=6, margin_start=24)
         self.add_btn = Gtk.Button(label="Save the network I'm on or near…")
@@ -792,7 +800,7 @@ class PlacesEditor(Gtk.Box):
         saved = []
         if client is not None:
             try:
-                saved = client.list_networks().get("saved", [])
+                saved = client.list_networks(saved_only=True).get("saved", [])
             except DaemonError:
                 saved = []
         for n in saved:
@@ -828,9 +836,13 @@ class PlacesEditor(Gtk.Box):
         some = not self.anywhere.get_active()
         self.nets.set_sensitive(some)
         self.add_btn.set_sensitive(some and self.client is not None)
-        if self.only.get_active():
-            self.note.set_text("In force only while the computer is on one of these. While the rule is locked, "
-                               "turning Wi-Fi off or unplugging doesn't end it: it holds until another network is seen.")
+        self.hold.set_visible(self.only.get_active())
+        if self.only.get_active() and self.hold.get_active():
+            self.note.set_text("In force only while the computer is on one of these. Going offline doesn't end it: "
+                               "it holds on to the last network until a different one is seen.")
+        elif self.only.get_active():
+            self.note.set_text("In force only while the computer is on one of these. Turning Wi-Fi off or "
+                               "unplugging (no known network) ends it until you're back.")
         elif self.exceptr.get_active():
             self.note.set_text("In force everywhere else, and whenever Stillwater can't tell where the computer is.")
         else:
@@ -841,11 +853,12 @@ class PlacesEditor(Gtk.Box):
             return None
         ids = sorted(i for i, cb in self.checks.items() if cb.get_active())
         mode = "only" if self.only.get_active() else "except"
+        extra = {"hold_offline": True} if mode == "only" and self.hold.get_active() else {}
         if not ids:
             if self.needs:
-                return {"mode": mode, "needs_networks": True}
+                return {"mode": mode, "needs_networks": True, **extra}
             raise ValueError("pick at least one network for “Where”, or choose Anywhere")
-        return {"mode": mode, "networks": ids}
+        return {"mode": mode, "networks": ids, **extra}
 
 
 class TimePicker(Gtk.ComboBoxText):

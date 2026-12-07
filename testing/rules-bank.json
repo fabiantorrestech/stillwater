@@ -833,6 +833,34 @@
     "mode": "except",
     "needs_networks": true
    }
+  },
+  {
+   "name": "Test: only on networks, hardcore",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-work-distraction.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "places": {
+    "mode": "only",
+    "needs_networks": true,
+    "hold_offline": true
+   }
   }
  ]
 }

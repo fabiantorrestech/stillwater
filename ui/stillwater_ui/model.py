@@ -564,7 +564,10 @@ def places_text(view: dict[str, Any]) -> str:
     if p.get("needs_networks") or (view["item"].get("places") or {}).get("needs_networks"):
         return "networks to pick again (applies everywhere until then)"
     names = ", ".join(n.get("label") or n["id"] for n in p.get("networks") or []) or "chosen networks"
-    return f"only on {names}" if mode == "only" else f"everywhere except {names}"
+    if mode == "only":
+        hard = (view["item"].get("places") or {}).get("hold_offline")
+        return f"only on {names}" + (" (hardcore)" if hard else "")
+    return f"everywhere except {names}"
 
 
 def _day_span(days: list[str]) -> str:

@@ -1325,7 +1325,7 @@ class MainWindow(Gtk.ApplicationWindow):
         for r in self.s_nets.get_children():
             r.destroy()
         try:
-            saved = self.client.list_networks().get("saved", [])
+            saved = self.client.list_networks(saved_only=True).get("saved", [])
         except DaemonError:
             saved = []
         if not saved:
@@ -1375,7 +1375,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _export_backup(self, _b: Gtk.Button) -> None:
         password = None
         try:
-            saved = self.client.list_networks().get("saved", [])
+            saved = self.client.list_networks(saved_only=True).get("saved", [])
         except DaemonError:
             saved = []
         if saved:

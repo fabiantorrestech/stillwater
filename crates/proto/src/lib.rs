@@ -215,10 +215,14 @@ pub enum Request {
     },
     /// Networks the UI can offer: the current connections, Wi-Fi in
     /// range and the saved networks. `rescan` asks NetworkManager for a
-    /// fresh Wi-Fi scan (list again a few seconds later).
+    /// fresh Wi-Fi scan (list again a few seconds later). `saved_only`
+    /// skips asking NetworkManager (which can take seconds) and gives the
+    /// saved networks with empty `current` and `nearby`.
     ListNetworks {
         #[serde(default)]
         rescan: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        saved_only: bool,
     },
     /// Save a network from `list_networks` by its `key`. With `add_to`,
     /// add the access points of a Wi-Fi network to that saved network
@@ -684,7 +688,10 @@ mod tests {
         assert!(matches!(f, Request::ForgetNetwork { id } if id.0 == "net-0123456789abcdef"));
         assert!(matches!(
             serde_json::from_str::<Request>(r#"{"op":"list_networks"}"#),
-            Ok(Request::ListNetworks { rescan: false })
+            Ok(Request::ListNetworks {
+                rescan: false,
+                saved_only: false
+            })
         ));
         assert!(matches!(
             serde_json::from_str::<Request>(

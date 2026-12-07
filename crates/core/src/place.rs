@@ -91,6 +91,12 @@ pub struct Places {
     /// not empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_networks: bool,
+    /// `only` items, hardcore: going offline (Wi-Fi off, cable out,
+    /// detection failing) doesn't take the item out of force; it holds on
+    /// to the last confirmed network until a different one is confirmed.
+    /// Off by default: then being on no known network means not in force.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_offline: bool,
 }
 
 /// What the places amount to.
@@ -126,6 +132,9 @@ impl Places {
             self.needs_networks = false;
         } else if !self.networks.is_empty() {
             self.needs_networks = false;
+        }
+        if self.mode != PlaceMode::Only {
+            self.hold_offline = false;
         }
     }
 
@@ -183,8 +192,9 @@ pub enum PlaceReason {
     OnListed,
     /// `only`: on another, identified network.
     NotOnListed,
-    /// `only`: the network is unknown (disconnected, or detection failed)
-    /// and the last confirmed one was listed; held while locked.
+    /// `only`, hardcore (`hold_offline`): the network is unknown
+    /// (disconnected, or detection failed) and the last confirmed one was
+    /// listed; held.
     HeldLastNetwork,
     /// `only`: the network is unknown.
     Unknown,
@@ -200,9 +210,10 @@ impl PlaceReason {
     }
 }
 
-/// Is an item with these places in force here? `locked`: its lock is
-/// closed (see the module docs for what that changes).
-pub fn place_verdict(places: &Places, here: &Here, locked: bool) -> PlaceReason {
+/// Is an item with these places in force here? (`_locked`, whether its
+/// lock is closed, doesn't change the answer: going offline holds an
+/// `only` item exactly when it is set to, `hold_offline`.)
+pub fn place_verdict(places: &Places, here: &Here, _locked: bool) -> PlaceReason {
     let hit = |set: &BTreeSet<NetworkId>| !here.matched.is_disjoint(set);
     match places.effective() {
         Effective::Anywhere if places.needs_networks => PlaceReason::NeedsNetworks,
@@ -219,7 +230,7 @@ pub fn place_verdict(places: &Places, here: &Here, locked: bool) -> PlaceReason 
                 PlaceReason::OnListed
             } else if here.confirmed {
                 PlaceReason::NotOnListed
-            } else if locked
+            } else if places.hold_offline
                 && here
                     .last_confirmed
                     .as_ref()
@@ -267,6 +278,23 @@ pub fn evaluate_here(
 /// Classify a change of places. In force in more places tightens; in
 /// fewer (or not provably more) loosens.
 pub fn places_change(old: &Places, new: &Places) -> Change {
+    let hold = match (old.hold_offline, new.hold_offline) {
+        // Only matters while the item is `only` somewhere.
+        (true, false) if matches!(new.effective(), Effective::Only(_)) => Change::Loosen,
+        (false, true) => Change::Tighten,
+        _ => Change::Neutral,
+    };
+    let networks = networks_change(old, new);
+    if networks == Change::Loosen || hold == Change::Loosen {
+        Change::Loosen
+    } else if networks == Change::Tighten || hold == Change::Tighten {
+        Change::Tighten
+    } else {
+        Change::Neutral
+    }
+}
+
+fn networks_change(old: &Places, new: &Places) -> Change {
     use Effective as E;
     match (old.effective(), new.effective()) {
         (a, b) if a == b => Change::Neutral,
@@ -299,6 +327,7 @@ mod tests {
             mode,
             networks: set(v),
             needs_networks: false,
+            hold_offline: false,
         }
     }
     fn here(matched: &[&str], confirmed: bool, last: Option<&[&str]>) -> Here {
@@ -319,14 +348,18 @@ mod tests {
     }
 
     #[test]
-    fn only_holds_the_last_network_while_locked() {
-        let p = places(PlaceMode::Only, &["library"]);
+    fn only_holds_the_last_network_in_hardcore_mode() {
+        let mut p = places(PlaceMode::Only, &["library"]);
         let at_library = here(&["library"], true, Some(&["library"]));
         assert_eq!(place_verdict(&p, &at_library, false), PlaceReason::OnListed);
-        // Wi-Fi off after the library: held while locked, not otherwise.
+        // Wi-Fi off after the library: by default that ends it, locked or not.
         let off = here(&[], false, Some(&["library"]));
-        assert_eq!(place_verdict(&p, &off, true), PlaceReason::HeldLastNetwork);
+        assert_eq!(place_verdict(&p, &off, true), PlaceReason::Unknown);
         assert_eq!(place_verdict(&p, &off, false), PlaceReason::Unknown);
+        // Hardcore: held.
+        p.hold_offline = true;
+        assert_eq!(place_verdict(&p, &off, true), PlaceReason::HeldLastNetwork);
+        assert_eq!(place_verdict(&p, &off, false), PlaceReason::HeldLastNetwork);
         // A different, confirmed network releases it.
         let cafe = here(&[], true, Some(&[]));
         assert_eq!(place_verdict(&p, &cafe, true), PlaceReason::NotOnListed);
@@ -413,14 +446,17 @@ mod tests {
     }
 
     fn arb_places() -> impl Strategy<Value = Places> {
-        (0u8..3, 0u8..8, any::<bool>()).prop_map(|(mode, mask, needs)| Places {
-            mode: match mode {
-                0 => PlaceMode::Anywhere,
-                1 => PlaceMode::Only,
-                _ => PlaceMode::Except,
-            },
-            networks: subset(mask),
-            needs_networks: needs,
+        (0u8..3, 0u8..8, any::<bool>(), any::<bool>()).prop_map(|(mode, mask, needs, hold)| {
+            Places {
+                mode: match mode {
+                    0 => PlaceMode::Anywhere,
+                    1 => PlaceMode::Only,
+                    _ => PlaceMode::Except,
+                },
+                networks: subset(mask),
+                needs_networks: needs,
+                hold_offline: hold,
+            }
         })
     }
 
@@ -476,10 +512,11 @@ mod tests {
             }
         }
 
-        /// Unknown or disconnected never takes a locked item out of force
-        /// when the last confirmed network kept it in force.
+        /// In hardcore mode, unknown or disconnected never takes an item
+        /// out of force when the last confirmed network kept it in force.
         #[test]
-        fn going_offline_never_loosens_a_locked_item(p in arb_places(), mut h in arb_here()) {
+        fn going_offline_never_loosens_a_hardcore_item(mut p in arb_places(), mut h in arb_here()) {
+            p.hold_offline = true;
             h.confirmed = true;
             let before = place_verdict(&p, &h, true).in_force();
             let offline = Here {

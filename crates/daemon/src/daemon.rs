@@ -608,7 +608,9 @@ impl Daemon {
                 }
                 Ok(reply)
             }
-            Request::ListNetworks { rescan } => Ok(self.list_networks(rescan, now)),
+            Request::ListNetworks { rescan, saved_only } => {
+                Ok(self.list_networks(rescan, saved_only, now))
+            }
             Request::SaveNetwork { key, label, add_to } => {
                 self.save_network(&key, &label, add_to.as_ref(), now)
             }

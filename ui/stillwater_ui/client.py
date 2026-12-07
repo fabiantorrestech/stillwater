@@ -137,9 +137,13 @@ class Client:
             req["skip_networks"] = True
         return self.call(req)
 
-    def list_networks(self, rescan: bool = False) -> dict[str, Any]:
-        """Current and nearby networks, and the saved ones."""
-        return self.call({"op": "list_networks", "rescan": rescan})
+    def list_networks(self, rescan: bool = False, saved_only: bool = False) -> dict[str, Any]:
+        """Current and nearby networks, and the saved ones. `saved_only`
+        is quick: it doesn't ask NetworkManager."""
+        req: dict[str, Any] = {"op": "list_networks", "rescan": rescan}
+        if saved_only:
+            req["saved_only"] = True
+        return self.call(req)
 
     def save_network(self, key: str, label: str, add_to: str | None = None) -> dict[str, Any]:
         req: dict[str, Any] = {"op": "save_network", "key": key, "label": label}

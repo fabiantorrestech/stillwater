@@ -121,6 +121,11 @@ enum Cmd {
         /// In force everywhere except on these saved networks.
         #[arg(long = "except-on")]
         except_on: Vec<String>,
+        /// With --only-on, hardcore: going offline (Wi-Fi off, cable
+        /// out) doesn't end it; it holds until a different network is
+        /// seen. Without it, being on no known network ends it.
+        #[arg(long, requires = "only_on")]
+        hold_offline: bool,
     },
     /// Saved networks, for rules that depend on where you are.
     #[command(subcommand)]
@@ -134,6 +139,10 @@ enum Cmd {
         mode: String,
         /// Saved networks (id or name).
         networks: Vec<String>,
+        /// With `only`, hardcore: going offline doesn't end it (see
+        /// `block --hold-offline`).
+        #[arg(long)]
+        hold_offline: bool,
     },
     /// Website lists downloaded from the web: the complete adult list and
     /// your own (use them as `preset:NAME`).
@@ -1048,6 +1057,10 @@ fn print_places(v: &ItemView) {
         .collect();
     let where_ = match (p.mode, p.needs_networks) {
         (_, true) => "everywhere until you pick its networks again".to_owned(),
+        (PlaceMode::Only, _) if v.item.places.hold_offline => format!(
+            "only on {} (hardcore: going offline doesn't end it)",
+            names.join(", ")
+        ),
         (PlaceMode::Only, _) => format!("only on {}", names.join(", ")),
         (PlaceMode::Except, _) => format!("everywhere except on {}", names.join(", ")),
         (PlaceMode::Anywhere, _) => "everywhere".to_owned(),
@@ -1067,7 +1080,11 @@ fn print_places(v: &ItemView) {
 }
 
 fn networks(c: &mut Client, rescan: bool) -> Result<stillwater_proto::NetworksView> {
-    let Reply::Networks(v) = c.call(&Request::ListNetworks { rescan })? else {
+    let Reply::Networks(v) = c.call(&Request::ListNetworks {
+        rescan,
+        saved_only: false,
+    })?
+    else {
         bail!("unexpected reply")
     };
     Ok(v)
@@ -1096,6 +1113,7 @@ fn places_from(
     c: &mut Client,
     mode: stillwater_core::place::PlaceMode,
     names: &[String],
+    hold_offline: bool,
 ) -> Result<stillwater_core::place::Places> {
     use stillwater_core::place::{PlaceMode, Places};
     if mode == PlaceMode::Anywhere {
@@ -1112,6 +1130,7 @@ fn places_from(
             .map(|n| resolve_network(&saved, n))
             .collect::<Result<_>>()?,
         needs_networks: false,
+        hold_offline,
     })
 }
 
@@ -1523,6 +1542,7 @@ fn run() -> Result<()> {
             monk_apps,
             only_on,
             except_on,
+            hold_offline,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
             if overlay {
@@ -1552,13 +1572,18 @@ fn run() -> Result<()> {
             item.image_blur = blur;
             item.monk_apps = monk_apps;
             if !only_on.is_empty() {
-                item.places =
-                    places_from(&mut c, stillwater_core::place::PlaceMode::Only, &only_on)?;
+                item.places = places_from(
+                    &mut c,
+                    stillwater_core::place::PlaceMode::Only,
+                    &only_on,
+                    hold_offline,
+                )?;
             } else if !except_on.is_empty() {
                 item.places = places_from(
                     &mut c,
                     stillwater_core::place::PlaceMode::Except,
                     &except_on,
+                    false,
                 )?;
             }
             if let Some(b) = &breaks {
@@ -2158,13 +2183,14 @@ fn run() -> Result<()> {
             id,
             mode,
             networks: names,
+            hold_offline,
         } => {
             let mode = match mode.as_str() {
                 "only" => stillwater_core::place::PlaceMode::Only,
                 "except" => stillwater_core::place::PlaceMode::Except,
                 _ => stillwater_core::place::PlaceMode::Anywhere,
             };
-            let places = places_from(&mut c, mode, &names)?;
+            let places = places_from(&mut c, mode, &names, hold_offline)?;
             update(&mut c, id, |i| {
                 i.places = places;
                 Ok(())

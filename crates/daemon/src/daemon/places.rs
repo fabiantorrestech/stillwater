@@ -513,17 +513,22 @@ impl Daemon {
         (current, aps)
     }
 
-    pub(super) fn list_networks(&mut self, rescan: bool, now: Timestamp) -> Reply {
+    pub(super) fn list_networks(
+        &mut self,
+        rescan: bool,
+        saved_only: bool,
+        now: Timestamp,
+    ) -> Reply {
         if rescan && let Err(e) = self.backends.net.rescan() {
             // NetworkManager refuses scans in quick succession; not fatal.
             info!(error = %e, "Wi-Fi rescan not started");
         }
         // Asking NetworkManager can take seconds while everything else
-        // waits: only when choosing a network to save (rescan).
-        let (links, aps) = if rescan {
-            self.look(now)
-        } else {
+        // waits: not when only the saved networks are wanted.
+        let (links, aps) = if saved_only {
             (Vec::new(), Vec::new())
+        } else {
+            self.look(now)
         };
         let (current, nearby) = candidates(&self.places.store.data.networks, &links, &aps);
         let mut status = self.network_status();
@@ -1045,6 +1050,7 @@ mod tests {
             mode,
             networks: nets.iter().map(|n| (*n).clone()).collect(),
             needs_networks: false,
+            hold_offline: false,
         };
         if lock {
             i.lock = Some(Lock::new(LockKind::Friend).unwrap_or_else(|e| unreachable!("{e}")));
@@ -1107,7 +1113,10 @@ mod tests {
                 ap("Cafe", "cc:cc:cc:cc:cc:01", false),
             ];
         });
-        let Reply::Networks(v) = r.ok(R::ListNetworks { rescan: true }) else {
+        let Reply::Networks(v) = r.ok(R::ListNetworks {
+            rescan: true,
+            saved_only: false,
+        }) else {
             unreachable!()
         };
         assert_eq!(v.current.len(), 2);
@@ -1138,7 +1147,10 @@ mod tests {
             }),
             ErrorCode::BadRequest
         );
-        let Reply::Networks(v) = r.ok(R::ListNetworks { rescan: true }) else {
+        let Reply::Networks(v) = r.ok(R::ListNetworks {
+            rescan: true,
+            saved_only: false,
+        }) else {
             unreachable!()
         };
         assert_eq!(v.saved.len(), 1);
@@ -1186,10 +1198,23 @@ mod tests {
     }
 
     #[test]
-    fn wifi_off_is_no_escape_while_locked() {
+    fn wifi_off_ends_it_unless_hardcore() {
         let mut r = Rig::new();
         let (_home, work) = setup(&mut r);
-        let id = r.create(rule("work", PlaceMode::Only, &[&work], true));
+        let soft = r.create(rule("soft", PlaceMode::Only, &[&work], true));
+        let mut hard = rule("work", PlaceMode::Only, &[&work], true);
+        hard.places.hold_offline = true;
+        let id = r.create(hard);
+        r.advance(1);
+        assert!(r.status(soft).is_blocking());
+        r.on(Some(vec![]));
+        r.advance(1);
+        // By default, disconnecting ends it (even locked).
+        assert_eq!(r.status(soft), ItemStatus::Elsewhere);
+        // Back at the office; the hardcore one from here.
+        r.on(Some(vec![wired(Some("02:00:00:00:00:01"))]));
+        r.advance(1);
+        assert!(r.status(soft).is_blocking());
         r.advance(1);
         assert!(r.status(id).is_blocking());
         // Cable out: disconnected. Held while locked.

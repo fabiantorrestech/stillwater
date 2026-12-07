@@ -27,8 +27,8 @@
 | Edit the kernel command line at boot | **Nothing** | Recovery entries can be removed; a GRUB password is not set because it risks blocking normal boot |
 | Boot a live USB | **Nothing** | This is also the recovery path |
 | Code injected into the browser forges heartbeats | Not defended | Requires local code execution as the user in the browser process |
-| Turn Wi-Fi off or pull the cable to leave an "only on" network | A locked item holds on to the last confirmed network | See "Where rules" below |
-| Detection fails, or NetworkManager is stopped | Unknown never loosens a locked item | "except" items stay in force; "only" items hold the last confirmed network |
+| Turn Wi-Fi off or pull the cable to leave an "only on" network | **Nothing by default** (the owner's choice); in hardcore mode (`hold_offline`) the item holds on to the last confirmed network | Turning hardcore off on a locked item is refused. See "Where rules" below |
+| Detection fails, or NetworkManager is stopped | "except" items stay in force; hardcore "only" items hold the last confirmed network | Default "only" items are not in force while the network is unknown |
 | A hotspot renamed to an excepted Wi-Fi's name | Wi-Fi matches need the SSID **and** a saved access point MAC | An unknown access point of a saved name counts as "not sure", not as that network |
 | Spoof the access point MAC too (hostapd, a configurable router) | **Nothing** | Possible with some effort; use `only`/`anywhere` instead of `except` for what matters most |
 | Join a different network (phone tether) to leave an "only on" item | **Nothing**, by design | `only` means "only there"; a confirmed different network releases it |
@@ -50,10 +50,10 @@ An item may be in force `anywhere` (default), `only` on listed networks, or `exc
 2. `except N`: in force unless a network in `N` is in `matched`. Unknown is never "on an excepted network".
 3. `only N`: in force if a network in `N` is in `matched`. Otherwise:
    - confirmed: not in force (the computer is somewhere else, positively identified);
-   - not confirmed, the item's lock closed, and `last_confirmed` contains a network in `N`: **in force** ("held") until a different network is confirmed;
+   - not confirmed, the item set to hardcore (`hold_offline`), and `last_confirmed` contains a network in `N`: **in force** ("held") until a different network is confirmed;
    - otherwise: not in force.
 
-So switching Wi-Fi off, pulling the cable, stopping NetworkManager or breaking detection while at a listed place keeps a locked `only` item in force, also across a daemon restart. What releases it is a confirmed, different network. An unlocked item follows the network directly (its owner may change it anyway).
+So in hardcore mode, switching Wi-Fi off, pulling the cable, stopping NetworkManager or breaking detection while at a listed place keeps an `only` item in force, also across a daemon restart; what releases it is a confirmed, different network. By default (not hardcore) an `only` item follows the network directly and going offline ends it: the owner chose that, and on a locked item hardcore can be turned on but not off.
 
 **Locks.** Places never open a lock: "only outside its schedule" locks and "never while in force" look at the schedule only, so being elsewhere does not open them. Changes to places on a locked item follow "can only tighten": `only` may gain networks, `except` may lose networks, anything may become `anywhere`; everything else (including switching between `only` and `except`, which is not provably stricter when two networks are matched at once) needs the lock open. Adding access points to a saved Wi-Fi network used by a locked `except` item, and forgetting a network a locked `only` item lists, are refused the same way. A property test checks that no change classed as tightening takes an item out of force in any situation.
 
