@@ -5064,11 +5064,8 @@ mod tests {
             period: Period::Day,
         };
         i.allowance_during = every_day("09:00-17:00");
-        i.lock = Some(Lock {
-            kind: LockKind::Code { length: 8 },
-            state: stillwater_core::LockState::default(),
-            hold_while_active: false,
-        });
+        i.lock =
+            Some(Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}")));
         let id = r.create(i);
         r.d.tick();
         // 08:00: blocked (in the hosts file too) until 09:00.
