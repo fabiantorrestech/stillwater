@@ -77,7 +77,10 @@ fn lock_change(old: Option<&Lock>, new: Option<&Lock>) -> Change {
         (None, Some(_)) => Change::Tighten,
         (Some(_), None) => Change::Loosen,
         (Some(a), Some(b)) => {
-            if a.kind == b.kind && a.hold_while_active == b.hold_while_active {
+            // Kinds compare as a set: adding one tightens, dropping or
+            // replacing one loosens, and a kind kept follows its own rules
+            // (see `Lock::stronger_or_equal`).
+            if Lock::same_kinds(a, b) && a.hold_while_active == b.hold_while_active {
                 Change::Neutral
             } else if Lock::stronger_or_equal(b, a) {
                 Change::Tighten
@@ -686,6 +689,81 @@ mod tests {
         let mut c = a.clone();
         c.friend_is_master = true;
         assert_eq!(classify_settings_update(&a, &c), Change::Loosen);
+    }
+
+    #[test]
+    fn combined_locks() {
+        use crate::lock::LockKind;
+        let with = |kinds: Vec<LockKind>, hold: bool| {
+            let mut i = BlockItem::new(ItemId(1), "x");
+            let mut l = Lock::with_kinds(kinds).unwrap_or_else(|e| unreachable!("{e}"));
+            l.hold_while_active = hold;
+            i.lock = Some(l);
+            i
+        };
+        let cd = |w| LockKind::Cooldown {
+            wait_secs: w,
+            relock_secs: 3600,
+        };
+        let code = |n| LockKind::Code { length: n };
+        let one = with(vec![LockKind::Friend], false);
+        let two = with(vec![LockKind::Friend, cd(1800)], false);
+        let c = |a: &BlockItem, b: &BlockItem| classify_item_update(a, b, now());
+        // Adding a kind tightens, removing one loosens.
+        assert_eq!(c(&one, &two), Change::Tighten);
+        assert_eq!(c(&two, &one), Change::Loosen);
+        // The same kinds in another order: no change.
+        assert_eq!(
+            c(&two, &with(vec![cd(1800), LockKind::Friend], false)),
+            Change::Neutral
+        );
+        // A kind kept follows its own rules.
+        assert_eq!(
+            c(&two, &with(vec![LockKind::Friend, cd(3600)], false)),
+            Change::Tighten
+        );
+        assert_eq!(
+            c(&two, &with(vec![LockKind::Friend, cd(60)], false)),
+            Change::Loosen
+        );
+        let three = with(vec![LockKind::Friend, cd(1800), code(64)], false);
+        assert_eq!(
+            c(
+                &three,
+                &with(vec![code(128), cd(1800), LockKind::Friend], true)
+            ),
+            Change::Tighten
+        );
+        assert_eq!(
+            c(
+                &three,
+                &with(vec![code(8), cd(1800), LockKind::Friend], false)
+            ),
+            Change::Loosen
+        );
+        // Replacing one kind by another loosens, even with more kinds.
+        assert_eq!(
+            c(
+                &two,
+                &with(vec![LockKind::Friend, code(512), LockKind::Restart], false)
+            ),
+            Change::Loosen
+        );
+        // No lock at all is the loosest.
+        let mut none = one.clone();
+        none.lock = None;
+        assert_eq!(c(&three, &none), Change::Loosen);
+        assert_eq!(c(&none, &three), Change::Tighten);
+        // The settings lock works the same way.
+        let s = |l: &BlockItem| Settings {
+            protection_lock: l.lock.clone(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            classify_settings_update(&s(&one), &s(&two)),
+            Change::Tighten
+        );
+        assert_eq!(classify_settings_update(&s(&two), &s(&one)), Change::Loosen);
     }
 
     // ---- Soundness property: a non-loosening change never unblocks anything.

@@ -12,11 +12,11 @@ use stillwater_core::allowance::Allowance;
 use stillwater_core::apps::AppPattern;
 use stillwater_core::engine::ItemStatus;
 use stillwater_core::item::{BlockItem, ItemId, ItemKind};
-use stillwater_core::lock::{Lock, LockKind, LockNeeds};
+use stillwater_core::lock::{Lock, LockKind, StepKind, StepNeeds};
 use stillwater_core::schedule::{Schedule, TimeRange, WeekSchedule};
 use stillwater_core::web::WebPattern;
 use stillwater_proto::{
-    CTL_SOCKET, ItemView, LockTarget, Proof, Reply, Request, Response, UnlockInfo,
+    CTL_SOCKET, ItemView, LockTarget, Proof, Reply, Request, Response, UnlockInfo, UnlockStep,
 };
 
 #[derive(Debug, Parser)]
@@ -54,9 +54,9 @@ enum Cmd {
         duration: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// none | until | code[:LEN] | cooldown:DURATION | friend | password | restart | schedule; add +hold to never open while the rule is in force. Timed rules default to `until`.
-        #[arg(long)]
-        lock: Option<String>,
+        /// none | until | code[:LEN] | cooldown:DURATION | friend | password | restart | schedule; add +hold to never open while the rule is in force. Repeat it or separate with commas to need several at once (`--lock friend,cooldown:30m,code:64`). Timed rules default to `until`.
+        #[arg(long, value_delimiter = ',')]
+        lock: Vec<String>,
         /// Allowed time before blocking, e.g. 30 (minutes), 45m, 2h. Per day
         /// unless --per says otherwise. `unlimited`: allowed with no time
         /// limit (with --prompt, every visit goes through the prompt).
@@ -228,10 +228,12 @@ enum Cmd {
     Break {
         id: u64,
     },
-    /// Add or strengthen a lock on an item.
+    /// Add or strengthen a lock on an item; several kinds (all needed) as
+    /// `lock 3 friend cooldown:30m code:64` or `lock 3 friend,cooldown:30m`.
     Lock {
         id: u64,
-        spec: String,
+        #[arg(required = true, value_delimiter = ',')]
+        spec: Vec<String>,
     },
     /// Open an item's lock (or `protection`).
     Unlock {
@@ -410,9 +412,10 @@ enum SettingsCmd {
         key: String,
         value: String,
     },
-    /// Lock the settings and uninstalling: none | until | code[:LEN] | cooldown:DURATION | friend.
+    /// Lock the settings and uninstalling: none | until:DURATION | code[:LEN] | cooldown:DURATION | friend | password | restart; several (all needed) separated by spaces or commas.
     Protect {
-        spec: String,
+        #[arg(required = true, value_delimiter = ',')]
+        spec: Vec<String>,
     },
 }
 
@@ -640,10 +643,38 @@ fn parse_duration(s: &str) -> Result<SignedDuration> {
     SignedDuration::try_from(d).map_err(|e| anyhow!("{e}"))
 }
 
-fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
-    let (spec, hold) = spec
-        .strip_suffix("+hold")
-        .map_or((spec, false), |s| (s, true));
+/// One or several lock kinds (all needed to open it); `+hold` on any of
+/// them makes the whole lock never open while the rule is in force.
+fn parse_lock(specs: &[String], ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
+    let mut kinds = Vec::new();
+    let mut hold = false;
+    let mut none = false;
+    for spec in specs.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let (spec, h) = spec
+            .strip_suffix("+hold")
+            .map_or((spec, false), |s| (s, true));
+        hold |= h;
+        match parse_lock_kind(spec, ends_at)? {
+            Some(k) => kinds.push(k),
+            None => none = true,
+        }
+    }
+    if none {
+        if !kinds.is_empty() {
+            bail!("`none` can't be combined with other locks");
+        }
+        return Ok(None);
+    }
+    if kinds.is_empty() {
+        bail!("no lock given");
+    }
+    let mut lock = Lock::with_kinds(kinds)?;
+    lock.hold_while_active = hold;
+    Ok(Some(lock))
+}
+
+/// One lock kind; `None` for `none`.
+fn parse_lock_kind(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<LockKind>> {
     let (kind, arg) = spec
         .split_once(':')
         .map_or((spec, None), |(k, a)| (k, Some(a)));
@@ -683,12 +714,10 @@ fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
             }
         }
         other => bail!(
-            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION, friend, password, restart or schedule (add +hold to never open while the rule is in force)"
+            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION, friend, password, restart or schedule (add +hold to never open while the rule is in force; separate several with commas)"
         ),
     };
-    let mut lock = Lock::new(kind)?;
-    lock.hold_while_active = hold;
-    Ok(Some(lock))
+    Ok(Some(kind))
 }
 
 fn parse_autostart(s: &str) -> Result<stillwater_core::item::Autostart> {
@@ -859,18 +888,32 @@ fn join(it: impl Iterator<Item = String>) -> String {
     }
 }
 
-fn lock_text(l: Option<&Lock>) -> String {
-    let text: String = match l.map(|l| &l.kind) {
-        None => "none".into(),
-        Some(LockKind::Code { length }) => format!("code ({length} characters)"),
-        Some(LockKind::Cooldown { wait_secs, .. }) => {
+fn lock_kind_text(k: &LockKind) -> String {
+    match k {
+        LockKind::Code { length } => format!("code ({length} characters)"),
+        LockKind::Cooldown { wait_secs, .. } => {
             format!("cooldown ({})", fmt_minutes((*wait_secs / 60) as usize))
         }
-        Some(LockKind::Until { at }) => format!("until {}", fmt_time(*at)),
-        Some(LockKind::Friend) => "friend password".into(),
-        Some(LockKind::Restart) => "restart the computer".into(),
-        Some(LockKind::OutsideSchedule) => "only outside its schedule".into(),
-        Some(LockKind::Password { .. }) => "your password".into(),
+        LockKind::Until { at } => format!("until {}", fmt_time(*at)),
+        LockKind::Friend => "friend password".into(),
+        LockKind::Restart => "restart the computer".into(),
+        LockKind::OutsideSchedule => "only outside its schedule".into(),
+        LockKind::Password { .. } => "your password".into(),
+    }
+}
+
+fn lock_text(l: Option<&Lock>) -> String {
+    let text: String = match l {
+        None => "none".into(),
+        Some(l) if l.is_combined() => format!(
+            "all of: {}",
+            l.kinds
+                .iter()
+                .map(lock_kind_text)
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ),
+        Some(l) => l.kinds.iter().map(lock_kind_text).collect::<String>(),
     };
     if l.is_some_and(|l| l.hold_while_active) {
         format!("{text}, never while in force")
@@ -1366,57 +1409,136 @@ fn update(c: &mut Client, id: u64, f: impl FnOnce(&mut BlockItem) -> Result<()>)
     Ok(())
 }
 
-fn unlock(c: &mut Client, target: LockTarget) -> Result<()> {
-    match c.call(&Request::RequestUnlock { target })? {
-        Reply::Unlock(UnlockInfo::Code { code, expires }) => {
-            eprintln!(
-                "Type this code exactly (valid until {}):\n\n{}\n",
-                fmt_time(expires),
-                spaced(&code)
-            );
-            let answer = prompt_line("code> ")?.replace(' ', "");
-            c.call(&Request::Unlock {
-                target,
-                proof: Proof::Code { code: answer },
-            })?;
-            println!("Unlocked for 5 minutes.");
+/// One step of opening a lock, in words.
+fn step_text(s: &UnlockStep) -> String {
+    let st = &s.step;
+    let name = match st.kind {
+        StepKind::Code => format!("random code ({} characters)", st.length.unwrap_or(0)),
+        StepKind::Cooldown => format!(
+            "cooldown ({})",
+            fmt_minutes((st.wait_secs.unwrap_or(0) / 60) as usize)
+        ),
+        StepKind::Until => "locked until a time".into(),
+        StepKind::Friend => "friend password".into(),
+        StepKind::Restart => "restart the computer".into(),
+        StepKind::OutsideSchedule => "only outside its schedule".into(),
+        StepKind::Password => "your password".into(),
+    };
+    let state = if st.done {
+        match (st.kind.takes_proof(), st.until) {
+            (true, Some(t)) => format!("done (counts until {})", fmt_time(t)),
+            (false, Some(t)) => format!("done (until {})", fmt_time(t)),
+            (_, None) => "done".into(),
         }
-        Reply::Unlock(UnlockInfo::Needs { needs }) => match needs {
-            LockNeeds::Open { until: Some(t) } => println!("Already open until {}.", fmt_time(t)),
-            LockNeeds::Open { until: None } => println!("This lock is open."),
-            LockNeeds::Wait { until } => {
-                println!("Locked. It opens at {} — come back then.", fmt_time(until));
-            }
-            LockNeeds::Friend => {
-                let pw = prompt_secret("Friend password (ask your friend to type it): ")?;
-                c.call(&Request::Unlock {
-                    target,
-                    proof: Proof::Friend { password: pw },
-                })?;
-                println!("Unlocked for 5 minutes.");
-            }
-            LockNeeds::Restart => {
-                println!("Locked until the computer restarts. Restart, then try again.");
-            }
-            LockNeeds::Password => {
-                let pw = prompt_secret("Lock password: ")?;
-                c.call(&Request::Unlock {
-                    target,
-                    proof: Proof::Password { password: pw },
-                })?;
-                println!("Unlocked for 5 minutes.");
-            }
-            LockNeeds::OutsideSchedule => {
-                println!(
-                    "Locked while this rule is in force. Try again once its schedule is over."
-                );
-            }
-            LockNeeds::Code { .. } | LockNeeds::StartCooldown { .. } => {
-                bail!("unexpected lock state; try again")
-            }
-        },
-        r => bail!("unexpected reply {r:?}"),
+    } else {
+        match st.needs {
+            Some(StepNeeds::Proof) => "to type".into(),
+            Some(StepNeeds::Start) => "not started".into(),
+            Some(StepNeeds::Wait) => match st.until {
+                Some(t) => format!("wait until {}", fmt_time(t)),
+                None => "wait".into(),
+            },
+            Some(StepNeeds::Restart) => "restart, then try again".into(),
+            Some(StepNeeds::OutsideSchedule) => "after its schedule is over".into(),
+            None => "not done".into(),
+        }
+    };
+    format!("{name}: {state}")
+}
+
+fn print_open(until: Option<Timestamp>) {
+    match until {
+        Some(t) => println!("Unlocked until {}.", fmt_time(t)),
+        None => println!("This lock is open."),
     }
+}
+
+/// Walk through every step of opening a lock: show the waits, show a code
+/// to type, ask for passwords, then give them all at once.
+fn unlock(c: &mut Client, target: LockTarget) -> Result<()> {
+    let Reply::Unlock(UnlockInfo::Steps {
+        open,
+        open_until,
+        held,
+        steps,
+    }) = c.call(&Request::RequestUnlock {
+        target,
+        steps: true,
+    })?
+    else {
+        bail!("unexpected reply; is the daemon up to date?")
+    };
+    if open {
+        print_open(open_until);
+        return Ok(());
+    }
+    if held {
+        println!("Locked while this rule is in force. Try again once its schedule is over.");
+        return Ok(());
+    }
+    if steps.len() > 1 {
+        println!("This lock opens when all of these are done at the same time:");
+    }
+    for s in &steps {
+        println!("  - {}", step_text(s));
+    }
+    let mut proofs = Vec::new();
+    for s in steps
+        .iter()
+        .filter(|s| !s.step.done && s.step.needs == Some(StepNeeds::Proof))
+    {
+        match s.step.kind {
+            StepKind::Code => {
+                if let Some(code) = &s.code {
+                    eprintln!(
+                        "Type this code exactly (valid until {}):\n\n{}\n",
+                        s.expires.map_or_else(String::new, fmt_time),
+                        spaced(code)
+                    );
+                    let answer = prompt_line("code> ")?.replace(' ', "");
+                    proofs.push(Proof::Code { code: answer });
+                }
+            }
+            StepKind::Friend => {
+                let password = prompt_secret("Friend password (ask your friend to type it): ")?;
+                proofs.push(Proof::Friend { password });
+            }
+            StepKind::Password => {
+                let password = prompt_secret("Lock password: ")?;
+                proofs.push(Proof::Password { password });
+            }
+            _ => {}
+        }
+    }
+    if proofs.is_empty() {
+        println!("Locked. Come back once the steps above are done, and run this again.");
+        return Ok(());
+    }
+    let Reply::Unlock(UnlockInfo::Steps {
+        open,
+        open_until,
+        steps,
+        ..
+    }) = c.call(&Request::Unlock {
+        target,
+        proof: None,
+        proofs: Some(proofs),
+    })?
+    else {
+        bail!("unexpected reply")
+    };
+    if open {
+        print_open(open_until);
+        return Ok(());
+    }
+    println!("Not open yet. Still to do:");
+    for s in steps.iter().filter(|s| !s.step.done) {
+        println!("  - {}", step_text(s));
+    }
+    println!(
+        "What you typed counts for {} minutes; run this again once the rest is done.",
+        stillwater_core::lock::STEP_WINDOW_SECS / 60
+    );
     Ok(())
 }
 
@@ -1613,8 +1735,11 @@ fn run() -> Result<()> {
                 item.schedule = stillwater_core::Schedule::Cycle(c);
             }
             let timed = duration.is_some() || pomodoro.is_some();
-            let lock_spec =
-                lock.unwrap_or_else(|| if timed { "until".into() } else { "none".into() });
+            let lock_spec = if lock.is_empty() {
+                vec![if timed { "until".into() } else { "none".into() }]
+            } else {
+                lock
+            };
             item.lock = parse_lock(&lock_spec, item.ends_at)?;
             let Reply::Created { id } = c.call(&Request::CreateItem { item })? else {
                 bail!("unexpected reply")
@@ -2318,6 +2443,46 @@ mod tests {
             read_blocklist(t),
             vec!["ads.example.com", "reddit.com", "tiktok.com"]
         );
+    }
+
+    #[test]
+    fn lock_specs() -> Result<()> {
+        let v = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let l = parse_lock(&v(&["friend", "cooldown:30m+hold", "code:64"]), None)?;
+        let Some(l) = l else { bail!("no lock") };
+        assert_eq!(
+            l.kinds,
+            vec![
+                LockKind::Friend,
+                LockKind::Cooldown {
+                    wait_secs: 1800,
+                    relock_secs: 3600
+                },
+                LockKind::Code { length: 64 }
+            ]
+        );
+        assert!(l.hold_while_active);
+        assert!(lock_text(Some(&l)).starts_with("all of: friend password + cooldown"));
+        assert_eq!(parse_lock(&v(&["none"]), None)?, None);
+        assert!(parse_lock(&v(&["none", "friend"]), None).is_err());
+        assert!(parse_lock(&v(&["friend", "friend"]), None).is_err());
+        let one = parse_lock(&v(&["restart"]), None)?;
+        assert_eq!(one.map(|l| l.kinds), Some(vec![LockKind::Restart]));
+        // Comma-separated on the command line.
+        let cli = Cli::try_parse_from([
+            "stillwaterctl",
+            "block",
+            "x.com",
+            "--lock",
+            "friend,code:16",
+            "--lock",
+            "restart",
+        ])?;
+        let Cmd::Block { lock, .. } = cli.cmd else {
+            bail!("not block")
+        };
+        assert_eq!(lock, v(&["friend", "code:16", "restart"]));
+        Ok(())
     }
 
     #[test]

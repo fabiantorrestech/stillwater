@@ -423,24 +423,44 @@ impl BlockItem {
         now: Timestamp,
         tz: &jiff::tz::TimeZone,
     ) -> Option<crate::lock::LockNeeds> {
-        use crate::lock::{LockKind, LockNeeds};
+        use crate::lock::{LockNeeds, StepKind};
         let lock = self.lock.as_ref()?;
-        let in_force = || {
-            self.enabled
-                && !self.is_finished(now)
-                && self.schedule.is_active(&now.to_zoned(tz.clone()))
-        };
-        if lock.kind == LockKind::OutsideSchedule {
-            return Some(if in_force() {
+        let in_force = self.lock_in_force(now, tz);
+        if !lock.is_combined() && lock.has(StepKind::OutsideSchedule) {
+            return Some(if in_force {
                 LockNeeds::OutsideSchedule
             } else {
                 LockNeeds::Open { until: None }
             });
         }
-        if lock.hold_while_active && in_force() {
+        // Never while in force (and a combined lock with an
+        // outside-schedule step): closed, whatever else was done.
+        if in_force {
             return Some(LockNeeds::OutsideSchedule);
         }
-        Some(lock.needs(now))
+        Some(lock.needs_at(now, false))
+    }
+
+    /// Whether the item's schedule holds its lock closed right now: the
+    /// lock never opens while in force (`hold_while_active`) or has an
+    /// outside-schedule step, and the item is in force.
+    pub fn lock_in_force(&self, now: Timestamp, tz: &jiff::tz::TimeZone) -> bool {
+        self.lock
+            .as_ref()
+            .is_some_and(|l| l.hold_while_active || l.has(crate::lock::StepKind::OutsideSchedule))
+            && self.enabled
+            && !self.is_finished(now)
+            && self.schedule.is_active(&now.to_zoned(tz.clone()))
+    }
+
+    /// The steps of opening this item's lock, with the schedule in mind.
+    pub fn lock_steps(
+        &self,
+        now: Timestamp,
+        tz: &jiff::tz::TimeZone,
+    ) -> Option<Vec<crate::lock::LockStep>> {
+        let lock = self.lock.as_ref()?;
+        Some(lock.steps(now, self.lock_in_force(now, tz)))
     }
 
     pub fn validate(&self) -> Result<(), PolicyError> {

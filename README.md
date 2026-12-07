@@ -60,9 +60,10 @@ You set up **rules**: what to block, when, where and how strictly. The enforceme
   | Outside schedule | Only while the rule's schedule is not active |
 
   - Any lock can also be set to never open while its rule is in force (`--lock code:32+hold`).
+  - Combine several (`--lock friend,cooldown:30m,code:64`): the lock opens only when all of them are done at the same time. What you type counts for 10 minutes while you finish the rest.
 
   - The friend password is either your own (17 characters or more) or a generated one of 32, 64 or 128 characters, shown once.
-  - The friend password can optionally open every lock.
+  - The friend password can optionally open every lock, combined ones included.
   - While a rule is locked you can make it stricter but not looser. That holds between a recurring rule's runs too.
   - While a lock, device block or nuclear mode depends on the friend password, it can only be changed by typing the current one. The daemon enforces this, not the window.
 - **Protection settings:**

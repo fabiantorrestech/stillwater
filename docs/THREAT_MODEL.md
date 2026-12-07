@@ -18,7 +18,9 @@
 | A fake extension client on port 47600 | Port-to-process attestation; the daemon re-identifies the process | |
 | Loosen a locked item over the socket | Every change is classified by the daemon; loosening needs the lock open | |
 | Brute-force the friend password | Argon2id hash; backoff that persists across restarts | |
-| Set a new friend password, then use it to end a device block, nuclear mode or a friend lock | While anything depends on the friend password, changing it needs the current one; a first one can't be set while any of them runs | Works from a text console too |
+| Set a new friend password, then use it to end a device block, nuclear mode or a friend lock | While anything depends on the friend password, changing it needs the current one; a first one can't be set while any of them runs | Works from a text console too. A combined lock with a friend step counts as a friend lock |
+| Open a combined lock one step at a time (type the code today, wait out the cooldown tomorrow) | Every step must hold at the same moment: a given proof counts for 10 minutes, time steps are checked when it opens | The friend password as a master key still opens it on its own |
+| Weaken a combined lock while it is closed | Kinds compare as a set: dropping or replacing one is a loosening; adding one, or making a kept one stronger, is not | Property tests: a change classed as stronger never opens a lock in any situation where the old one stayed shut |
 | Wait for a recurring locked rule's run to end, then edit or delete it | Rules that start again (sign-in, wake, weekly, a future one-off) stay locked between runs and are never cleaned up | One-off rules are removed a day after they end |
 | `kill -CONT` an app paused behind a gentle prompt | Held apps are checked every second: paused again, and closed the second time | Process start time is checked, so a reused pid is never signalled |
 | Empty one of your own web lists that a locked rule uses | Removing or re-pointing it is refused; entries dropped upstream are kept until the lock opens | |

@@ -22,7 +22,7 @@ pub use authz::{Change, classify_item_update, classify_settings_update};
 pub use clock::TrustedClock;
 pub use engine::{Evaluation, ItemStatus, PresetLibrary, evaluate};
 pub use item::{BlockItem, ItemId, ItemKind, Settings, State, WebRules};
-pub use lock::{Lock, LockKind, LockState};
+pub use lock::{Lock, LockKind, LockState, LockStep, StepKind};
 pub use place::{Here, NetworkId, PlaceMode, Places};
 pub use schedule::{Schedule, TimeRange, WeekSchedule};
 pub use web::{Page, WebPattern};
