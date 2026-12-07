@@ -405,7 +405,7 @@ def run_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any]
         message(parent, "Restart to unlock", "This lock opens after the computer has been restarted. Restart, then try again.")
         return False
     if t == "outside_schedule":
-        message(parent, "Not while it is in force", "This lock only opens when the block's schedule is not active. Try again after it ends.")
+        message(parent, "Not while it is in force", "This lock only opens when the rule's schedule is not active. Try again after it ends.")
         return False
     if t == "wait":
         until = model.parse_time(needs["until"])
@@ -498,7 +498,7 @@ def with_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any
         if e.code != "locked":
             error(parent, e)
             return False
-    if not confirm(parent, "This is locked", "This change loosens a locked block. Open the lock to continue?", "Open lock…"):
+    if not confirm(parent, "This is locked", "This change loosens a locked rule. Open the lock to continue?", "Open lock…"):
         return False
     if not run_unlock(parent, client, target):
         return False
@@ -815,7 +815,7 @@ class ItemEditor(Gtk.Dialog):
     """Create or edit a block. `result()` gives the item to send."""
 
     def __init__(self, parent: Gtk.Window | None, item: dict[str, Any] | None = None, presets: list[str] | None = None) -> None:
-        super().__init__(title="Edit block" if item else "New block", transient_for=parent, modal=True)
+        super().__init__(title="Edit rule" if item else "New rule", transient_for=parent, modal=True)
         self.set_default_size(560, 640)
         self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
         self.item = item
@@ -862,7 +862,7 @@ class ItemEditor(Gtk.Dialog):
         ts.add(self.targets)
         tf.add(ts)
         gap()
-        g.attach(label("Block"), 0, row, 1, 1)
+        g.attach(label("Block these"), 0, row, 1, 1)
         tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         tbox.add(tf)
         hint = Gtk.Label(
@@ -1046,7 +1046,7 @@ class ItemEditor(Gtk.Dialog):
         self.p_details.add(ph)
         pbox.add(self.p_details)
         self.p_note = Gtk.Label(
-            label="Prompts work in front of an allowance or “Allowed”. While this block is set to “Blocked the whole time”, "
+            label="Prompts work in front of an allowance or “Allowed”. While this rule is set to “Blocked the whole time”, "
             "the stricter setting wins and the prompt is off.",
             xalign=0, wrap=True, max_width_chars=60,
         )
@@ -1104,7 +1104,7 @@ class ItemEditor(Gtk.Dialog):
         r2.add(Gtk.Label(label="minutes"))
         abox.add(r2)
         ah = Gtk.Label(
-            label="The block turns itself on at these times and off again afterwards. Leave it switched off in the list. "
+            label="The rule turns itself on at these times and off again afterwards. Leave it switched off in the list. "
             "If the computer was off at the start time, it still turns on for what is left of the time.",
             xalign=0, wrap=True, max_width_chars=60,
         )
@@ -1151,12 +1151,12 @@ class ItemEditor(Gtk.Dialog):
         g.attach(label("Lock"), 0, row, 1, 1)
         g.attach(lbox, 1, row, 1, 1)
         row += 1
-        self.lock_hold = Gtk.CheckButton(label="Never unlock while this block is in force (only between its scheduled times)")
+        self.lock_hold = Gtk.CheckButton(label="Never unlock while this rule is in force (only between its scheduled times)")
         self.lock_hold.set_active(bool(lock and lock.get("hold_while_active")))
         g.attach(self.lock_hold, 1, row, 1, 1)
         row += 1
         lh = Gtk.Label(
-            label="A lock stops you loosening this block (removing sites, pausing, deleting) until it is opened. You can always add more.",
+            label="A lock stops you loosening this rule (removing sites, pausing, deleting) until it is opened. You can always add more.",
             xalign=0,
             wrap=True,
             max_width_chars=60,
@@ -1170,11 +1170,11 @@ class ItemEditor(Gtk.Dialog):
         g.attach(label("Block page"), 0, row, 1, 1)
         g.attach(self.reminders, 1, row, 1, 1)
         row += 1
-        self.dnd = Gtk.CheckButton(label="Do Not Disturb while this block is in force", active=bool((item or {}).get("dnd")))
+        self.dnd = Gtk.CheckButton(label="Do Not Disturb while this rule is in force", active=bool((item or {}).get("dnd")))
         g.attach(self.dnd, 1, row, 1, 1)
         row += 1
         self.blur = Gtk.CheckButton(
-            label="Blur images while this block is in force (when the image filter is set to work only with blocks)",
+            label="Blur images while this rule is in force (when the image filter is set to work only with rules)",
             active=bool((item or {}).get("image_blur")),
         )
         g.attach(self.blur, 1, row, 1, 1)
@@ -1197,7 +1197,7 @@ class ItemEditor(Gtk.Dialog):
         self.br_earn = Gtk.SpinButton.new_with_range(0, 480, 5)
         self.br_earn.set_value(br.get("earn_every", 0))
         erow = Gtk.Box(spacing=6)
-        for w in (Gtk.Label(label="…plus one more break for every"), self.br_earn, Gtk.Label(label="minutes the block is in force (0 = none)")):
+        for w in (Gtk.Label(label="…plus one more break for every"), self.br_earn, Gtk.Label(label="minutes the rule is in force (0 = none)")):
             erow.add(w)
         g.attach(erow, 1, row, 1, 1)
         self.show_all()
@@ -1267,7 +1267,7 @@ class ItemEditor(Gtk.Dialog):
         buf = self.targets.get_buffer()
         text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
         targets = model.split_targets(text)
-        name = self.name.get_text().strip() or (", ".join((targets.web + targets.presets)[:3]) or "Block")
+        name = self.name.get_text().strip() or (", ".join((targets.web + targets.presets)[:3]) or "Rule")
         new = model.new_item(name, targets, focus=self.focus.get_active())
         if self.item:
             # Keep fields this editor does not show.

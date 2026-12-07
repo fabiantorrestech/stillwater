@@ -607,7 +607,7 @@ def elapsed_text(item: dict[str, Any], now: datetime) -> str | None:
 
 
 ERROR_HINTS = {
-    "locked": "This would loosen a locked block. Open its lock first.",
+    "locked": "This would loosen a locked rule. Open its lock first.",
     "wrong_proof": "That was not right.",
     "rate_limited": "Too many wrong attempts. Try again later.",
     "not_running": "Stillwater's service is not running. Run: sudo systemctl start stillwaterd",

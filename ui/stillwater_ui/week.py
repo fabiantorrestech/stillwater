@@ -50,7 +50,7 @@ class WeekView(Gtk.Box):
         self.add(self.legend)
         note = Gtk.Label(
             label="Solid: blocked. Striped: allowance (blocks once the time is used up). Dotted outline: behind a gentle prompt. "
-            "Allow-list blocks (Monk mode) are shown as blocked. Turned-off blocks are not shown.",
+            "Allow-list rules (Monk mode) are shown as blocked. Turned-off rules are not shown.",
             xalign=0, wrap=True,
         )
         note.get_style_context().add_class("dim-label")

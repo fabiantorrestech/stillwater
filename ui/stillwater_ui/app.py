@@ -182,11 +182,11 @@ class ItemRow(Gtk.ListBoxRow):
 
     def _unlock(self, _b: Gtk.Button) -> None:
         if dialogs.run_unlock(self.win, self.win.client, self._target()):
-            dialogs.message(self.win, "Unlocked for 5 minutes", "You can loosen or delete this block now. It locks again by itself.")
+            dialogs.message(self.win, "Unlocked for 5 minutes", "You can loosen or delete this rule now. It locks again by itself.")
         self.win.refresh(True)
 
     def _delete(self, _b: Gtk.Button) -> None:
-        if not dialogs.confirm(self.win, f"Delete “{self.view['item']['name']}”?", "This removes the block and its settings.", "Delete"):
+        if not dialogs.confirm(self.win, f"Delete “{self.view['item']['name']}”?", "This removes the rule and its settings.", "Delete"):
             return
         dialogs.with_unlock(self.win, self.win.client, self._target(), lambda: self.win.client.delete_item(self.item_id))
         self.win.refresh(True)
@@ -209,7 +209,7 @@ class MainWindow(Gtk.ApplicationWindow):
         hb = Gtk.HeaderBar(show_close_button=True, title="Stillwater")
         self.set_titlebar(hb)
         new = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.BUTTON)
-        new.set_tooltip_text("New block")
+        new.set_tooltip_text("New rule")
         new.connect("clicked", lambda _b: self.edit_item(None))
         hb.pack_start(new)
         tmpl = Gtk.MenuButton(label="From template")
@@ -241,7 +241,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.add(outer)
 
         stack.add_titled(self._writer_page(), "writer", "Writer")
-        stack.add_titled(self._blocks_page(), "blocks", "Blocks")
+        stack.add_titled(self._blocks_page(), "blocks", "Rules")
         stack.add_titled(self._focus_page(), "focus", "Focus")
         from .stats import StatsPage
 
@@ -289,7 +289,7 @@ class MainWindow(Gtk.ApplicationWindow):
         top = nav_list(
             (
                 ("writer", "accessories-text-editor-symbolic", "Writer"),
-                ("blocks", "action-unavailable-symbolic", "Blocks"),
+                ("blocks", "action-unavailable-symbolic", "Rules"),
                 ("focus", "alarm-symbolic", "Focus"),
                 ("stats", "utilities-system-monitor-symbolic", "Stats"),
                 ("browsers", "web-browser-symbolic", "Browsers"),
@@ -428,11 +428,11 @@ class MainWindow(Gtk.ApplicationWindow):
             b.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
             b.set_always_show_image(True)
             bar.add(b)
-        self.view_week.set_tooltip_text("See when each block is in force this week")
+        self.view_week.set_tooltip_text("See when each rule is in force this week")
         box.add(bar)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.list.get_style_context().add_class("frame")
-        self.empty = dim("No blocks yet. Use + or a template, or start a focus session.")
+        self.empty = dim("No rules yet. Use + or a template, or start a focus session.")
         box.add(self.empty)
         from .week import WeekView
 
@@ -744,7 +744,7 @@ class MainWindow(Gtk.ApplicationWindow):
             ("family_dns", "Family-safe DNS (Cloudflare for Families) and block other DNS servers"),
             ("block_file_urls", "Block opening local files in the browser while blocking"),
             ("friend_is_master", "The friend password opens every lock"),
-            ("block_tamper_tools", "While a lock is closed, close tools that could undo blocks (Date & Time, Users, Timeshift, System Monitor)"),
+            ("block_tamper_tools", "While a lock is closed, close tools that could undo rules (Date & Time, Users, Timeshift, System Monitor)"),
         ):
             sw = Gtk.CheckButton(label=text)
             sw.connect("toggled", self._setting_toggled, key)
@@ -784,7 +784,7 @@ class MainWindow(Gtk.ApplicationWindow):
         row.add(self.s_browsers)
         box.add(row)
         row = Gtk.Box(spacing=8)
-        row.add(Gtk.Label(label="Warn before a scheduled block starts:"))
+        row.add(Gtk.Label(label="Warn before a scheduled rule starts:"))
         warn = Gtk.SpinButton.new_with_range(0, 60, 1)
         warn.connect("value-changed", self._setting_changed, "warn_before_block_minutes")
         self.s_widgets["warn_before_block_minutes"] = warn
@@ -868,7 +868,7 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(row)
 
         box.add(section("Blocklists from the web"))
-        box.add(dim("Use these in a block as preset:NAME. preset:adult is the everyday adult list (about 100 big sites and adult words); "
+        box.add(dim("Use these in a rule as preset:NAME. preset:adult is the everyday adult list (about 100 big sites and adult words); "
                     "preset:adult-mega is the complete, actively maintained list from StevenBlack/hosts. Every list is checked for updates weekly."))
         self.lists_label = Gtk.Label(xalign=0, wrap=True, selectable=True)
         box.add(self.lists_label)
@@ -880,7 +880,7 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(row)
 
         box.add(section("Backup & restore"))
-        box.add(dim("Saves every block and setting to a file (no passwords or keys). Restoring adds the blocks; locked blocks and locked settings are never loosened."))
+        box.add(dim("Saves every rule and setting to a file (no passwords or keys). Restoring adds the rules; locked rules and locked settings are never loosened."))
         row = Gtk.Box(spacing=8)
         b = Gtk.Button(label="Export backup…")
         b.connect("clicked", self._export_backup)
@@ -982,7 +982,7 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(row)
 
         box.add(section("Emergency stop"))
-        box.add(dim("Turns every block off at once. It needs every lock open — or the friend password, if it is a master key."))
+        box.add(dim("Turns every rule off at once. It needs every lock open — or the friend password, if it is a master key."))
         row = Gtk.Box(spacing=8)
         b = Gtk.Button(label="Emergency stop")
         b.get_style_context().add_class("destructive-action")
@@ -1274,7 +1274,7 @@ class MainWindow(Gtk.ApplicationWindow):
         s = dict(self._settings_cache)
         s["custom_lists"] = [l for l in s.get("custom_lists", []) if l["name"] != name] + [{"name": name, "url": url}]
         if dialogs.with_unlock(self, self.client, PROTECTION, lambda: self.client.update_settings(s)):
-            dialogs.message(self, "List added", f"Downloading it now. Use it in a block as preset:custom-{name}.")
+            dialogs.message(self, "List added", f"Downloading it now. Use it in a rule as preset:custom-{name}.")
         self._settings_cache = None
         self.refresh(True)
 
@@ -1321,7 +1321,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if fc.run() == Gtk.ResponseType.ACCEPT:
             try:
                 Path(fc.get_filename()).write_text(json.dumps(backup, indent=2) + "\n")
-                dialogs.message(self, "Backup saved", f"{len(backup.get('items', []))} blocks and all settings.")
+                dialogs.message(self, "Backup saved", f"{len(backup.get('items', []))} rules and all settings.")
             except OSError as e:
                 dialogs.message(self, "Could not save the backup", str(e), Gtk.MessageType.ERROR)
         fc.destroy()
@@ -1338,7 +1338,7 @@ class MainWindow(Gtk.ApplicationWindow):
             dialogs.message(self, "Not a Stillwater backup", str(e), Gtk.MessageType.ERROR)
             return
         d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, text="Restore this backup?")
-        d.format_secondary_text(f"It has {len(backup.get('items', []))} blocks. Keep your current blocks and add these, or replace the unlocked ones?")
+        d.format_secondary_text(f"It has {len(backup.get('items', []))} rules. Keep your current rules and add these, or replace the unlocked ones?")
         d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Replace", 2, "Add", Gtk.ResponseType.OK)
         resp = d.run()
         d.destroy()
@@ -1349,7 +1349,7 @@ class MainWindow(Gtk.ApplicationWindow):
         except DaemonError as e:
             dialogs.error(self, e)
             return
-        lines = [f"Added {len(r.get('created', []))} blocks.", "Settings restored." if r.get("settings_applied") else "Settings not changed."]
+        lines = [f"Added {len(r.get('created', []))} rules.", "Settings restored." if r.get("settings_applied") else "Settings not changed."]
         lines += [f"• {s}" for s in r.get("skipped", [])]
         dialogs.message(self, "Backup restored", "\n".join(lines))
         self._settings_cache = None
@@ -1452,7 +1452,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.refresh(True)
 
     def _emergency(self, _b: Gtk.Button) -> None:
-        if not dialogs.confirm(self, "Turn every block off?", "Everything stops blocking until you turn it back on.", "Stop everything"):
+        if not dialogs.confirm(self, "Turn every rule off?", "Everything stops blocking until you turn it back on.", "Stop everything"):
             return
         try:
             self.client.emergency_stop()
