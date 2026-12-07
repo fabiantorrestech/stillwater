@@ -35,7 +35,7 @@ You set up **rules**: what to block, when, where and how strictly. The enforceme
   | Window title | The window is minimised |
 
   `steam` covers Steam and the games it starts.
-- **When a rule applies:** always; at set times on each day of the week (as many time slots per day as you like, e.g. Saturday 12–2 AM, 5–5:30 AM and 10:30–11:59 PM); with a daily allowance ("30 minutes a day, then block"); or rotating ("10 minutes on, 50 off").
+- **When a rule applies:** always; at set times on each day of the week (up to 48 time slots a day, e.g. Saturday 12–2 AM, 5–5:30 AM and 10:30–11:59 PM), with exceptions on calendar dates (a day off for a holiday, other times on one day, or a one-off date); with a daily allowance ("30 minutes a day, then block"); or rotating ("10 minutes on, 50 off").
   - Allowance is only counted while you are actually using the site or app.
   - It is not counted while you are idle, unless audio is playing.
 - **Where a rule applies:** anywhere; only on some networks; or everywhere except some (`--only-on NET`, `--except-on NET`, `stillwaterctl where`). A network is a Wi-Fi network (its name and router) or a wired one (its router and address range), saved under Settings → Saved networks or with `stillwaterctl networks save`. Network passwords are never kept; what identifies a network is stored encrypted. By default, turning Wi-Fi off or unplugging ends an "only on" rule until you're back on that network; tick *Hardcore* (`--hold-offline`) and going offline doesn't end it: it holds until a different network is seen. Backups include saved networks only with a backup password you choose (they are encrypted with it); without one, restored rules keep everything else and you pick their networks again.
@@ -101,6 +101,8 @@ Then open **Stillwater** from the menu. A panel icon starts with your session. O
 ```sh
 stillwaterctl block reddit.com youtube.com/shorts kw:casino --for 2h
 stillwaterctl block preset:social --schedule "mon-fri 09:00-17:00" --lock cooldown:30m
+stillwaterctl block reddit.com --schedule "mon-fri 09:00-17:00" --off 2026-12-25 --on 2026-12-31@09:00-12:00
+stillwaterctl day 3 2027-01-01 off
 stillwaterctl block x.com --pomodoro 25/5x4
 stillwaterctl status
 ```

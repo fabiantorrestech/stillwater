@@ -17,6 +17,7 @@
 | Another DNS server or DNS-over-HTTPS | DoH off by policy; nft rejects other resolvers and the known DoH IPs | Only when family DNS is on |
 | A fake extension client on port 47600 | Port-to-process attestation; the daemon re-identifies the process | |
 | Loosen a locked item over the socket | Every change is classified by the daemon; loosening needs the lock open | |
+| Give a locked rule a day off (a whitelisted date), or cut time from a listed date | A schedule change is a tightening only if every moment ahead stays covered; checked against the routine and every listed date, including overnight ranges running into the next day | Dates in the past don't count. "Only outside its schedule" locks and "never while in force" do open on a day off that was set while the lock was open |
 | Brute-force the friend password | Argon2id hash; backoff that persists across restarts | |
 | Set a new friend password, then use it to end a device block, nuclear mode or a friend lock | While anything depends on the friend password, changing it needs the current one; a first one can't be set while any of them runs | Works from a text console too |
 | Wait for a recurring locked rule's run to end, then edit or delete it | Rules that start again (sign-in, wake, weekly, a future one-off) stay locked between runs and are never cleaned up | One-off rules are removed a day after they end |

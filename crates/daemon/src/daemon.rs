@@ -1254,7 +1254,15 @@ impl Daemon {
         Ok(())
     }
 
+    /// Calendar dates before this one no longer matter in a schedule
+    /// (yesterday still does: its overnight ranges reach into today).
+    fn dates_kept_from(&self, now: Timestamp) -> jiff::civil::Date {
+        let today = self.zoned(now).date();
+        today.yesterday().unwrap_or(today)
+    }
+
     fn create_item(&mut self, mut item: BlockItem, now: Timestamp) -> Res {
+        item.schedule.prune_dates_before(self.dates_kept_from(now));
         item.validate().map_err(|e| bad(e.to_string()))?;
         self.check_places(&mut item)?;
         if item.ends_at.is_some_and(|e| e <= now) {
@@ -1290,6 +1298,7 @@ impl Daemon {
     }
 
     fn update_item(&mut self, mut new: BlockItem, now: Timestamp) -> Res {
+        new.schedule.prune_dates_before(self.dates_kept_from(now));
         new.validate().map_err(|e| bad(e.to_string()))?;
         self.check_places(&mut new)?;
         self.check_presets(&new)?;
@@ -1306,7 +1315,7 @@ impl Daemon {
             (_, Some(_)) => Self::check_new_lock(&mut new, now)?,
             _ => {}
         }
-        let change = classify_item_update(&old, &new, now);
+        let change = classify_item_update(&old, &new, now, &self.tz);
         if change == Change::Loosen && old.is_locked(now, &self.tz) {
             return Err(locked(&format!("rule {} ({})", old.id, old.name)));
         }
@@ -2720,6 +2729,18 @@ impl Daemon {
         let cutoff = now
             .checked_sub(SignedDuration::from_hours(FINISHED_RETENTION_HOURS))
             .unwrap_or(now);
+        let keep_from = self.dates_kept_from(now);
+        let mut pruned = false;
+        for i in &mut self.state.items {
+            pruned |= i.schedule.prune_dates_before(keep_from);
+        }
+        if pruned {
+            self.state_rev += 1;
+            info!("dropped past dates from schedules");
+            if let Err(e) = self.store.save_state(&self.state) {
+                warn!(error = %e, "could not save state");
+            }
+        }
         let before = self.state.items.len();
         self.state
             .items
@@ -3275,6 +3296,76 @@ mod tests {
             r.ok(R::RequestUnlock { target: t }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
+    }
+
+    #[test]
+    fn locked_rule_refuses_a_day_off() {
+        use jiff::civil::date;
+        use stillwater_core::{Schedule, TimeRange, WeekSchedule};
+        // The rig's clock: Friday 2027-01-15 08:00 UTC.
+        let mut r = Rig::new();
+        let mut i = item("weekdays", &["x.com"]);
+        i.schedule = Schedule::Weekly(WeekSchedule::on_days(
+            &[0, 1, 2, 3, 4],
+            &[TimeRange::WHOLE_DAY],
+        ));
+        i.lock = Some(Lock::new(LockKind::OutsideSchedule).unwrap_or_else(|e| unreachable!("{e}")));
+        let id = r.create(i);
+        r.advance(1);
+        let with_date = |r: &Rig, d, ranges: Vec<TimeRange>| {
+            let mut i =
+                r.d.state
+                    .item(id)
+                    .cloned()
+                    .unwrap_or_else(|| unreachable!());
+            if let Schedule::Weekly(w) = &mut i.schedule {
+                w.dates.insert(d, ranges);
+            }
+            i
+        };
+        // Monday off: refused while locked.
+        let off = with_date(&r, date(2027, 1, 18), Vec::new());
+        assert_eq!(r.err(R::UpdateItem { item: off }), ErrorCode::Locked);
+        // Saturday extra: fine.
+        let sat = with_date(&r, date(2027, 1, 16), vec![TimeRange::WHOLE_DAY]);
+        r.ok(R::UpdateItem { item: sat });
+        // A date long past is dropped.
+        let past = with_date(&r, date(2027, 1, 1), Vec::new());
+        r.ok(R::UpdateItem { item: past });
+        let Some(Schedule::Weekly(w)) = r.d.state.item(id).map(|i| i.schedule.clone()) else {
+            unreachable!()
+        };
+        assert_eq!(
+            w.dates.keys().copied().collect::<Vec<_>>(),
+            vec![date(2027, 1, 16)]
+        );
+        // Taking the Saturday back out while locked is a loosening.
+        let mut back =
+            r.d.state
+                .item(id)
+                .cloned()
+                .unwrap_or_else(|| unreachable!());
+        if let Schedule::Weekly(w) = &mut back.schedule {
+            w.dates.clear();
+        }
+        assert_eq!(r.err(R::UpdateItem { item: back }), ErrorCode::Locked);
+        // Sunday the 17th: outside the schedule, so the lock is open; the
+        // Saturday is kept (its overnight ranges could reach into today).
+        r.advance(2 * 86_400);
+        let now = r.d.now();
+        assert!(
+            !r.d.state
+                .item(id)
+                .is_some_and(|i| i.is_locked(now, &TimeZone::UTC))
+        );
+        let dates = |r: &Rig| match r.d.state.item(id).map(|i| &i.schedule) {
+            Some(Schedule::Weekly(w)) => w.dates.len(),
+            _ => 99,
+        };
+        assert_eq!(dates(&r), 1);
+        // Monday: housekeeping drops it.
+        r.advance(86_400);
+        assert_eq!(dates(&r), 0);
     }
 
     #[test]

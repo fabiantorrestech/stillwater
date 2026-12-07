@@ -130,8 +130,14 @@ fn apps_change(old: &BlockItem, new: &BlockItem) -> Change {
 }
 
 /// Classify replacing `old` by `new` (same id). Lock *state* is ignored: the
-/// daemon carries it over and clients cannot set it.
-pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) -> Change {
+/// daemon carries it over and clients cannot set it. `tz` is the local time
+/// zone, in which a schedule's calendar dates are read.
+pub fn classify_item_update(
+    old: &BlockItem,
+    new: &BlockItem,
+    now: Timestamp,
+    tz: &jiff::tz::TimeZone,
+) -> Change {
     if old.kind != new.kind {
         return Change::Loosen;
     }
@@ -153,7 +159,10 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
     };
     let schedule = if old.schedule == new.schedule {
         Change::Neutral
-    } else if new.schedule.is_superset_of(&old.schedule) {
+    } else if new
+        .schedule
+        .is_superset_of(&old.schedule, &now.to_zoned(tz.clone()))
+    {
         Change::Tighten
     } else {
         Change::Loosen
@@ -481,26 +490,50 @@ mod tests {
         let mut b = a.clone();
         b.prompt = Some(p(10, 15));
         // Blocked the whole time: a prompt changes nothing.
-        assert_eq!(classify_item_update(&a, &b, now), Change::Neutral);
-        assert_eq!(classify_item_update(&b, &a, now), Change::Neutral);
+        assert_eq!(
+            classify_item_update(&a, &b, now, &TimeZone::UTC),
+            Change::Neutral
+        );
+        assert_eq!(
+            classify_item_update(&b, &a, now, &TimeZone::UTC),
+            Change::Neutral
+        );
         // With an allowance it is extra friction.
         a.allowance = Allowance::Daily {
             minutes: 30,
             period: crate::allowance::Period::Day,
         };
         b.allowance = a.allowance.clone();
-        assert_eq!(classify_item_update(&a, &b, now), Change::Tighten);
-        assert_eq!(classify_item_update(&b, &a, now), Change::Loosen);
+        assert_eq!(
+            classify_item_update(&a, &b, now, &TimeZone::UTC),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&b, &a, now, &TimeZone::UTC),
+            Change::Loosen
+        );
         let mut c = b.clone();
         c.prompt = Some(p(30, 10));
-        assert_eq!(classify_item_update(&b, &c, now), Change::Tighten);
-        assert_eq!(classify_item_update(&c, &b, now), Change::Loosen);
+        assert_eq!(
+            classify_item_update(&b, &c, now, &TimeZone::UTC),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&c, &b, now, &TimeZone::UTC),
+            Change::Loosen
+        );
         let mut d = c.clone();
         if let Some(p) = d.prompt.as_mut() {
             p.cooldown_secs = 3600;
         }
-        assert_eq!(classify_item_update(&c, &d, now), Change::Tighten);
-        assert_eq!(classify_item_update(&d, &c, now), Change::Loosen);
+        assert_eq!(
+            classify_item_update(&c, &d, now, &TimeZone::UTC),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&d, &c, now, &TimeZone::UTC),
+            Change::Loosen
+        );
     }
 
     #[test]
@@ -547,40 +580,50 @@ mod tests {
                 let other = with(a.clone(), p.clone());
                 // Anything to unlimited is refused while locked.
                 assert_eq!(
-                    classify_item_update(&other, &unlimited, now),
+                    classify_item_update(&other, &unlimited, now, &TimeZone::UTC),
                     Change::Loosen,
                     "{a:?} {p:?} -> unlimited"
                 );
                 assert_eq!(
-                    classify_item_update(&other, &unlimited_p, now),
+                    classify_item_update(&other, &unlimited_p, now, &TimeZone::UTC),
                     Change::Loosen,
                     "{a:?} {p:?} -> unlimited + prompt"
                 );
                 // Unlimited to a time allowance or none tightens.
                 assert_eq!(
-                    classify_item_update(&unlimited, &other, now),
+                    classify_item_update(&unlimited, &other, now, &TimeZone::UTC),
                     Change::Tighten,
                     "unlimited -> {a:?} {p:?}"
                 );
             }
             // Keeping the same prompt (or dropping it for a full block).
             assert_eq!(
-                classify_item_update(&unlimited_p, &with(a.clone(), Some(prompt.clone())), now),
+                classify_item_update(
+                    &unlimited_p,
+                    &with(a.clone(), Some(prompt.clone())),
+                    now,
+                    &TimeZone::UTC
+                ),
                 Change::Tighten,
                 "unlimited + prompt -> {a:?} + prompt"
             );
         }
         assert_eq!(
-            classify_item_update(&unlimited_p, &with(Allowance::None, None), now),
+            classify_item_update(
+                &unlimited_p,
+                &with(Allowance::None, None),
+                now,
+                &TimeZone::UTC
+            ),
             Change::Tighten
         );
         // A prompt in front of unlimited is stricter than none.
         assert_eq!(
-            classify_item_update(&unlimited, &unlimited_p, now),
+            classify_item_update(&unlimited, &unlimited_p, now, &TimeZone::UTC),
             Change::Tighten
         );
         assert_eq!(
-            classify_item_update(&unlimited_p, &unlimited, now),
+            classify_item_update(&unlimited_p, &unlimited, now, &TimeZone::UTC),
             Change::Loosen
         );
         // A looser prompt loosens, a stricter one tightens.
@@ -589,11 +632,11 @@ mod tests {
             p.per_day = 0;
         }
         assert_eq!(
-            classify_item_update(&unlimited_p, &looser, now),
+            classify_item_update(&unlimited_p, &looser, now, &TimeZone::UTC),
             Change::Loosen
         );
         assert_eq!(
-            classify_item_update(&looser, &unlimited_p, now),
+            classify_item_update(&looser, &unlimited_p, now, &TimeZone::UTC),
             Change::Tighten
         );
     }
@@ -607,8 +650,14 @@ mod tests {
             web_action: WebAction::Overlay,
             ..base.clone()
         };
-        assert_eq!(classify_item_update(&base, &overlay, now), Change::Loosen);
-        assert_eq!(classify_item_update(&overlay, &base, now), Change::Tighten);
+        assert_eq!(
+            classify_item_update(&base, &overlay, now, &TimeZone::UTC),
+            Change::Loosen
+        );
+        assert_eq!(
+            classify_item_update(&overlay, &base, now, &TimeZone::UTC),
+            Change::Tighten
+        );
         let close = BlockItem {
             app_action: AppAction::Close,
             ..base.clone()
@@ -617,10 +666,22 @@ mod tests {
             app_action: AppAction::Minimize,
             ..base.clone()
         };
-        assert_eq!(classify_item_update(&base, &close, now), Change::Tighten);
-        assert_eq!(classify_item_update(&close, &min, now), Change::Loosen);
-        assert_eq!(classify_item_update(&min, &base, now), Change::Tighten);
-        assert_eq!(classify_item_update(&base, &min, now), Change::Loosen);
+        assert_eq!(
+            classify_item_update(&base, &close, now, &TimeZone::UTC),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&close, &min, now, &TimeZone::UTC),
+            Change::Loosen
+        );
+        assert_eq!(
+            classify_item_update(&min, &base, now, &TimeZone::UTC),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&base, &min, now, &TimeZone::UTC),
+            Change::Loosen
+        );
     }
 
     #[test]
@@ -656,24 +717,45 @@ mod tests {
         a.web.block.insert(wp("reddit.com"));
         let mut b = a.clone();
         b.web.block.insert(wp("x.com"));
-        assert_eq!(classify_item_update(&a, &b, now()), Change::Tighten);
-        assert_eq!(classify_item_update(&b, &a, now()), Change::Loosen);
+        assert_eq!(
+            classify_item_update(&a, &b, now(), &TimeZone::UTC),
+            Change::Tighten
+        );
+        assert_eq!(
+            classify_item_update(&b, &a, now(), &TimeZone::UTC),
+            Change::Loosen
+        );
         let mut c = a.clone();
         c.enabled = false;
-        assert_eq!(classify_item_update(&a, &c, now()), Change::Loosen);
+        assert_eq!(
+            classify_item_update(&a, &c, now(), &TimeZone::UTC),
+            Change::Loosen
+        );
         let mut d = a.clone();
         d.name = "renamed".into();
-        assert_eq!(classify_item_update(&a, &d, now()), Change::Neutral);
+        assert_eq!(
+            classify_item_update(&a, &d, now(), &TimeZone::UTC),
+            Change::Neutral
+        );
         let mut e = a.clone();
         e.kind = ItemKind::Focus;
-        assert_eq!(classify_item_update(&a, &e, now()), Change::Loosen);
+        assert_eq!(
+            classify_item_update(&a, &e, now(), &TimeZone::UTC),
+            Change::Loosen
+        );
         let mut f = a.clone();
         f.allowance = Allowance::Daily {
             minutes: 30,
             period: crate::allowance::Period::Day,
         };
-        assert_eq!(classify_item_update(&a, &f, now()), Change::Loosen);
-        assert_eq!(classify_item_update(&f, &a, now()), Change::Tighten);
+        assert_eq!(
+            classify_item_update(&a, &f, now(), &TimeZone::UTC),
+            Change::Loosen
+        );
+        assert_eq!(
+            classify_item_update(&f, &a, now(), &TimeZone::UTC),
+            Change::Tighten
+        );
     }
 
     #[test]
@@ -828,11 +910,173 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(400))]
         #[test]
         fn tightening_never_unblocks(old in arb_item(), new in arb_item(), used in prop_oneof![Just(0u64), Just(400u64), Just(4000u64)]) {
-            let c = classify_item_update(&old, &new, now());
+            let c = classify_item_update(&old, &new, now(), &TimeZone::UTC);
             if c != Change::Loosen {
                 let before = blocked_set(&old, used);
                 let after = blocked_set(&new, used);
                 prop_assert!(before.is_subset(&after), "classified {:?} but unblocked {:?}", c, before.difference(&after).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    // ---- Calendar dates on a weekly schedule.
+
+    /// Monday 2026-12-07 10:00 UTC.
+    fn dates_now() -> Zoned {
+        jiff::civil::date(2026, 12, 7)
+            .at(10, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn with_dates(routine: &[usize], ranges: &[&str], dates: &[(i64, &[&str])]) -> BlockItem {
+        let r = |s: &str| s.parse::<TimeRange>().unwrap_or(TimeRange::WHOLE_DAY);
+        let rs: Vec<TimeRange> = ranges.iter().map(|s| r(s)).collect();
+        let mut w = WeekSchedule::on_days(routine, &rs);
+        let first = dates_now().date();
+        for (off, rs) in dates {
+            let d = first
+                .checked_add(jiff::Span::new().days(*off))
+                .unwrap_or(first);
+            w.dates.insert(d, rs.iter().map(|s| r(s)).collect());
+        }
+        let mut i = BlockItem::new(ItemId(1), "dates");
+        i.web.block.insert(wp("reddit.com"));
+        i.schedule = Schedule::Weekly(w);
+        i
+    }
+
+    #[test]
+    fn dates_while_locked() {
+        let now = dates_now();
+        let (ts, tz) = (now.timestamp(), now.time_zone());
+        let base = with_dates(&[0, 1, 2, 3, 4], &["09:00-17:00"], &[]);
+        // A day off (Friday the 11th) is a loosening, so a locked rule
+        // refuses it; taking it back is a tightening.
+        let off = with_dates(&[0, 1, 2, 3, 4], &["09:00-17:00"], &[(4, &[])]);
+        assert_eq!(classify_item_update(&base, &off, ts, tz), Change::Loosen);
+        assert_eq!(classify_item_update(&off, &base, ts, tz), Change::Tighten);
+        // Extra slots on a date tighten; removing slots from it loosens.
+        let extra = with_dates(&[0, 1, 2, 3, 4], &["09:00-17:00"], &[(5, &["10:00-12:00"])]);
+        assert_eq!(classify_item_update(&base, &extra, ts, tz), Change::Tighten);
+        assert_eq!(classify_item_update(&extra, &base, ts, tz), Change::Loosen);
+        // A day off in the past changes nothing that matters.
+        let past = with_dates(&[0, 1, 2, 3, 4], &["09:00-17:00"], &[(-3, &[])]);
+        assert_eq!(classify_item_update(&base, &past, ts, tz), Change::Tighten);
+        // The lock that opens outside the schedule opens on a day off, and
+        // `hold_while_active` doesn't hold it there.
+        let mut locked = off.clone();
+        locked.lock = Some(
+            crate::lock::Lock::new(crate::lock::LockKind::OutsideSchedule)
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        let day = |d: i8, h: i8| {
+            jiff::civil::date(2026, 12, d)
+                .at(h, 0, 0, 0)
+                .to_zoned(TimeZone::UTC)
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .timestamp()
+        };
+        // Thursday the 10th: closed during the routine, open before it.
+        assert!(!locked.is_locked(day(10, 8), tz));
+        assert!(locked.is_locked(day(10, 10), tz));
+        // Friday the 11th is a day off: open all day.
+        assert!(!locked.is_locked(day(11, 10), tz));
+        let mut held = off;
+        held.lock = Some({
+            let mut l = crate::lock::Lock::new(crate::lock::LockKind::Restart)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            l.hold_while_active = true;
+            l
+        });
+        assert_eq!(
+            held.lock_needs(day(10, 10), tz),
+            Some(crate::lock::LockNeeds::OutsideSchedule)
+        );
+        assert_eq!(
+            held.lock_needs(day(11, 10), tz),
+            held.lock.as_ref().map(|l| l.needs(day(11, 10)))
+        );
+    }
+
+    const DATE_RANGES: [&[&str]; 5] = [
+        &[],
+        &["09:00-17:00"],
+        &["22:00-02:00"],
+        &["00:00-24:00"],
+        &["12:00-13:00", "19:00-23:00"],
+    ];
+
+    fn arb_dated_item() -> impl Strategy<Value = BlockItem> {
+        (
+            0u8..4,
+            prop::collection::vec((-2i64..18, 0usize..DATE_RANGES.len()), 0..5),
+            any::<bool>(),
+            0u8..3,
+        )
+            .prop_map(|(routine, dates, enabled, allowance)| {
+                let dates: Vec<(i64, &[&str])> = dates
+                    .into_iter()
+                    .map(|(o, i)| (o, DATE_RANGES[i]))
+                    .collect();
+                let mut i = match routine {
+                    0 => with_dates(&[], &[], &dates),
+                    1 => with_dates(&[0, 1, 2, 3, 4], &["09:00-17:00"], &dates),
+                    2 => with_dates(&[4, 5], &["22:00-02:00"], &dates),
+                    _ => {
+                        let mut i = with_dates(&[], &[], &dates);
+                        if dates.is_empty() {
+                            i.schedule = Schedule::Always;
+                        }
+                        i
+                    }
+                };
+                i.enabled = enabled;
+                i.allowance = match allowance {
+                    0 => Allowance::None,
+                    1 => Allowance::Daily {
+                        minutes: 5,
+                        period: crate::allowance::Period::Day,
+                    },
+                    _ => Allowance::Unlimited,
+                };
+                i
+            })
+    }
+
+    /// Instants from `dates_now()` on, every 20 minutes for three weeks,
+    /// at which `item` blocks reddit.
+    fn blocked_instants(item: &BlockItem, used_secs: u64) -> BTreeSet<i64> {
+        let mut state = State::default();
+        state.items.push(item.clone());
+        let lib = PresetLibrary::new();
+        let page = Page::parse("https://reddit.com/", None).unwrap_or_else(|| unreachable!());
+        (0..(3 * 7 * 72))
+            .filter(|step| {
+                let z = dates_now()
+                    .checked_add(jiff::SignedDuration::from_mins(step * 20))
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+                let mut usage = UsageLedger::default();
+                usage.record(item.id, &item.allowance, used_secs, &z);
+                let eval = evaluate(&state, &usage, &z);
+                matches!(
+                    page_verdict(&state, &eval, &lib, &page),
+                    PageVerdict::Block { .. }
+                )
+            })
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        #[test]
+        fn tightening_dates_never_unblocks(old in arb_dated_item(), new in arb_dated_item(), used in prop_oneof![Just(0u64), Just(4000u64)]) {
+            let now = dates_now();
+            let c = classify_item_update(&old, &new, now.timestamp(), now.time_zone());
+            if c != Change::Loosen {
+                let before = blocked_instants(&old, used);
+                let after = blocked_instants(&new, used);
+                prop_assert!(before.is_subset(&after), "classified {:?} but unblocked at {:?}", c, before.difference(&after).take(3).collect::<Vec<_>>());
             }
         }
     }

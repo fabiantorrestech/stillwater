@@ -861,6 +861,148 @@
     "needs_networks": true,
     "hold_offline": true
    }
+  },
+  {
+   "name": "Test: weekdays, with days off and a short day",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [
+     "09:00-17:00"
+    ],
+    "tue": [
+     "09:00-17:00"
+    ],
+    "wed": [
+     "09:00-17:00"
+    ],
+    "thu": [
+     "09:00-17:00"
+    ],
+    "fri": [
+     "09:00-17:00"
+    ],
+    "sat": [],
+    "sun": [],
+    "dates": {
+     "2027-01-01": [],
+     "2027-12-24": [],
+     "2027-12-31": [
+      "09:00-12:00",
+      "22:00-02:00"
+     ]
+    }
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: only on some dates",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-video.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [],
+    "tue": [],
+    "wed": [],
+    "thu": [],
+    "fri": [],
+    "sat": [],
+    "sun": [],
+    "dates": {
+     "2027-03-13": [
+      "10:00-16:00"
+     ],
+     "2027-03-14": [
+      "22:00-06:00"
+     ]
+    }
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": []
+  },
+  {
+   "name": "Test: every night except holidays, outside its schedule",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-games.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [
+     "22:00-07:00"
+    ],
+    "tue": [
+     "22:00-07:00"
+    ],
+    "wed": [
+     "22:00-07:00"
+    ],
+    "thu": [
+     "22:00-07:00"
+    ],
+    "fri": [
+     "22:00-07:00"
+    ],
+    "sat": [
+     "22:00-07:00"
+    ],
+    "sun": [
+     "22:00-07:00"
+    ],
+    "dates": {
+     "2027-12-24": [],
+     "2027-12-25": [],
+     "2027-12-31": [
+      "23:30-07:00"
+     ]
+    }
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "lock": {
+    "kind": {
+     "type": "outside_schedule"
+    }
+   }
   }
  ]
 }

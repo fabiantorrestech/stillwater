@@ -492,7 +492,7 @@ mod tests {
                 .unwrap_or_else(|e| unreachable!("{e}"));
             let a = item_with(old.clone(), locked);
             let b = item_with(new.clone(), locked);
-            let c = crate::authz::classify_item_update(&a, &b, now.timestamp());
+            let c = crate::authz::classify_item_update(&a, &b, now.timestamp(), now.time_zone());
             prop_assert_eq!(c, places_change(&old, &new));
             if c != Change::Loosen {
                 for h in &situations {

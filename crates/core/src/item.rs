@@ -450,6 +450,7 @@ impl BlockItem {
         if let Some(p) = &self.prompt {
             p.validate()?;
         }
+        self.schedule.validate()?;
         if self.autostart.len() > 16 {
             return Err(PolicyError::Item("at most 16 autostart rules".into()));
         }

@@ -61,6 +61,21 @@ Allowances:
 - `daily`: `minutes` is 1 to the length of the `period` (1440 a day, 10080 a week, 44640 a month); anything else is refused with `bad_request` ("an allowance can't be more than 24 hours a day").
 - `unlimited`: allowed with no time budget while the block is in force. With a `prompt`, every visit goes through the prompt and ends after its `max_minutes`, with `per_day` and `cooldown_secs` honoured; it is never used up. Without a prompt the block blocks nothing. It is the loosest allowance: changing a locked block to it is a loosening.
 
+Weekly schedules:
+
+```json
+"schedule":{"type":"weekly",
+ "mon":["09:00-17:00"],"tue":["09:00-17:00"],"wed":[],"thu":[],"fri":["22:00-02:00"],"sat":[],"sun":[],
+ "dates":{"2026-12-25":[],"2026-12-31":["09:00-12:00","22:00-02:00"]}}
+```
+
+- Each weekday (`mon` … `sun`, missing = `[]`) lists `"HH:MM-HH:MM"` ranges, the routine. A range ending before it starts runs past midnight into the next day; `"00:00-24:00"` is the whole day. At most 48 ranges a day.
+- `dates` (optional, left out when empty) lists local calendar dates, `YYYY-MM-DD`, at most 366. On a listed date its ranges **replace** that weekday's routine: `[]` is a day off (the rule is not in force that day), and a date with ranges on a rule whose routine is empty is a one-off.
+- Overnight spill-over belongs to the day a range starts on. The early hours of a date are covered by that date's own ranges plus the overnight ranges of the day before, taken from that day's own entry if it is listed, otherwise from its routine. So with Friday `22:00-02:00`, a Saturday listed as `[]` is still covered 00:00–02:00; listing the Friday itself as `[]` removes both.
+- Dates and times are on the computer's local wall clock (a clock change shifts nothing). The daemon drops dates older than yesterday when a rule is saved and in its housekeeping.
+- On a locked rule a schedule change must keep everything ahead covered: the routine must cover at least what it did on every weekday, and every date listed before or after the change (and the day after it) at least as much from now on. Adding a day off or removing time from a date is a loosening (`locked`); adding a date with extra time, or removing a day off, is a tightening.
+- `scheduled {starts_in_minutes}` counts the dates too (within the next 7 days; `null` if nothing is due by then).
+
 **Item status** (`status` in item views, tagged by `type`): `disabled`, `finished`, `paused {until}`, `scheduled {starts_in_minutes}`, `allowed {remaining_secs}`, `unlimited`, `elsewhere`, `blocking {until}`, `gated {remaining_secs, sessions_left, wait_started?}`.
 
 - `unlimited`: in force with an unlimited allowance and no prompt; nothing is blocked or counted.

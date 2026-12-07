@@ -81,12 +81,22 @@ enum Cmd {
         /// Only on these days and times, e.g. "mon-fri 09:00-17:00".
         #[arg(long)]
         schedule: Option<String>,
+        /// A day off: the rule is not in force on this date (YYYY-MM-DD),
+        /// whatever its schedule says. Repeat for several.
+        #[arg(long, value_name = "DATE")]
+        off: Vec<String>,
+        /// A date with its own times instead of the schedule's:
+        /// `2026-12-31@09:00-12:00,22:00-02:00`, or just the date for the
+        /// whole day. Repeat for several. Without --schedule (and no
+        /// --off), the rule is only in force on these dates.
+        #[arg(long, value_name = "DATE[@RANGES]")]
+        on: Vec<String>,
         /// "Monk mode": block every website except the targets.
         #[arg(long)]
         focus: bool,
         /// Pomodoro: WORK/BREAK minutes x ROUNDS, e.g. 25/5x4. Add /LONG@EVERY for long breaks (25/5x8/15@4) and +manual to start each round yourself (`start-round ID`).
         /// Blocked while working, free during breaks.
-        #[arg(long, conflicts_with_all = ["schedule", "duration", "daily", "rotate"])]
+        #[arg(long, conflicts_with_all = ["schedule", "off", "on", "duration", "daily", "rotate"])]
         pomodoro: Option<String>,
         /// Cover blocked pages instead of replacing them with the block page.
         #[arg(long)]
@@ -143,6 +153,18 @@ enum Cmd {
         /// `block --hold-offline`).
         #[arg(long)]
         hold_offline: bool,
+    },
+    /// Set a rule's schedule on one calendar date: `day 3 2026-12-25 off`
+    /// (a day off), `day 3 2026-12-31 09:00-12:00,22:00-02:00` (these times
+    /// instead), `day 3 2026-12-31 all` (the whole day) or
+    /// `day 3 2026-12-25 routine` (back to the weekly schedule). On a
+    /// locked rule only changes that block more work.
+    Day {
+        id: u64,
+        /// YYYY-MM-DD
+        date: String,
+        /// off | all | routine | HH:MM-HH:MM[,HH:MM-HH:MM…]
+        times: String,
     },
     /// Website lists downloaded from the web: the complete adult list and
     /// your own (use them as `preset:NAME`).
@@ -770,6 +792,110 @@ fn parse_schedule(s: &str) -> Result<Schedule> {
     Ok(Schedule::Weekly(WeekSchedule::on_days(&days, &ranges)))
 }
 
+fn parse_date(s: &str) -> Result<jiff::civil::Date> {
+    s.trim()
+        .parse()
+        .map_err(|_| anyhow!("{s:?} is not a date; use YYYY-MM-DD, e.g. 2026-12-25"))
+}
+
+fn parse_ranges(s: &str) -> Result<Vec<TimeRange>> {
+    Ok(s.split(',').map(str::parse).collect::<Result<_, _>>()?)
+}
+
+/// What `--on`/`day` set a date to: `None` = back to the routine.
+fn parse_day_times(s: &str) -> Result<Option<Vec<TimeRange>>> {
+    Ok(match s.trim() {
+        "off" | "none" => Some(Vec::new()),
+        "all" | "whole" => Some(vec![TimeRange::WHOLE_DAY]),
+        "routine" | "default" => None,
+        t => Some(parse_ranges(t)?),
+    })
+}
+
+/// `--schedule`, `--off` and `--on` together. `None` when none is given.
+fn schedule_with_dates(
+    schedule: Option<&str>,
+    off: &[String],
+    on: &[String],
+) -> Result<Option<Schedule>> {
+    if off.is_empty() && on.is_empty() {
+        return schedule.map(parse_schedule).transpose();
+    }
+    let mut week = match schedule {
+        Some(s) => match parse_schedule(s)? {
+            Schedule::Weekly(w) => w,
+            _ => bail!("--off and --on need a weekly --schedule"),
+        },
+        // Only --on dates: a one-off. Otherwise all week, with days off.
+        None if off.is_empty() => WeekSchedule::default(),
+        None => WeekSchedule::on_days(&[0, 1, 2, 3, 4, 5, 6], &[TimeRange::WHOLE_DAY]),
+    };
+    for d in off {
+        week.dates.insert(parse_date(d)?, Vec::new());
+    }
+    for spec in on {
+        let (d, ranges) = match spec.split_once('@') {
+            Some((d, r)) => (d, parse_ranges(r)?),
+            None => (spec.as_str(), vec![TimeRange::WHOLE_DAY]),
+        };
+        if week.dates.insert(parse_date(d)?, ranges).is_some() {
+            bail!("{d} is given twice");
+        }
+    }
+    Ok(Some(Schedule::Weekly(week)))
+}
+
+/// A weekly schedule in a few words: days with the same times together,
+/// then the listed dates.
+fn schedule_lines(s: &Schedule) -> Vec<String> {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let Schedule::Weekly(w) = s else {
+        return Vec::new();
+    };
+    let times = |r: &[TimeRange]| {
+        if r.is_empty() {
+            "off".to_owned()
+        } else {
+            r.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let mut groups: Vec<(Vec<&str>, &[TimeRange])> = Vec::new();
+    for (d, name) in NAMES.iter().enumerate() {
+        let r = w.day(d);
+        if r.is_empty() {
+            continue;
+        }
+        match groups.iter_mut().find(|(_, g)| *g == r) {
+            Some((names, _)) => names.push(name),
+            None => groups.push((vec![name], r)),
+        }
+    }
+    let routine = if groups.is_empty() {
+        "only on the dates below".to_owned()
+    } else {
+        groups
+            .iter()
+            .map(|(names, r)| format!("{} {}", names.join(" "), times(r)))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut out = vec![format!("schedule: {routine}")];
+    if !w.dates.is_empty() {
+        out.push(format!(
+            "dates: {}",
+            w.dates
+                .iter()
+                .map(|(d, r)| format!("{} {} {}", d.strftime("%a"), d, times(r)))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    out
+}
+
 /// 24-hour clock, from the daemon's settings (12-hour until known).
 static CLOCK_24H: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Private windows are allowed (with the extension running in them).
@@ -972,6 +1098,9 @@ fn print_view(v: &ItemView) {
             ""
         },
     );
+    for line in schedule_lines(&i.schedule) {
+        println!("    {line}");
+    }
     print_cycle_and_autostart(v);
     print_places(v);
     let mut how = Vec::new();
@@ -1531,6 +1660,8 @@ fn run() -> Result<()> {
             no_intent,
             rotate,
             schedule,
+            off,
+            on,
             focus,
             pomodoro,
             overlay,
@@ -1604,8 +1735,8 @@ fn run() -> Result<()> {
                     blocked_minutes: b.parse()?,
                 };
             }
-            if let Some(s) = schedule {
-                item.schedule = parse_schedule(&s)?;
+            if let Some(s) = schedule_with_dates(schedule.as_deref(), &off, &on)? {
+                item.schedule = s;
             }
             if let Some(p) = &pomodoro {
                 let c = parse_pomodoro(p)?;
@@ -2199,6 +2330,33 @@ fn run() -> Result<()> {
                 print_view(&c.item(id)?);
             }
         }
+        Cmd::Day { id, date, times } => {
+            let date = parse_date(&date)?;
+            let times = parse_day_times(&times)?;
+            update(&mut c, id, |i| {
+                if i.schedule == Schedule::Always {
+                    i.schedule = Schedule::Weekly(WeekSchedule::on_days(
+                        &[0, 1, 2, 3, 4, 5, 6],
+                        &[TimeRange::WHOLE_DAY],
+                    ));
+                }
+                let Schedule::Weekly(w) = &mut i.schedule else {
+                    bail!("this rule has no weekly schedule");
+                };
+                match times {
+                    Some(r) => {
+                        w.dates.insert(date, r);
+                    }
+                    None => {
+                        w.dates.remove(&date);
+                    }
+                }
+                Ok(())
+            })?;
+            if !cli.json {
+                print_view(&c.item(id)?);
+            }
+        }
         Cmd::Export {
             file,
             with_networks,
@@ -2345,6 +2503,59 @@ mod tests {
         let mut item = BlockItem::new(ItemId(0), "x");
         item.allowance = parse_allowance("30h", None)?;
         assert!(item.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_dates() -> Result<()> {
+        use jiff::civil::date;
+        let r = |s: &str| s.parse::<TimeRange>().unwrap_or(TimeRange::WHOLE_DAY);
+        let Some(Schedule::Weekly(w)) = schedule_with_dates(
+            Some("mon-fri 09:00-17:00"),
+            &["2026-12-25".into()],
+            &[
+                "2026-12-31@09:00-12:00,22:00-02:00".into(),
+                "2027-01-02".into(),
+            ],
+        )?
+        else {
+            bail!("not weekly")
+        };
+        assert_eq!(w.mon, vec![r("09:00-17:00")]);
+        assert_eq!(w.dates.get(&date(2026, 12, 25)), Some(&Vec::new()));
+        assert_eq!(
+            w.dates.get(&date(2026, 12, 31)),
+            Some(&vec![r("09:00-12:00"), r("22:00-02:00")])
+        );
+        assert_eq!(
+            w.dates.get(&date(2027, 1, 2)),
+            Some(&vec![TimeRange::WHOLE_DAY])
+        );
+        // Only --on: a one-off; only --off: all week but those days.
+        let Some(Schedule::Weekly(once)) =
+            schedule_with_dates(None, &[], &["2027-01-02@20:00-21:00".into()])?
+        else {
+            bail!("not weekly")
+        };
+        assert!((0..7).all(|d| once.day(d).is_empty()));
+        let Some(Schedule::Weekly(holiday)) =
+            schedule_with_dates(None, &["2026-12-25".into()], &[])?
+        else {
+            bail!("not weekly")
+        };
+        assert_eq!(holiday.sun, vec![TimeRange::WHOLE_DAY]);
+        assert!(schedule_with_dates(None, &["2026-02-30".into()], &[]).is_err());
+        assert!(schedule_with_dates(None, &["2026-12-25".into()], &["2026-12-25".into()]).is_err());
+        assert_eq!(schedule_with_dates(None, &[], &[])?, None);
+        assert_eq!(parse_day_times("off")?, Some(Vec::new()));
+        assert_eq!(parse_day_times("routine")?, None);
+        assert!(parse_day_times("9-5").is_err());
+        let lines = schedule_lines(&Schedule::Weekly(w));
+        assert_eq!(lines[0], "schedule: Mon Tue Wed Thu Fri 09:00-17:00");
+        assert_eq!(
+            lines[1],
+            "dates: Fri 2026-12-25 off; Thu 2026-12-31 09:00-12:00, 22:00-02:00; Sat 2027-01-02 00:00-24:00"
+        );
         Ok(())
     }
 
