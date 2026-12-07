@@ -1,0 +1,41 @@
+# Roadmap
+
+Features considered for Stillwater after v0.1, drawn from Cold Turkey
+(Blocker 4.9.2, Writer, Micromanager) and DigitalZen. Work happens on the
+`feature/v0.2` branch, one milestone at a time.
+
+## Picked for v0.2
+
+| Milestone | Feature | Inspired by |
+|---|---|---|
+| V1 | Backup, export and import of settings and blocks | Cold Turkey, DigitalZen |
+| V1 | Exceptions for normal blocks in the editor; app picker (installed / running); export a block's list | Cold Turkey, DigitalZen |
+| V1 | Per-block action: redirect or overlay for sites, close or minimise for apps | DigitalZen |
+| V2 | Locks: restart lock, your-own-password lock, schedule lock, "no unlocking during active hours" | Cold Turkey, DigitalZen |
+| V2 | Pause friction: daily pause limit and a delay before a pause starts | DigitalZen |
+| V2 | Autostart: at sign-in / wake, once at a set time, daily at a time on chosen days | Cold Turkey 4.6 |
+| V3 | Allowance periods (day, week, month, rolling) and break types: delay, typed code, sessions per day, earned reward | Cold Turkey 4.6 |
+| V4 | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |
+| V4 | Optional on-screen countdown widget | DigitalZen |
+| V5 | Usage statistics (time per site and app, charts, export, retention) | Cold Turkey |
+| V6 | YouTube channel allowlist; hide YouTube comments / chat / sidebar; Reddit NSFW blocking | DigitalZen, Cold Turkey |
+| V6 | Monk mode for apps (allow only chosen apps) | Cold Turkey Micromanager, DigitalZen |
+| V7 | Block tamper tools while locked; protection levels; unsupported / extra-profile browser detection; browser allowlist | Cold Turkey, DigitalZen |
+| V8 | Device blocks ("Frozen Turkey"): lock screen, log out or shut down for a set time | Cold Turkey |
+| V9 | Writer mode: full-screen writing you can't leave until a goal is met | Cold Turkey Writer |
+
+## Not picked yet
+
+- Goals checklist in focus sessions (DigitalZen)
+- Launch apps and websites when a session starts (DigitalZen)
+- Custom block-page text and quotes
+- Different rules per user account on the machine (Cold Turkey Pro)
+- Pick websites from open browser tabs (DigitalZen)
+- Update checker, diagnostics recording, test-notification button (DigitalZen)
+- Code lock shown as an image so it can't be copied by OCR (DigitalZen)
+- "Pause for a cause" donation breaks (Cold Turkey)
+
+## Excluded
+
+Cloud sync, accounts, team focus, mobile apps, payments, money locks and
+"roast"/social-shame locks: Stillwater stays local and free.
