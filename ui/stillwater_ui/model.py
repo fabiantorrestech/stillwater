@@ -242,17 +242,34 @@ def make_range(start: int, end: int) -> str:
     return f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
 
 
-def weekly_slots(slots: dict[str, list[tuple[int, int]]]) -> dict[str, Any]:
-    """A weekly schedule with its own time slots on each day."""
+def weekly_slots(slots: dict[str, list[tuple[int, int]]], dates: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, Any]:
+    """A weekly schedule with its own time slots on each day, and
+    calendar dates (ISO "2026-12-25") whose own slots replace the routine
+    that day; no slots means a day off."""
     out: dict[str, Any] = {"type": "weekly"}
     for d in DAYS:
         ranges = [make_range(a, b) for a, b in sorted(slots.get(d, []))]
         if len(set(ranges)) != len(ranges):
             raise ValueError(f"{DAY_NAMES[d]} has the same time slot twice")
         out[d] = ranges
-    if not any(out[d] for d in DAYS):
-        raise ValueError("add at least one time slot, or choose “Always”")
+    if dates:
+        out["dates"] = {}
+        for day in sorted(dates):
+            ranges = [make_range(a, b) for a, b in sorted(dates[day])]
+            if len(set(ranges)) != len(ranges):
+                raise ValueError(f"{fmt_date(day)} has the same time slot twice")
+            out["dates"][day] = ranges
+    if not any(out[d] for d in DAYS) and not any((out.get("dates") or {}).values()):
+        raise ValueError("add at least one time slot or date, or choose “Always”")
     return out
+
+
+def fmt_date(iso_day: str) -> str:
+    """"2026-12-25" -> "Fri 25 Dec 2026"."""
+    try:
+        return datetime.strptime(iso_day, "%Y-%m-%d").strftime("%a %-d %b %Y")
+    except ValueError:
+        return iso_day
 
 
 def fmt_hm(minutes: int, clock_24h: bool | None = None) -> str:
@@ -552,7 +569,15 @@ def week_text(s: dict[str, Any], clock_24h: bool | None = None) -> list[str]:
                 break
         else:
             groups.append(([d], ranges))
-    return [f"{_day_span(days)} {', '.join(fmt_range(r, clock_24h) for r in ranges)}" for days, ranges in groups]
+    out = [f"{_day_span(days)} {', '.join(fmt_range(r, clock_24h) for r in ranges)}" for days, ranges in groups]
+    today = datetime.now().date().isoformat()
+    upcoming = sorted(d for d in (s.get("dates") or {}) if d >= today)
+    for d in upcoming[:3]:
+        ranges = s["dates"][d]
+        out.append(f"{fmt_date(d)} " + (", ".join(fmt_range(r, clock_24h) for r in ranges) if ranges else "off"))
+    if len(upcoming) > 3:
+        out.append(f"{len(upcoming) - 3} more dates")
+    return out
 
 
 def places_text(view: dict[str, Any]) -> str:
@@ -960,7 +985,8 @@ def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int
     if s.get("type") == "weekly":
         for d in range(-1, 7):  # the day before, for ranges past midnight
             day = start + timedelta(days=d)
-            for r in s.get(DAYS[d % 7], []):
+            listed = (s.get("dates") or {}).get(day.date().isoformat())
+            for r in (listed if listed is not None else s.get(DAYS[d % 7], [])):
                 a, b = (_hhmm(x) for x in r.split("-"))
                 t0 = day + timedelta(minutes=a)
                 t1 = day + timedelta(minutes=b if b > a else b + 1440)

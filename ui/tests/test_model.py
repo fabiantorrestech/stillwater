@@ -388,3 +388,24 @@ def test_session_names_stay_short():
     long = model.session_name(["a" * 100, "b" * 60, "c" * 60])
     assert long == "a" * 100 + " + 2 more"
     assert len(model.session_name(["x" * 200] * 5)) <= 200
+
+
+def test_dates_replace_the_routine():
+    s = model.weekly_slots({"mon": [(540, 1020)]}, {"2027-12-25": [], "2027-12-31": [(540, 720), (1320, 120)]})
+    assert s["dates"] == {"2027-12-25": [], "2027-12-31": ["09:00-12:00", "22:00-02:00"]}
+    # One-off dates only.
+    assert model.weekly_slots({}, {"2027-03-01": [(600, 660)]})["mon"] == []
+    with pytest.raises(ValueError):
+        model.weekly_slots({}, {"2027-03-01": []})
+    text = model.week_text(s, clock_24h=False)
+    assert "Sat 25 Dec 2027 off" in text
+    assert "Fri 31 Dec 2027 9:00 AM–12:00 PM, 10:00 PM–2:00 AM" in text
+
+
+def test_week_view_uses_dates():
+    start = datetime(2027, 12, 20).astimezone()  # a Monday
+    item = {"enabled": True, "schedule": {"type": "weekly", **{d: ["09:00-10:00"] for d in model.DAYS}, "dates": {"2027-12-22": [], "2027-12-23": ["13:00-14:00"]}}}
+    got = model.week_intervals(item, start)
+    assert (2, 540, 600) not in got  # Wednesday is a day off
+    assert (3, 780, 840) in got and (3, 540, 600) not in got  # Thursday has its own time
+    assert (0, 540, 600) in got

@@ -947,7 +947,7 @@ class WeekEditor(Gtk.Grid):
                         continue
                     self.add_slot(d, a, b)
                     loaded = True
-        if not loaded:
+        if not loaded and sched.get("type") != "weekly":
             for d in model.DAYS[:5]:
                 self.add_slot(d, 9 * 60, 17 * 60)
         for d in model.DAYS:
@@ -992,8 +992,111 @@ class WeekEditor(Gtk.Grid):
     def get_slots(self) -> dict[str, list[tuple[int, int]]]:
         return {d: [(r.pickers[0].get_minutes(), r.pickers[1].get_minutes()) for r in self._rows(d)] for d in model.DAYS}  # type: ignore[attr-defined]
 
-    def schedule(self) -> dict[str, Any]:
-        return model.weekly_slots(self.get_slots())
+    def schedule(self, dates: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, Any]:
+        return model.weekly_slots(self.get_slots(), dates)
+
+
+class DatesEditor(Gtk.Box):
+    """Calendar dates that differ from the weekly routine: a day off, or
+    a day with its own time slots (also one-off dates)."""
+
+    def __init__(self, schedule: dict[str, Any] | None) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.add(self.rows)
+        add = Gtk.Button(label="Add a date…", halign=Gtk.Align.START)
+        add.connect("clicked", lambda _b: self._pick_new())
+        self.add(add)
+        today = datetime.now().date().isoformat()
+        for day, ranges in sorted(((schedule or {}).get("dates") or {}).items()):
+            slots = []
+            for r in ranges:
+                try:
+                    slots.append(model.range_minutes(r))
+                except ValueError:
+                    continue
+            self.add_date(day, slots, past=day < today)
+
+    def _pick_new(self) -> None:
+        d = Gtk.Dialog(title="Add a date", transient_for=self.get_toplevel(), modal=True)
+        d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Add", Gtk.ResponseType.OK)
+        cal = Gtk.Calendar(margin=10)
+        d.get_content_area().add(cal)
+        d.show_all()
+        if d.run() == Gtk.ResponseType.OK:
+            y, m, day = cal.get_date()
+            iso = f"{y:04d}-{m + 1:02d}-{day:02d}"
+            if iso < datetime.now().date().isoformat():
+                message(d, "That date has passed", "Pick today or a later date.")
+            elif iso in self.dates():
+                message(d, "That date is already listed")
+            else:
+                self.add_date(iso, [])
+        d.destroy()
+
+    def add_date(self, day: str, slots: list[tuple[int, int]], past: bool = False) -> None:
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        row.day = day  # type: ignore[attr-defined]
+        head = Gtk.Box(spacing=8)
+        lab = Gtk.Label(xalign=0, width_chars=16)
+        lab.set_markup(f"<b>{GLib.markup_escape_text(model.fmt_date(day))}</b>" + (" (past)" if past else ""))
+        head.add(lab)
+        mode = Gtk.ComboBoxText()
+        mode.append("off", "Day off: not blocked")
+        mode.append("times", "Its own times:")
+        mode.set_active_id("times" if slots else "off")
+        head.add(mode)
+        add = Gtk.Button(label="Add time")
+        head.add(add)
+        rm = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        rm.set_relief(Gtk.ReliefStyle.NONE)
+        rm.set_tooltip_text("Remove this date (the routine applies again)")
+        rm.connect("clicked", lambda _b: row.destroy())
+        head.add(rm)
+        row.add(head)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_start=24)
+        row.add(box)
+        row.mode, row.box = mode, box  # type: ignore[attr-defined]
+
+        def add_slot(a: int, b: int) -> None:
+            r = Gtk.Box(spacing=6)
+            p1, p2 = TimePicker(a), TimePicker(b)
+            r.pickers = (p1, p2)  # type: ignore[attr-defined]
+            for w in (p1, Gtk.Label(label="to"), p2):
+                r.add(w)
+            x = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+            x.set_relief(Gtk.ReliefStyle.NONE)
+            x.connect("clicked", lambda _b: r.destroy())
+            r.add(x)
+            box.add(r)
+            r.show_all()
+
+        def changed(_w: Any = None) -> None:
+            times = mode.get_active_id() == "times"
+            box.set_visible(times)
+            add.set_visible(times)
+            if times and not box.get_children():
+                add_slot(9 * 60, 17 * 60)
+
+        add.connect("clicked", lambda _b: add_slot(9 * 60, 17 * 60))
+        for a, b in slots:
+            add_slot(a, b)
+        mode.connect("changed", changed)
+        self.rows.add(row)
+        row.show_all()
+        # Shown or hidden by the choice only, not by the dialog's show_all.
+        add.set_no_show_all(True)
+        box.set_no_show_all(True)
+        changed()
+
+    def dates(self) -> dict[str, list[tuple[int, int]]]:
+        out: dict[str, list[tuple[int, int]]] = {}
+        for row in self.rows.get_children():
+            if row.mode.get_active_id() == "off":  # type: ignore[attr-defined]
+                out[row.day] = []  # type: ignore[attr-defined]
+            else:
+                out[row.day] = [(r.pickers[0].get_minutes(), r.pickers[1].get_minutes()) for r in row.box.get_children()]  # type: ignore[attr-defined]
+        return out
 
 
 class ItemEditor(Gtk.Dialog):
@@ -1128,15 +1231,25 @@ class ItemEditor(Gtk.Dialog):
         sbox.add(self.always)
         sbox.add(self.weekly)
         sbox.add(self.week)
+        dl = Gtk.Label(xalign=0, margin_start=24, margin_top=6)
+        dl.set_markup("<b>Exceptions on dates</b> (holidays off, a different day, or one-off dates)")
+        sbox.add(dl)
+        self.dates = DatesEditor(sched)
+        self.dates.set_margin_start(24)
+        sbox.add(self.dates)
         wh = Gtk.Label(
-            label="A slot that ends earlier than it starts runs past midnight into the next day. A day with no slots isn't blocked.",
+            label="A slot that ends earlier than it starts runs past midnight into the next day. A day with no slots isn't blocked. "
+            "On a listed date, its own setting replaces the routine for that day.",
             xalign=0, wrap=True, max_width_chars=60, margin_start=24,
         )
         wh.get_style_context().add_class("dim-label")
         sbox.add(wh)
-        self.weekly.connect("toggled", lambda w: (self.week.set_sensitive(w.get_active()), wh.set_sensitive(w.get_active())))
-        self.week.set_sensitive(self.weekly.get_active())
-        wh.set_sensitive(self.weekly.get_active())
+        def weekly_on(on: bool) -> None:
+            for w in (self.week, wh, dl, self.dates):
+                w.set_sensitive(on)
+
+        self.weekly.connect("toggled", lambda w: weekly_on(w.get_active()))
+        weekly_on(self.weekly.get_active())
         self._cycle = sched if sched.get("type") == "cycle" else None
         if self._cycle:
             sbox.set_sensitive(False)
@@ -1481,7 +1594,7 @@ class ItemEditor(Gtk.Dialog):
         if self._cycle:
             new["schedule"] = self._cycle
         elif self.weekly.get_active():
-            new["schedule"] = self.week.schedule()
+            new["schedule"] = self.week.schedule(self.dates.dates())
         else:
             new["schedule"] = {"type": "always"}
         places = self.places.result()
