@@ -112,6 +112,26 @@ enum Cmd {
         /// app's windows are minimised.
         #[arg(long, requires = "focus")]
         monk_apps: bool,
+        /// Only in force on these saved networks (id or name; repeat for
+        /// several). See `networks list`.
+        #[arg(long = "only-on", conflicts_with = "except_on")]
+        only_on: Vec<String>,
+        /// In force everywhere except on these saved networks.
+        #[arg(long = "except-on")]
+        except_on: Vec<String>,
+    },
+    /// Saved networks, for blocks that depend on where you are.
+    #[command(subcommand)]
+    Networks(NetworksCmd),
+    /// Set where a block is in force: `where 3 anywhere`,
+    /// `where 3 only Office`, `where 3 except Home "Home 5G"`. On a locked
+    /// block only changes that keep it in force in more places work.
+    Where {
+        id: u64,
+        #[arg(value_parser = ["anywhere", "only", "except"])]
+        mode: String,
+        /// Saved networks (id or name).
+        networks: Vec<String>,
     },
     /// Website lists downloaded from the web: the complete adult list and
     /// your own (use them as `preset:NAME`).
@@ -120,13 +140,22 @@ enum Cmd {
     /// Save all settings and blocks to a file (or stdout). No secrets.
     Export {
         file: Option<std::path::PathBuf>,
+        /// Include saved networks, encrypted with a backup password you
+        /// type. Without it, blocks that use networks will need them
+        /// picked again after a restore.
+        #[arg(long)]
+        with_networks: bool,
     },
     /// Restore a backup made with `export`. Blocks are added; with
-    /// --replace, unlocked existing blocks are removed first.
+    /// --replace, unlocked existing blocks are removed first. A backup
+    /// with networks asks for its password.
     ImportBackup {
         file: std::path::PathBuf,
         #[arg(long)]
         replace: bool,
+        /// Restore without the saved networks (no password needed).
+        #[arg(long)]
+        skip_networks: bool,
     },
     /// Add every domain in a file (one per line, or hosts-file format) to an item.
     Import {
@@ -319,6 +348,39 @@ enum SessionCmd {
     },
     /// Close a session early.
     End { id: u64 },
+}
+
+#[derive(Debug, Subcommand)]
+enum NetworksCmd {
+    /// The current connection, Wi-Fi in range and the saved networks.
+    List {
+        /// Ask for a fresh Wi-Fi scan first.
+        #[arg(long)]
+        rescan: bool,
+    },
+    /// Save a network: KEY from `networks list`, or the current
+    /// connection when left out. No password is ever asked or stored.
+    Save {
+        key: Option<String>,
+        #[arg(long)]
+        label: String,
+    },
+    /// Add the access points of a Wi-Fi network in range to a saved
+    /// network with the same name (e.g. another room's router).
+    AddAccessPoints {
+        /// Saved network (id or name).
+        network: String,
+        key: Option<String>,
+    },
+    /// Give a saved network another name.
+    Rename {
+        network: String,
+        label: String,
+    },
+    /// Forget a saved network (refused while a locked block needs it).
+    Forget {
+        network: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -736,6 +798,7 @@ fn fmt_status(s: &ItemStatus) -> String {
         ),
         ItemStatus::Blocking { until: Some(t) } => format!("BLOCKING until {}", fmt_time(*t)),
         ItemStatus::Blocking { until: None } => "BLOCKING".into(),
+        ItemStatus::Elsewhere => "not here (not in force on this network)".into(),
         ItemStatus::Gated {
             remaining_secs,
             sessions_left,
@@ -877,6 +940,7 @@ fn print_view(v: &ItemView) {
         },
     );
     print_cycle_and_autostart(v);
+    print_places(v);
     let mut how = Vec::new();
     if i.web_action == stillwater_core::item::WebAction::Overlay {
         how.push("pages covered by an overlay");
@@ -952,6 +1016,198 @@ fn print_view(v: &ItemView) {
             } else {
                 format!(" — “{}”", s.intent)
             }
+        );
+    }
+}
+
+fn print_places(v: &ItemView) {
+    use stillwater_core::place::{PlaceMode, PlaceReason};
+    let Some(p) = &v.places else { return };
+    let names: Vec<String> = p
+        .networks
+        .iter()
+        .map(|n| {
+            if n.name.is_empty() || n.name == n.label {
+                n.label.clone()
+            } else {
+                format!("{} ({})", n.label, n.name)
+            }
+        })
+        .collect();
+    let where_ = match (p.mode, p.needs_networks) {
+        (_, true) => "everywhere until you pick its networks again".to_owned(),
+        (PlaceMode::Only, _) => format!("only on {}", names.join(", ")),
+        (PlaceMode::Except, _) => format!("everywhere except on {}", names.join(", ")),
+        (PlaceMode::Anywhere, _) => "everywhere".to_owned(),
+    };
+    let why = match p.reason {
+        PlaceReason::Anywhere | PlaceReason::NeedsNetworks => "",
+        PlaceReason::OnListed => " — on one of them now",
+        PlaceReason::NotOnListed => " — not on one of them now",
+        PlaceReason::HeldLastNetwork => {
+            " — network unknown; held because the last one was listed and it is locked"
+        }
+        PlaceReason::Unknown => " — network unknown",
+        PlaceReason::OnExcepted => " — on an excepted network now",
+        PlaceReason::NotOnExcepted => " — not on an excepted network",
+    };
+    println!("    where: {where_}{why}");
+}
+
+fn networks(c: &mut Client, rescan: bool) -> Result<stillwater_proto::NetworksView> {
+    let Reply::Networks(v) = c.call(&Request::ListNetworks { rescan })? else {
+        bail!("unexpected reply")
+    };
+    Ok(v)
+}
+
+/// A saved network by id or (case-insensitive) name.
+fn resolve_network(
+    saved: &[stillwater_proto::SavedNetworkView],
+    what: &str,
+) -> Result<stillwater_core::place::NetworkId> {
+    if let Some(n) = saved.iter().find(|n| n.id.0 == what) {
+        return Ok(n.id.clone());
+    }
+    let hits: Vec<_> = saved
+        .iter()
+        .filter(|n| n.label.eq_ignore_ascii_case(what))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => bail!("no saved network {what:?}; see `stillwaterctl networks list`"),
+        _ => bail!("several saved networks are called {what:?}; use the id"),
+    }
+}
+
+fn places_from(
+    c: &mut Client,
+    mode: stillwater_core::place::PlaceMode,
+    names: &[String],
+) -> Result<stillwater_core::place::Places> {
+    use stillwater_core::place::{PlaceMode, Places};
+    if mode == PlaceMode::Anywhere {
+        return Ok(Places::default());
+    }
+    if names.is_empty() {
+        bail!("name at least one saved network");
+    }
+    let saved = networks(c, false)?.saved;
+    Ok(Places {
+        mode,
+        networks: names
+            .iter()
+            .map(|n| resolve_network(&saved, n))
+            .collect::<Result<_>>()?,
+        needs_networks: false,
+    })
+}
+
+/// The key of the current connection that can be saved.
+fn current_key(v: &stillwater_proto::NetworksView) -> Result<String> {
+    v.current
+        .iter()
+        .find(|c| c.can_save)
+        .map(|c| c.key.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "not connected to a network that can be identified; give a KEY from `networks list`"
+            )
+        })
+}
+
+fn print_networks(v: &stillwater_proto::NetworksView) {
+    use stillwater_proto::NetworkKind;
+    let st = &v.status;
+    println!(
+        "Network: {}",
+        if st.confirmed {
+            "identified"
+        } else if st.connections.is_empty() {
+            "not connected (or unknown)"
+        } else {
+            "not sure"
+        }
+    );
+    if let Some(e) = &st.error {
+        println!("  detection problem: {e}");
+    }
+    let saved_label = |id: &Option<stillwater_core::place::NetworkId>| {
+        id.as_ref()
+            .and_then(|id| v.saved.iter().find(|s| &s.id == id))
+            .map(|s| s.label.clone())
+    };
+    let show = |c: &stillwater_proto::NetworkCandidate| {
+        let what = match c.kind {
+            NetworkKind::Wifi => format!(
+                "Wi-Fi {:?}{}, {} access point{}",
+                c.name,
+                c.signal.map(|s| format!(" ({s}%)")).unwrap_or_default(),
+                c.bssids.len(),
+                if c.bssids.len() == 1 { "" } else { "s" }
+            ),
+            NetworkKind::Wired => format!(
+                "{} — gateway {} on {}",
+                c.name,
+                c.gateway_ip.as_deref().unwrap_or("?"),
+                c.subnet.as_deref().unwrap_or("?")
+            ),
+        };
+        let saved = match (saved_label(&c.saved_as), saved_label(&c.partly_saved_as)) {
+            (Some(l), _) => format!(" [saved as {l}]"),
+            (None, Some(l)) => {
+                format!(" [new access point of {l}: `networks add-access-points {l:?}`]")
+            }
+            _ if !c.can_save => " [cannot be identified yet]".into(),
+            _ => String::new(),
+        };
+        println!("  {what}{saved}\n      key: {}", c.key);
+    };
+    println!("Connected:");
+    if v.current.is_empty() {
+        println!("  nothing");
+    }
+    v.current.iter().for_each(show);
+    if !v.nearby.is_empty() {
+        println!("In range:");
+        v.nearby.iter().for_each(show);
+    }
+    println!("Saved:");
+    if v.saved.is_empty() {
+        println!("  none yet — `stillwaterctl networks save --label Home` saves the current one");
+    }
+    for n in &v.saved {
+        let what = match n.kind {
+            NetworkKind::Wifi => format!(
+                "Wi-Fi {:?}, {} access point{}",
+                n.ssid.as_deref().unwrap_or(""),
+                n.bssids.len(),
+                if n.bssids.len() == 1 { "" } else { "s" }
+            ),
+            NetworkKind::Wired => format!(
+                "wired, gateway {} on {}",
+                n.gateway_ip.as_deref().unwrap_or("?"),
+                n.subnet.as_deref().unwrap_or("?")
+            ),
+        };
+        println!(
+            "  {} — {}{}{}\n      id: {}",
+            n.label,
+            what,
+            if n.here { " [here now]" } else { "" },
+            if n.used_by.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " [used by {}]",
+                    n.used_by
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
+            n.id
         );
     }
 }
@@ -1150,6 +1406,17 @@ fn run() -> Result<()> {
                         "not set"
                     }
                 );
+                if s.network.checked {
+                    let here: Vec<&str> = s.network.here.iter().map(|n| n.label.as_str()).collect();
+                    println!(
+                        "network: {}",
+                        match (s.network.confirmed, here.is_empty()) {
+                            (_, false) => format!("on {}", here.join(", ")),
+                            (true, true) => "not a saved network".to_owned(),
+                            (false, true) => "unknown (not connected, or not sure)".to_owned(),
+                        }
+                    );
+                }
                 if let Some(t) = s.nuclear_until {
                     println!("NUCLEAR MODE: no admin rights until {}", fmt_time(t));
                 }
@@ -1208,6 +1475,8 @@ fn run() -> Result<()> {
             blur,
             breaks,
             monk_apps,
+            only_on,
+            except_on,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
             if overlay {
@@ -1259,6 +1528,16 @@ fn run() -> Result<()> {
             item.dnd = dnd;
             item.image_blur = blur;
             item.monk_apps = monk_apps;
+            if !only_on.is_empty() {
+                item.places =
+                    places_from(&mut c, stillwater_core::place::PlaceMode::Only, &only_on)?;
+            } else if !except_on.is_empty() {
+                item.places = places_from(
+                    &mut c,
+                    stillwater_core::place::PlaceMode::Except,
+                    &except_on,
+                )?;
+            }
             if let Some(b) = &breaks {
                 item.breaks = Some(parse_breaks(b)?);
             }
@@ -1783,8 +2062,110 @@ fn run() -> Result<()> {
                 }
             }
         },
-        Cmd::Export { file } => {
-            let Reply::Backup { backup } = c.call(&Request::Export)? else {
+        Cmd::Networks(cmd) => match cmd {
+            NetworksCmd::List { rescan } => {
+                if rescan {
+                    // Results come in a few seconds after the scan starts.
+                    networks(&mut c, true)?;
+                    std::thread::sleep(Duration::from_secs(4));
+                }
+                let v = networks(&mut c, false)?;
+                if !cli.json {
+                    print_networks(&v);
+                }
+            }
+            NetworksCmd::Save { key, label } => {
+                let key = match key {
+                    Some(k) => k,
+                    None => current_key(&networks(&mut c, false)?)?,
+                };
+                let Reply::NetworkSaved { network } = c.call(&Request::SaveNetwork {
+                    key,
+                    label,
+                    add_to: None,
+                })?
+                else {
+                    bail!("unexpected reply")
+                };
+                if !cli.json {
+                    println!(
+                        "Saved {} (id {}). No password was read or stored.",
+                        network.label, network.id
+                    );
+                }
+            }
+            NetworksCmd::AddAccessPoints { network, key } => {
+                let v = networks(&mut c, false)?;
+                let id = resolve_network(&v.saved, &network)?;
+                let key = match key {
+                    Some(k) => k,
+                    None => current_key(&v)?,
+                };
+                let Reply::NetworkSaved { network } = c.call(&Request::SaveNetwork {
+                    key,
+                    label: String::new(),
+                    add_to: Some(id),
+                })?
+                else {
+                    bail!("unexpected reply")
+                };
+                if !cli.json {
+                    println!(
+                        "{} now has {} access points.",
+                        network.label,
+                        network.bssids.len()
+                    );
+                }
+            }
+            NetworksCmd::Rename { network, label } => {
+                let id = resolve_network(&networks(&mut c, false)?.saved, &network)?;
+                c.call(&Request::RenameNetwork { id, label })?;
+            }
+            NetworksCmd::Forget { network } => {
+                let id = resolve_network(&networks(&mut c, false)?.saved, &network)?;
+                c.call(&Request::ForgetNetwork { id })?;
+                if !cli.json {
+                    println!(
+                        "Forgotten. Blocks left without networks are in force everywhere until you pick new ones."
+                    );
+                }
+            }
+        },
+        Cmd::Where {
+            id,
+            mode,
+            networks: names,
+        } => {
+            let mode = match mode.as_str() {
+                "only" => stillwater_core::place::PlaceMode::Only,
+                "except" => stillwater_core::place::PlaceMode::Except,
+                _ => stillwater_core::place::PlaceMode::Anywhere,
+            };
+            let places = places_from(&mut c, mode, &names)?;
+            update(&mut c, id, |i| {
+                i.places = places;
+                Ok(())
+            })?;
+            if !cli.json {
+                print_view(&c.item(id)?);
+            }
+        }
+        Cmd::Export {
+            file,
+            with_networks,
+        } => {
+            let password = if with_networks {
+                let a = prompt_secret(
+                    "Backup password for the saved networks (at least 8 characters): ",
+                )?;
+                if prompt_secret("Again: ")? != a {
+                    bail!("the passwords differ");
+                }
+                Some(a)
+            } else {
+                None
+            };
+            let Reply::Backup { backup } = c.call(&Request::Export { password })? else {
                 bail!("unexpected reply")
             };
             let text = serde_json::to_string_pretty(&backup)? + "\n";
@@ -1802,16 +2183,32 @@ fn run() -> Result<()> {
                 None => print!("{text}"),
             }
         }
-        Cmd::ImportBackup { file, replace } => {
+        Cmd::ImportBackup {
+            file,
+            replace,
+            skip_networks,
+        } => {
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             let backup: stillwater_proto::Backup =
                 serde_json::from_str(&text).context("not a Stillwater backup file")?;
+            let password = if backup.networks.is_some() && !skip_networks {
+                Some(prompt_secret(
+                    "This backup holds saved networks. Backup password: ",
+                )?)
+            } else {
+                None
+            };
             let Reply::Imported {
                 created,
                 skipped,
                 settings_applied,
-            } = c.call(&Request::Import { backup, replace })?
+            } = c.call(&Request::Import {
+                backup,
+                replace,
+                password,
+                skip_networks,
+            })?
             else {
                 bail!("unexpected reply")
             };

@@ -5,6 +5,7 @@ mod daemon;
 mod device;
 mod guard;
 mod lists;
+mod netstore;
 mod nuclear;
 mod protect;
 mod secrets;
@@ -128,6 +129,7 @@ async fn run(args: Args) -> Result<()> {
         notifier: Box::new(stillwater_sys::notify::SessionNotifier::new(args.owner_uid)),
         sysconf: (!args.no_system_config)
             .then(|| crate::sysconfig::SystemConfig::new("/".into(), Box::new(SystemRunner))),
+        net: Box::new(stillwater_sys::netid::NmProbe::default()),
     };
     let mut daemon = Daemon::new(store, presets, args.owner_uid, backends)
         .context("loading state (refusing to start rather than lift blocks)")?;

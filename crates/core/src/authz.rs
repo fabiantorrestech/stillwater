@@ -222,6 +222,7 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         .join(opt_time_later_is_tighter(old.ends_at, new.ends_at))
         .join(paused)
         .join(lock_change(old.lock.as_ref(), new.lock.as_ref()))
+        .join(crate::place::places_change(&old.places, &new.places))
         .join(flag(old.image_blur, new.image_blur))
         // More ways to turn on only tighten; dropping one loosens.
         .join(if old.autostart == new.autostart {
