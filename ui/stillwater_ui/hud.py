@@ -2,8 +2,12 @@
 open gentle-prompt session.
 
 A small translucent window that stays on top and lets clicks through to
-whatever is under it. Holding Ctrl+Shift makes it grabbable so it can be
-dragged (not Alt: the window manager uses Alt+drag itself); its position is remembered.
+whatever is under it. By default it sits in the top-right corner of the
+window you are using (the app or browser you let yourself into) and
+follows it; with no such window, the top-right corner of the screen.
+Holding Ctrl+Shift makes it grabbable so it can be dragged (not Alt: the
+window manager uses Alt+drag itself); a dragged position is remembered
+and then kept, until "Reset look and position" in Settings.
 """
 
 from __future__ import annotations
@@ -65,6 +69,7 @@ class Hud(Gtk.Window):
         self.pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
         GLib.timeout_add(1000, self._tick)
         GLib.timeout_add(40, self._watch_keys)
+        GLib.timeout_add(250, self._follow)
         self._tick()
 
     # drawing ---------------------------------------------------------------
@@ -136,6 +141,7 @@ class Hud(Gtk.Window):
 
     def _save_position(self) -> None:
         x, y = self.get_position()
+        self.cfg["x"], self.cfg["y"] = x, y  # stay here from now on
         p = model.hud_config_path()
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -144,17 +150,36 @@ class Hud(Gtk.Window):
             pass
 
     def _place(self) -> None:
-        try:
-            self.move(int(self.cfg["x"]), int(self.cfg["y"]))
-        except (KeyError, ValueError, TypeError):
-            mon = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0)
-            area = mon.get_workarea()
-            # Bottom right, clear of the notification pop-ups at the top.
-            w, h = self.get_size()
-            self.move(area.x + area.width - max(w, 320) - 24, area.y + area.height - max(h, 60) - 120)
+        if not self._pinned():
+            self._follow()
+        else:
+            try:
+                self.move(int(self.cfg["x"]), int(self.cfg["y"]))
+            except (KeyError, ValueError, TypeError):
+                pass
         self.placed = True
 
-    # content ---------------------------------------------------------------
+    def _pinned(self) -> bool:
+        """Whether you dragged the readout somewhere (then it stays there)."""
+        return "x" in self.cfg and "y" in self.cfg
+
+    def _follow(self) -> bool:
+        """Keep to the top-right corner of the window in use."""
+        if not self.get_visible() or self.drag is not None or self.grabbable or self._pinned():
+            return True
+        w, h = self.get_size()
+        area = _active_window_area()
+        if area is None:
+            mon = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0)
+            wa = mon.get_workarea()
+            area = (wa.x, wa.y, wa.width, wa.height)
+        x, y, aw, _ah = area
+        target = (x + aw - w - 16, y + 16)
+        if self.get_position() != target:
+            self.move(*target)
+        return True
+
+        # content ---------------------------------------------------------------
 
     def _reload_config(self) -> bool:
         """Pick up appearance changes made in Settings. True if changed."""
@@ -214,3 +239,28 @@ class Hud(Gtk.Window):
                 self._place()
             self._set_click_through(not self.grabbable)
         return True
+
+
+def _active_window_area() -> tuple[int, int, int, int] | None:
+    """(x, y, width, height) of the window you are using, unless it is the
+    desktop, a panel, or one of Stillwater's own windows."""
+    import os
+
+    try:
+        gi.require_version("Wnck", "3.0")
+        from gi.repository import Wnck
+    except (ImportError, ValueError):
+        return None
+    screen = Wnck.Screen.get_default()
+    if screen is None:
+        return None
+    screen.force_update()
+    win = screen.get_active_window()
+    if win is None or win.get_pid() == os.getpid() or win.is_minimized():
+        return None
+    if win.get_window_type() not in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG):
+        return None
+    if (win.get_class_group_name() or "").lower().startswith("stillwater"):
+        return None
+    x, y, w, h = win.get_client_window_geometry()
+    return (x, y, w, h) if w > 100 and h > 60 else None

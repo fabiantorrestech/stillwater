@@ -675,7 +675,8 @@ class MainWindow(Gtk.ApplicationWindow):
         sw.connect("toggled", self._setting_toggled, "usage_hud")
         self.s_widgets["usage_hud"] = sw
         box.add(sw)
-        box.add(dim("A small see-through panel that clicks through to what is under it. Hold Ctrl+Shift and drag it to move it."))
+        box.add(dim("A small see-through panel that clicks through to what is under it. It sits in the top-right corner of the "
+                    "window you are using and follows it. Hold Ctrl+Shift and drag it to keep it somewhere else instead."))
         exp = Gtk.Expander(label="Readout appearance")
         exp.add(self._hud_style_box())
         box.add(exp)

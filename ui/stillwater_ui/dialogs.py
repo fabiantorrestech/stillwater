@@ -10,7 +10,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GdkX11, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 from .client import Client, DaemonError  # noqa: E402
@@ -169,8 +169,16 @@ def _stopped(pid: int) -> bool:
     return stat[stat.rfind(")") + 2 :].startswith(("T", "t"))
 
 
-def held_windows() -> list[Any]:
-    """Windows of apps Stillwater is holding behind a gentle prompt."""
+def _comm(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError:
+        return ""
+
+
+def held_windows(app: str | None = None) -> list[Any]:
+    """Windows of apps Stillwater is holding behind a gentle prompt (only
+    those of `app`, a process name, if given)."""
     try:
         gi.require_version("Wnck", "3.0")
         from gi.repository import Wnck
@@ -180,17 +188,36 @@ def held_windows() -> list[Any]:
     if screen is None:
         return []
     screen.force_update()
-    return [w for w in screen.get_windows() if w.get_pid() > 0 and _stopped(w.get_pid())]
+    out = []
+    for w in screen.get_windows():
+        pid = w.get_pid()
+        if pid > 0 and _stopped(pid) and (app is None or _comm(pid) == app[:15]):
+            out.append(w)
+    return out
 
 
-def hide_held_windows() -> list[Any]:
-    """Minimise the windows of held apps, so nothing of them shows until the
-    prompt is answered. Returns the windows hidden."""
-    wins = held_windows()
-    for w in wins:
-        if not w.is_minimized():
-            w.minimize()
-    return wins
+def app_window_area(app: str) -> tuple[int, int, int, int] | None:
+    """(x, y, width, height) of the largest visible window of a held app,
+    or None if it has no window yet (it was paused as it started)."""
+    best = None
+    for w in held_windows(app):
+        if w.is_minimized():
+            continue
+        x, y, width, height = w.get_geometry()
+        if width > 50 and height > 50 and (best is None or width * height > best[2] * best[3]):
+            best = (x, y, width, height)
+    return best
+
+
+def center_on(d: Gtk.Window, area: tuple[int, int, int, int] | None) -> None:
+    """Put a window in the middle of `area` (the app it is about), or in
+    the middle of the screen."""
+    if area is None:
+        d.set_position(Gtk.WindowPosition.CENTER)
+        return
+    x, y, w, h = area
+    dw, dh = d.get_size()
+    d.move(x + max(0, (w - dw) // 2), y + max(0, (h - dh) // 2))
 
 
 def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any], app: str | None = None) -> bool:
@@ -204,13 +231,13 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
     except DaemonError as e:
         error(parent, e)
         return False
+    proc = app
     if app:
         app = app_display_name(app)
     title = f"{app} is paused by Stillwater" if app else f"“{item['name']}”: are you sure?"
     d = Gtk.Dialog(title=title, transient_for=parent, modal=parent is not None)
     if app:
         d.set_keep_above(True)
-        d.set_position(Gtk.WindowPosition.CENTER)
         d.set_urgency_hint(True)
         d.set_icon_name("stillwater")
     d.add_buttons("Never mind", Gtk.ResponseType.CANCEL, "Go in", Gtk.ResponseType.OK)
@@ -280,16 +307,11 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
             return True
 
         watch[0] = GLib.timeout_add(2000, still_held)
-    hidden: list[Any] = []
-    if app:
-        hidden = hide_held_windows()
-
-        def keep_hidden() -> bool:
-            hidden.extend(w for w in hide_held_windows() if w not in hidden)
-            return True
-
-        hider = GLib.timeout_add(500, keep_hidden)
     d.show_all()
+    if proc:
+        # Front and centre over the app it is about (which stays in view,
+        # paused, behind it); the middle of the screen if it has no window.
+        center_on(d, app_window_area(proc))
     d.present()
     started = False
     while (answer := d.run()) == Gtk.ResponseType.OK:
@@ -303,22 +325,7 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
         GLib.source_remove(timer)
     if watch[0]:
         GLib.source_remove(watch[0])
-    if app:
-        GLib.source_remove(hider)
     d.destroy()
-    # Let in here, or the question closed because the app was let go some
-    # other way (the block page, the command line): show it again.
-    if hidden and (started or answer == Gtk.ResponseType.CLOSE):
-        # Bring the app back once the daemon has let it carry on.
-        def restore() -> bool:
-            for w in hidden:
-                try:
-                    w.unminimize(GdkX11.x11_get_server_time(Gdk.get_default_root_window()))
-                except Exception:  # noqa: BLE001 - the window may be gone
-                    pass
-            return False
-
-        GLib.timeout_add(1500, restore)
     return started
 
 
