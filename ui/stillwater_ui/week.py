@@ -204,8 +204,11 @@ class WeekView(Gtk.Box):
             key, r, which = edge
             a, b = model.range_minutes(r)
             edge_m = a if which == "start" else (b if b else 1440)
+            # The fixed end, as seen in this column (an overnight slot's
+            # other end is on the other day: the column's edge).
+            fixed = (0 if which == "end" else 1440) if b < a else (a if which == "end" else b)
             self._drag = {"mode": "resize", "col": col, "key": key, "range": r, "which": which,
-                          "m0": a if which == "end" else b, "m1": edge_m, "orig": edge_m, "moved": False}
+                          "m0": fixed, "m1": edge_m, "orig": edge_m, "moved": False}
         else:
             self._drag = {"mode": "new", "col": col, "m0": self._snap(minute), "m1": self._snap(minute), "moved": False,
                           "ev": ev.copy()}
@@ -336,7 +339,7 @@ class WeekView(Gtk.Box):
         width = w.get_allocated_width()
         col_w = (width - LABEL_W - 4) / 7
         grid_h = 24 * HOUR_H
-        lane_w = max(3.0, (col_w - DAY_PAD * 2) / self._lanes())
+        lane_w = max(0.5, (col_w - DAY_PAD * 2) / self._lanes())  # never past the day's column
         self._geo = (col_w, lane_w, grid_h)
         now = datetime.now().astimezone()
         start = model.week_start(now) + timedelta(weeks=self.offset)

@@ -68,6 +68,7 @@ class SessionHelper:
         _gsettings("set", DND_SCHEMA, DND_KEY, saved)
         model.save_prefs(dnd_saved=None)
 
+    @model.keep_timer
     def _tick(self) -> bool:
         try:
             views = self.client.status().get("items", [])

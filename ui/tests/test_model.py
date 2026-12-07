@@ -505,3 +505,23 @@ def test_browsed_snap_launcher_names_the_program(tmp_path):
     q = tmp_path / "q.desktop"
     q.write_text('[Desktop Entry]\nExec="/opt/My App/myapp" --flag %F\n')
     assert model.pattern_for_file(str(q)) == "exe:myapp"
+
+
+def test_pass2_fixes():
+    # Commas inside keywords and titles are kept; domains still split.
+    t = model.split_targets("kw:buy now, pay later\ntitle:Netflix, Inc\nreddit.com, x.com")
+    assert t.keywords == ["buy now, pay later"]
+    assert t.apps == ["title:Netflix, Inc"]
+    assert t.web == ["reddit.com", "x.com"]
+    # Pomodoro keeps Monk mode.
+    p = model.pomodoro("p", model.split_targets("docs.rs"), 25, 5, 2, datetime.now(timezone.utc), focus=True)
+    assert p["kind"] == "focus" and p["web"]["allow"] == ["docs.rs"]
+    # A timer callback that fails keeps running.
+    calls = []
+
+    @model.keep_timer
+    def tick():
+        calls.append(1)
+        raise AttributeError("boom")
+
+    assert tick() is True and calls == [1]

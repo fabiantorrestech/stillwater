@@ -38,6 +38,24 @@ def reveal(widget: Any) -> None:
     widget.set_no_show_all(True)
 
 
+def keep_timer(fn: Any) -> Any:
+    """For GLib timer callbacks: an unexpected error is printed and the
+    timer keeps running (GLib drops a timer whose callback raises)."""
+    import functools
+    import sys
+    import traceback
+
+    @functools.wraps(fn)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc(file=sys.stderr)
+            return True
+
+    return run
+
+
 def parse_hhmm(text: str) -> int | None:
     """"09:30" -> 570 minutes after midnight; None if not a time."""
     try:
@@ -64,12 +82,31 @@ class Targets:
     channels_allow: list[str] = field(default_factory=list)
 
 
+_NO_COMMA_SPLIT = ("kw:", "title:", "re:", "class:")
+
+
+def _target_lines(text: str) -> list[str]:
+    """One target per line; a line may also list several with commas,
+    except for kinds whose values can contain commas (keywords, titles,
+    regular expressions, window classes): those take the whole line."""
+    out: list[str] = []
+    for line in text.split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        if not s.lower().startswith(_NO_COMMA_SPLIT):
+            out.extend(p.strip() for p in s.split(",") if p.strip())
+        else:
+            out.append(s)
+    return out
+
+
 def split_targets(text: str) -> Targets:
     """One target per line (or comma-separated). Same prefixes as the CLI:
     kw:, preset:, yt:, exe:/flatpak:/class:/title:/steam; anything else is a
     website pattern. The daemon validates each one."""
     t = Targets()
-    for raw in re.split(r"[\n,]", text):
+    for raw in _target_lines(text):
         s = raw.strip()
         if not s or s.startswith("#"):
             continue
@@ -150,7 +187,7 @@ def exceptions_text(item: dict[str, Any]) -> str:
 
 
 def split_lines(text: str) -> list[str]:
-    return [s.strip() for s in re.split(r"[\n,]", text) if s.strip() and not s.strip().startswith("#")]
+    return [s for s in _target_lines(text) if not s.startswith("#")]
 
 
 # Background processes that are never worth blocking (running-app picker).
@@ -459,10 +496,11 @@ def pomodoro(
     long_break: int = 0,
     long_every: int = 0,
     auto_start: bool = True,
+    focus: bool = False,
 ) -> dict[str, Any]:
     if not (1 <= work <= 600 and 0 <= brk <= 600 and 1 <= rounds <= 48 and 0 <= long_break <= 600):
         raise ValueError("work 1–600 min, break 0–600 min, 1–48 rounds")
-    item = new_item(name, targets)
+    item = new_item(name, targets, focus=focus)
     total = 0
     for r in range(rounds):
         total += work
@@ -951,7 +989,7 @@ def render_readout(view: dict[str, Any], template: str, now: datetime) -> list[s
             continue
         try:
             text = line.format_map({**{n: "{" + n + "}" for n in names}, **vals})
-        except (ValueError, IndexError, KeyError):
+        except Exception:  # noqa: BLE001 - {rule.name} and the like: show the line as typed
             text = line
         if not text.strip():
             continue

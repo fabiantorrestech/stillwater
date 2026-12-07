@@ -48,7 +48,10 @@ class Client:
             raise NotRunning(str(e)) from e
         if not buf:
             raise NotRunning("no answer")
-        resp = json.loads(buf)
+        try:
+            resp = json.loads(buf)
+        except ValueError as e:  # a cut-off answer (the daemon restarting)
+            raise NotRunning("an incomplete answer") from e
         if resp.get("result") == "ok":
             return resp["reply"]
         raise DaemonError(resp.get("code", "internal"), resp.get("message", "unknown error"))

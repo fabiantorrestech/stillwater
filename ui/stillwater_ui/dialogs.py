@@ -254,7 +254,10 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
         box.add(intro)
     head = Gtk.Label(xalign=0)
     box.add(head)
-    min_chars = int(client.settings().get("min_intent_chars", 40)) if prompt.get("ask_intent", True) else 0
+    try:
+        min_chars = int(client.settings().get("min_intent_chars", 40)) if prompt.get("ask_intent", True) else 0
+    except DaemonError:
+        min_chars = 40 if prompt.get("ask_intent", True) else 0
     intent = Gtk.Entry(placeholder_text=f"What are you here to do? (at least {min_chars} characters)", activates_default=True, max_length=200, width_chars=50)
     counter = Gtk.Label(xalign=1)
     counter.get_style_context().add_class("dim-label")
@@ -1242,7 +1245,10 @@ class DatesEditor(Gtk.Box):
             if row.mode.get_active_id() == "off":  # type: ignore[attr-defined]
                 out[row.day] = []  # type: ignore[attr-defined]
             else:
-                out[row.day] = [(r.pickers[0].get_minutes(), r.pickers[1].get_minutes()) for r in row.box.get_children()]  # type: ignore[attr-defined]
+                slots = [(r.pickers[0].get_minutes(), r.pickers[1].get_minutes()) for r in row.box.get_children()]  # type: ignore[attr-defined]
+                if not slots:
+                    raise ValueError(f"{model.fmt_date(row.day)}: add a time, or choose “{self.off_label}”")  # type: ignore[attr-defined]
+                out[row.day] = slots  # type: ignore[attr-defined]
         return out
 
 
@@ -1283,6 +1289,15 @@ class AllowanceTimes(Gtk.Box):
         self._slot_key = key
         ticked = {self._renamed.get(k, k) for k, cb in self.boxes.items() if cb.get_active()}
         self._renamed = {}
+        # A slot retimed in the form (one range of a day replaced by
+        # another) keeps its tick.
+        old = {k for k in self.boxes}
+        new = {(d, r) for d, rs in slots.items() for r in rs}
+        for d in {k[0] for k in old | new}:
+            gone = [k for k in old - new if k[0] == d]
+            came = [k for k in new - old if k[0] == d]
+            if len(gone) == 1 and len(came) == 1 and gone[0] in ticked:
+                ticked.add(came[0])
         for c in self.checks.get_children():
             c.destroy()
         self.boxes = {}
@@ -1499,7 +1514,9 @@ class ItemEditor(Gtk.Dialog):
         view: dict[str, Any] | None = None,
         others: list[dict[str, Any]] | None = None,
     ) -> None:
-        super().__init__(title="Edit rule" if item else "New rule", transient_for=parent, modal=True)
+        # A template fills in a new rule: new rules have no id yet.
+        self.is_new = not (item or {}).get("id")
+        super().__init__(title="New rule" if self.is_new else "Edit rule", transient_for=parent, modal=True)
         if item:
             item = model.fold_cooldown(item)  # its old "wait after a visit" is a re-entry wait now
         self.set_default_size(560, 640)
@@ -1768,7 +1785,7 @@ class ItemEditor(Gtk.Dialog):
         self.p_wait, self.p_wait_unit = amount(pr.get("wait_secs", 15), ("sec", "min", "hours", "days"))
         self.p_max, self.p_max_unit = amount(int(pr.get("max_minutes", 15)) * 60, ("min", "hours"), 1440)
         self.p_max.set_range(1, 1440)
-        self.p_day = Gtk.SpinButton.new_with_range(0, 100, 1)
+        self.p_day = Gtk.SpinButton.new_with_range(0, 10000, 1)
         self.p_day.set_value(pr.get("per_day", 0))
         self.p_intent = Gtk.CheckButton(label="Ask what I'm there to do (shown on screen while I'm in)")
         self.p_intent.set_active(pr.get("ask_intent", True))
@@ -1920,9 +1937,18 @@ class ItemEditor(Gtk.Dialog):
         row += 1
 
         gap()
-        self.reminders = Gtk.Entry(hexpand=True, placeholder_text="e.g. Read a chapter; Go for a walk", text="; ".join((item or {}).get("reminders", [])))
+        # Reminders on the block page, one per line (they may contain ; or ,).
+        self.reminders = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=4, bottom_margin=4, left_margin=6)
+        self.reminders.get_buffer().set_text("\n".join((item or {}).get("reminders", [])))
+        rf = Gtk.Frame()
+        rf.add(self.reminders)
+        rbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        rbox.add(rf)
+        rh = Gtk.Label(label="Things to do instead, one per line, e.g. “Read a chapter”. Shown on the block page.", xalign=0, wrap=True, max_width_chars=60)
+        rh.get_style_context().add_class("dim-label")
+        rbox.add(rh)
         g.attach(label("Block page"), 0, row, 1, 1)
-        g.attach(self.reminders, 1, row, 1, 1)
+        g.attach(rbox, 1, row, 1, 1)
         row += 1
         self.dnd = Gtk.CheckButton(label="Do Not Disturb while this rule is in force", active=bool((item or {}).get("dnd")))
         g.attach(self.dnd, 1, row, 1, 1)
@@ -1963,6 +1989,7 @@ class ItemEditor(Gtk.Dialog):
         self._reenable_allowed()
         self._refresh_slots()
         self._start_state = self._fingerprint()
+        self.keep_open = False
         self.connect("response", self._on_response)
         self._dead = False
         self.connect("destroy", lambda _w: setattr(self, "_dead", True))
@@ -1999,6 +2026,9 @@ class ItemEditor(Gtk.Dialog):
         if response in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT) and self.changed():
             if not confirm(self, "Discard your changes?", "You haven't saved this rule. Close without saving?", "Discard"):
                 self.stop_emission_by_name("response")
+                # Escape and the window's ✕ still end run(): the caller asks
+                # this and runs the editor again.
+                self.keep_open = True
 
     # -- live week view ----------------------------------------------------
 
@@ -2063,7 +2093,7 @@ class ItemEditor(Gtk.Dialog):
             except ValueError:
                 pass
         d["autostart"] = rules
-        if rules and not self.item:
+        if rules and self.is_new:
             d["enabled"] = False
         return d
 
@@ -2139,7 +2169,7 @@ class ItemEditor(Gtk.Dialog):
         elif new_a > new_b:
             new_a, new_b = new_b, new_a  # an edge dragged past the other one
         new_a = min(new_a, 1440 - 15)
-        if new_a % 1440 == new_b % 1440:
+        if new_a == new_b or (new_a % 1440 == new_b % 1440 and not (new_a == 0 and new_b == 1440)):
             return
         row.pickers[0].set_minutes(new_a)
         row.pickers[1].set_minutes(new_b % 1440)
@@ -2155,6 +2185,10 @@ class ItemEditor(Gtk.Dialog):
             row.destroy()
             if len(key) == 3:
                 self.week._update_empty(key)
+            else:
+                drow = self.dates.row_for(key)
+                if drow is not None and not drow.box.get_children():
+                    drow.mode.set_active_id("off")  # nothing left that day: not blocked
             self._edited()
 
     def allowance_applies(self, key: str, rng: str) -> bool | None:
@@ -2472,7 +2506,8 @@ class ItemEditor(Gtk.Dialog):
             new["lock"] = lk
         else:
             new.pop("lock", None)
-        new["reminders"] = [r.strip() for r in self.reminders.get_text().split(";") if r.strip()]
+        rb = self.reminders.get_buffer()
+        new["reminders"] = [r.strip() for r in rb.get_text(rb.get_start_iter(), rb.get_end_iter(), False).split("\n") if r.strip()]
         if self.dnd.get_active():
             new["dnd"] = True
         else:
@@ -2518,7 +2553,7 @@ class ItemEditor(Gtk.Dialog):
             new["reenable"] = reenable
         if rules:
             new["autostart"] = rules
-            if not self.item:
+            if self.is_new:
                 new["enabled"] = False
         else:
             new.pop("autostart", None)

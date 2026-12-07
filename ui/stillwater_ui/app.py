@@ -1039,6 +1039,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # data ------------------------------------------------------------------
 
+    @model.keep_timer
     def refresh(self, force: bool = False) -> bool:
         try:
             st = self.client.status()
@@ -1351,7 +1352,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 model.hud_config_path().unlink()
             except OSError:
                 pass
-            dialogs.message(self, "Readout reset", "Reopen Settings to see the default values. The readout moves back to the bottom right next time it appears.")
+            dialogs.message(self, "Readout reset", "Reopen Settings to see the default values. The readout goes back to following the window you use, top right.")
             app = self.get_application()
             if isinstance(app, StillwaterApp) and app.hud is not None:
                 app.hud.placed = False
@@ -1495,6 +1496,8 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         try:
             backup = json.loads(Path(path).read_text())
+            if not isinstance(backup, dict) or not isinstance(backup.get("items", []), list):
+                raise ValueError("this file isn't a Stillwater backup")
         except (OSError, ValueError) as e:
             dialogs.message(self, "Not a Stillwater backup", str(e), Gtk.MessageType.ERROR)
             return
@@ -1536,7 +1539,7 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         s = dict(self._settings_cache)
         try:
-            minutes = self.s_lock_time.minutes()
+            minutes = self.s_lock_time.minutes() if kind in ("until", "cooldown") else 0
         except ValueError as e:
             dialogs.message(self, "Check the time", str(e))
             return
@@ -1653,7 +1656,13 @@ class MainWindow(Gtk.ApplicationWindow):
             pass
         view = next((v for v in self._views if item and v["item"]["id"] == item["id"]), None)
         ed = dialogs.ItemEditor(self, item or preset, sorted(names), client=self.client, view=view, others=[v["item"] for v in self._views])
-        while ed.run() == Gtk.ResponseType.OK:
+        while True:
+            resp = ed.run()
+            if resp != Gtk.ResponseType.OK:
+                if ed.keep_open:  # chose to keep editing in "Discard your changes?"
+                    ed.keep_open = False
+                    continue
+                break
             try:
                 new = ed.result()
             except ValueError as e:
@@ -1750,6 +1759,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     long_break=int(self.p_long.get_value()) if self.p_long_on.get_active() else 0,
                     long_every=int(self.p_every.get_value()) if self.p_long_on.get_active() else 0,
                     auto_start=not self.p_manual.get_active(),
+                    focus=focus,
                 )
             else:
                 item = model.new_item(f"Stopwatch: {name}", targets, focus=focus)
@@ -1909,6 +1919,7 @@ class StillwaterApp(Gtk.Application):
         else:
             self.show_window()
 
+    @model.keep_timer
     def _check_app_prompts(self) -> bool:
         """Ask about apps Stillwater paused behind a gentle prompt."""
         if self.asking:

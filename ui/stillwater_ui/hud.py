@@ -205,6 +205,7 @@ class Hud(Gtk.Window):
         self.queue_draw()
         return True
 
+    @model.keep_timer
     def _tick(self) -> bool:
         try:
             st = self.client.status()

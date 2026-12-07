@@ -248,3 +248,37 @@ def test_copy_another_rules_times(monkeypatch):
     out = e.result()["schedule"]
     assert out["dates"]["2030-01-07"] == ["09:00-10:00", "13:00-14:00"]  # a Monday: its usual slot plus the copied one
     e.destroy()
+
+
+def test_pass2_editor_fixes(monkeypatch):
+    Gtk = _gtk()
+    from stillwater_ui import dialogs, model
+
+    monkeypatch.setattr(Gtk.Dialog, "show_all", lambda self: None)
+    # A template (no id) is a new rule: with Autostart it starts switched off.
+    t = model.new_item("Social", model.split_targets("x.test")) | {"id": 0}
+    e = dialogs.ItemEditor(None, t, [])
+    assert e.is_new and e.get_title() == "New rule"
+    e.as_signin.set_active(True)
+    assert e.result()["enabled"] is False
+    e.destroy()
+    # "Its own times" with nothing in it is refused, not saved as a day off.
+    rule = dict(RULES[0], id=4, schedule={"type": "weekly", **{d: [] for d in model.DAYS}, "mon": ["09:00-17:00"],
+                                         "dates": {"2030-01-07": ["10:00-11:00"]}})
+    e = dialogs.ItemEditor(None, rule, [])
+    row = e.dates.row_for("2030-01-07")
+    for c in row.box.get_children():
+        c.destroy()
+    with pytest.raises(ValueError):
+        e.result()
+    e.destroy()
+    # Retiming a ticked slot in the form keeps its tick.
+    rule = dict(RULES[0], id=5, allowance={"type": "daily", "minutes": 30, "period": "day"},
+                schedule={"type": "weekly", **{d: [] for d in model.DAYS}, "mon": ["09:00-17:00"], "tue": ["09:00-17:00"]},
+                allowance_during={**{d: [] for d in model.DAYS}, "mon": ["09:00-17:00"]})
+    e = dialogs.ItemEditor(None, rule, [])
+    e._refresh_slots()
+    e.week._rows("mon")[0].pickers[1].set_minutes(18 * 60)
+    e._refresh_slots()
+    assert e.result()["allowance_during"]["mon"] == ["09:00-18:00"]
+    e.destroy()
