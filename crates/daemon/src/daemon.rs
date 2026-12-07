@@ -334,6 +334,9 @@ struct HeldApps {
     since: Timestamp,
     /// A Stillwater window opened the question.
     acked: bool,
+    /// A terminal program: closed rather than paused; the question stays
+    /// until it is answered, dismissed or times out.
+    closed: bool,
 }
 
 /// One paused process.
@@ -1062,6 +1065,7 @@ impl Daemon {
                     app: h.app.clone(),
                     since: h.since,
                     pids: h.pids.keys().copied().collect(),
+                    closed: h.closed,
                 })
                 .collect(),
             hosts_entries: self.hosts_entries,
@@ -2765,6 +2769,23 @@ impl Daemon {
                 .and_then(|f| f.rsplit('.').next())
                 .unwrap_or(&p.comm)
                 .to_owned();
+            // A program in a terminal can't be paused and carried on (its
+            // shell takes the terminal back): close it and ask; once let
+            // in, it is started again.
+            let in_terminal = self.backends.procs.stat(p.pid).is_some_and(|s| s.tty != 0);
+            if in_terminal && wait_left <= HOLD_MAX_WAIT_SECS {
+                info!(pid = p.pid, comm = %p.comm, %item, "closing a terminal program behind a gentle prompt");
+                self.terminate(p.pid, now);
+                let h = self.held.entry(item).or_insert_with(|| HeldApps {
+                    pids: BTreeMap::new(),
+                    app: name,
+                    since: now,
+                    acked: false,
+                    closed: true,
+                });
+                h.closed = true;
+                return;
+            }
             if wait_left <= HOLD_MAX_WAIT_SECS {
                 if self.backends.procs.signal(p.pid, Signal::SIGSTOP) {
                     info!(pid = p.pid, comm = %p.comm, %item, "holding app behind a gentle prompt");
@@ -2774,6 +2795,7 @@ impl Daemon {
                         app: name,
                         since: now,
                         acked: false,
+                        closed: false,
                     });
                     h.pids.insert(
                         p.pid,
@@ -2904,7 +2926,7 @@ impl Daemon {
                     }
                 }
             }
-            if h.pids.is_empty() {
+            if h.pids.is_empty() && !h.closed {
                 self.held.remove(&id);
                 continue;
             }
@@ -4949,6 +4971,64 @@ mod tests {
         assert_eq!(signals(&r), vec![(500, Signal::SIGSTOP)]);
         r.advance(HOLD_ACK_SECS + 2);
         assert!(signals(&r).contains(&(500, Signal::SIGTERM)));
+    }
+
+    #[test]
+    fn a_terminal_program_is_closed_and_asked_about() {
+        let mut r = Rig::new();
+        if let Ok(mut p) = r.procs.0.lock() {
+            p.procs.push(ProcInfo {
+                pid: 600,
+                uid: 1000,
+                comm: "claude".into(),
+                exe: Some("/home/u/.local/share/claude/versions/2.1".into()),
+                argv0: Some("claude".into()),
+                flatpak_id: None,
+            });
+            p.ttys.insert(600, 34816);
+        }
+        let mut i = item("ai", &[]);
+        i.apps
+            .insert(AppPattern::parse("exe:claude").unwrap_or(AppPattern::Steam));
+        i.allowance = stillwater_core::allowance::Allowance::Unlimited;
+        i.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 30,
+            ask_intent: false,
+            max_minutes: 10,
+            per_day: 0,
+            cooldown_secs: 0,
+        });
+        let id = r.create(i);
+        r.advance(1);
+        let signals = r
+            .procs
+            .0
+            .lock()
+            .map(|p| p.signals.clone())
+            .unwrap_or_default();
+        assert!(
+            signals
+                .iter()
+                .any(|(pid, s)| *pid == 600 && *s == Signal::SIGTERM)
+        );
+        assert!(!signals.iter().any(|(_, s)| *s == Signal::SIGSTOP));
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        assert_eq!(st.app_prompts.len(), 1);
+        assert!(st.app_prompts[0].closed && st.app_prompts[0].item == id);
+        // Answered: the question goes away; started again, it runs.
+        r.advance(30);
+        r.ok(R::StartSession {
+            id,
+            minutes: 5,
+            intent: String::new(),
+        });
+        r.advance(1);
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        assert_eq!(st.app_prompts.len(), 0);
     }
 
     #[test]

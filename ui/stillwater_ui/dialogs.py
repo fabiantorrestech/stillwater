@@ -222,7 +222,14 @@ def center_on(d: Gtk.Window, area: tuple[int, int, int, int] | None) -> None:
     d.move(x + max(0, (w - dw) // 2), y + max(0, (h - dh) // 2))
 
 
-def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any], app: str | None = None, pids: list[int] | None = None) -> bool:
+def gentle_prompt(
+    parent: Gtk.Window | None,
+    client: Client,
+    view: dict[str, Any],
+    app: str | None = None,
+    pids: list[int] | None = None,
+    closed: bool = False,
+) -> bool:
     """Let yourself in through a block's gentle prompt. With `app`, the
     question is about an app Stillwater is holding paused. True if a
     session started."""
@@ -236,7 +243,10 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
     proc = app
     if app:
         app = app_display_name(app)
-    title = f"{app} is paused by Stillwater" if app else f"“{item['name']}”: are you sure?"
+    if app and closed:
+        title = f"{app} asks first"
+    else:
+        title = f"{app} is paused by Stillwater" if app else f"“{item['name']}”: are you sure?"
     d = Gtk.Dialog(title=title, transient_for=parent, modal=parent is not None)
     if app:
         d.set_keep_above(True)
@@ -249,7 +259,8 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
         intro = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
         intro.set_markup(
             f"<b>{GLib.markup_escape_text(app)}</b> is part of “{GLib.markup_escape_text(item['name'])}”, which asks first. "
-            "Answer to let it carry on, or choose Never mind to close it."
+            + ("Answer to let it carry on, or choose Never mind to close it." if not closed else
+               "It runs in a terminal, so it was closed. Answer, then start it again in your terminal.")
         )
         box.add(intro)
     head = Gtk.Label(xalign=0)

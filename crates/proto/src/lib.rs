@@ -490,6 +490,11 @@ pub struct AppPromptView {
     /// The paused processes (so the question can sit over their window).
     #[serde(default)]
     pub pids: Vec<i32>,
+    /// A terminal program: it was closed, not paused (a paused terminal
+    /// job can't be carried on from outside its shell). Answer the
+    /// question, then start it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

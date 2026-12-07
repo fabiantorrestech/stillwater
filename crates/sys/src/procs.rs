@@ -46,6 +46,8 @@ pub struct ProcStat {
     /// Clock ticks after boot: with the pid, identifies one process even
     /// when pids are reused.
     pub start_time: u64,
+    /// Controlling terminal (`tty_nr`); 0 when the process has none.
+    pub tty: i64,
 }
 
 impl ProcStat {
@@ -61,9 +63,16 @@ pub fn parse_stat(text: &str) -> Option<ProcStat> {
     let rest = &text[text.rfind(')')? + 1..];
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.chars().next()?;
-    // Field 22 (starttime) is the 20th after the state (field 3).
-    let start_time = fields.nth(18)?.parse().ok()?;
-    Some(ProcStat { state, start_time })
+    let f: Vec<&str> = fields.collect();
+    // After the state: ppid, pgrp, session, tty_nr (field 7) …
+    let tty = f.get(3)?.parse().ok()?;
+    // Field 22 (starttime) is the 19th after the state (field 3).
+    let start_time = f.get(18)?.parse().ok()?;
+    Some(ProcStat {
+        state,
+        start_time,
+        tty,
+    })
 }
 
 /// Reads the real `/proc`. Needs root to resolve every process's `exe` and
@@ -238,6 +247,8 @@ pub struct FakeProcs {
     pub stopped: std::collections::BTreeSet<i32>,
     /// Start times by pid (0 when not given).
     pub start_times: std::collections::HashMap<i32, u64>,
+    /// Controlling terminals by pid (0 when not given).
+    pub ttys: std::collections::HashMap<i32, i64>,
 }
 
 impl ProcessTable for FakeProcs {
@@ -269,6 +280,7 @@ impl ProcessTable for FakeProcs {
                 'S'
             },
             start_time: self.start_times.get(&pid).copied().unwrap_or(0),
+            tty: self.ttys.get(&pid).copied().unwrap_or(0),
         })
     }
     fn alive(&self, pid: i32) -> bool {
@@ -320,7 +332,8 @@ mod tests {
             parse_stat(line),
             Some(ProcStat {
                 state: 'T',
-                start_time: 987_654
+                start_time: 987_654,
+                tty: 0
             })
         );
         assert!(parse_stat(line).is_some_and(|s| s.stopped()));
