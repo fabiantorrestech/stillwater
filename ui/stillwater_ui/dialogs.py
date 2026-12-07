@@ -1188,6 +1188,109 @@ class DatesEditor(Gtk.Box):
         return out
 
 
+class AllowanceTimes(Gtk.Box):
+    """When the allowance applies: during all of the rule's times, only in
+    some of its time slots (ticked), or at other times of your own."""
+
+    def __init__(self, during: dict[str, Any] | None) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=24)
+        self.all = Gtk.RadioButton.new_with_label(None, "in all of the rule's times")
+        self.some = Gtk.RadioButton.new_with_label_from_widget(self.all, "only in these time slots:")
+        self.other = Gtk.RadioButton.new_with_label_from_widget(self.all, "only at these times:")
+        self.checks = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12, margin_start=24)
+        self.custom = WeekEditor({"type": "weekly", **(during or {})} if during else {"type": "weekly"})
+        self.custom.set_margin_start(24)
+        self.custom_dates = DatesEditor(during or {})
+        self.custom_dates.set_margin_start(24)
+        self.none_note = Gtk.Label(label="(The rule has no time slots yet: set them under When, or use “only at these times”.)", xalign=0, margin_start=24)
+        self.none_note.get_style_context().add_class("dim-label")
+        for w in (self.all, self.some, self.checks, self.none_note, self.other, self.custom, self.custom_dates):
+            self.add(w)
+        self.boxes: dict[tuple[str, str], Gtk.CheckButton] = {}
+        self._slot_key: tuple[Any, ...] = ()
+        self._wanted = during
+        self._loaded = False
+        for w in (self.all, self.some, self.other):
+            w.connect("toggled", lambda _w: self._sync())
+        if during:
+            self.other.set_active(True)  # until the slots are known (refresh)
+        self._sync()
+
+    def refresh(self, slots: dict[str, list[str]]) -> None:
+        """The rule's own time slots now: weekday or ISO date -> ranges."""
+        key = tuple(sorted((d, tuple(r)) for d, r in slots.items()))
+        if key == self._slot_key:
+            return
+        self._slot_key = key
+        ticked = {k for k, cb in self.boxes.items() if cb.get_active()}
+        for c in self.checks.get_children():
+            c.destroy()
+        self.boxes = {}
+        if not self._loaded and self._wanted:
+            ticked, fits = self._ticks_for(self._wanted, slots)
+            if fits:
+                self.some.set_active(True)
+        self._loaded = True
+        order = model.days_in_order()
+        for d in sorted(slots, key=lambda d: (len(d) > 3, order.index(d) if d in order else 0, d)):
+            for r in slots[d]:
+                name = (d.title() if len(d) == 3 else model.fmt_date(d)) + " " + model.fmt_range(r)
+                cb = Gtk.CheckButton(label=name, active=(d, r) in ticked)
+                self.boxes[(d, r)] = cb
+                self.checks.add(cb)
+        self.checks.show_all()
+        self._sync()
+
+    @staticmethod
+    def _ticks_for(during: dict[str, Any], slots: dict[str, list[str]]) -> tuple[set[tuple[str, str]], bool]:
+        """Which slots `during` amounts to, and whether it is exactly that."""
+        ticked: set[tuple[str, str]] = set()
+        for d, ranges in slots.items():
+            src = (during.get("dates") or {}).get(d) if len(d) > 3 else during.get(d)
+            for r in ranges:
+                if src and r in src:
+                    ticked.add((d, r))
+        rebuilt = AllowanceTimes._during_from(ticked, slots)
+        same = all(sorted(rebuilt.get(d) or []) == sorted(during.get(d) or []) for d in model.DAYS)
+        same = same and (rebuilt.get("dates") or {}) == {k: v for k, v in (during.get("dates") or {}).items() if k in slots}
+        return ticked, same
+
+    @staticmethod
+    def _during_from(ticked: set[tuple[str, str]], slots: dict[str, list[str]]) -> dict[str, Any]:
+        out: dict[str, Any] = {d: [] for d in model.DAYS}
+        dates: dict[str, list[str]] = {}
+        for d, ranges in slots.items():
+            chosen = [r for r in ranges if (d, r) in ticked]
+            if len(d) > 3:
+                dates[d] = chosen  # empty: no allowance that day
+            else:
+                out[d] = chosen
+        if dates:
+            out["dates"] = dates
+        return out
+
+    def _sync(self) -> None:
+        self.checks.set_visible(self.some.get_active())
+        self.none_note.set_visible(self.some.get_active() and not self.boxes)
+        for w in (self.custom, self.custom_dates):
+            w.set_visible(self.other.get_active())
+            if self.other.get_active():
+                model.reveal(w)
+
+    def result(self) -> dict[str, Any] | None:
+        if self.all.get_active():
+            return None
+        if self.some.get_active():
+            slots = {d: [r for (dd, r) in self.boxes if dd == d] for d, _r in self.boxes}
+            ticked = {k for k, cb in self.boxes.items() if cb.get_active()}
+            if not ticked:
+                raise ValueError("tick at least one time slot for the allowance, or choose “in all of the rule's times”")
+            return self._during_from(ticked, slots)
+        sched = self.custom.schedule(self.custom_dates.dates())
+        sched.pop("type", None)
+        return sched
+
+
 class ItemEditor(Gtk.Dialog):
     """Create or edit a block. `result()` gives the item to send."""
 
@@ -1422,6 +1525,11 @@ class ItemEditor(Gtk.Dialog):
         for w in (self.a_rot, self.rot_on, Gtk.Label(label="min allowed, then"), self.rot_off, Gtk.Label(label="min blocked")):
             r2.add(w)
         abox.add(r2)
+        self.a_times = AllowanceTimes((item or {}).get("allowance_during"))
+        self.a_times.set_no_show_all(True)
+        abox.add(self.a_times)
+        for w in (self.a_none, self.a_unlimited, self.a_daily, self.a_rot):
+            w.connect("toggled", lambda _w: self._allowance_times_visible())
         gap()
         g.attach(label("Allowance"), 0, row, 1, 1)
         g.attach(abox, 1, row, 1, 1)
@@ -1629,6 +1737,8 @@ class ItemEditor(Gtk.Dialog):
         self._kind_changed()
         self._prompt_sensitive()
         # Closing without saving asks first if anything was changed.
+        self._allowance_times_visible()
+        self._refresh_slots()
         self._start_state = self._fingerprint()
         self.connect("response", self._on_response)
         self._dead = False
@@ -1726,9 +1836,33 @@ class ItemEditor(Gtk.Dialog):
             d["enabled"] = False
         return d
 
+    def _allowance_times_visible(self) -> None:
+        on = not self.a_none.get_active()
+        self.a_times.set_visible(on)
+        if on:
+            model.reveal(self.a_times)
+            self.a_times._sync()
+
+    def _refresh_slots(self) -> None:
+        """Keep the allowance's slot list in step with When."""
+        slots: dict[str, list[str]] = {}
+        if self.weekly.get_active() and not self._cycle:
+            try:
+                s = self.week.schedule(self.dates.dates())
+            except ValueError:
+                return
+            for d in model.DAYS:
+                if s.get(d):
+                    slots[d] = list(s[d])
+            for day, ranges in (s.get("dates") or {}).items():
+                if ranges:
+                    slots[day] = list(ranges)
+        self.a_times.refresh(slots)
+
     def _refresh_preview(self) -> bool:
         if self._dead:
             return False
+        self._refresh_slots()
         if not self.preview_btn.get_active():
             return True
         import json as _json
@@ -1839,6 +1973,11 @@ class ItemEditor(Gtk.Dialog):
         else:
             new["allowance"] = {"type": "none"}
         model.check_allowance(new["allowance"])
+        during = None if self.a_none.get_active() else self.a_times.result()
+        if during is None:
+            new.pop("allowance_during", None)
+        else:
+            new["allowance_during"] = during
         if self.p_on.get_active():
             new["prompt"] = {
                 "wait_secs": model.join_secs(int(self.p_wait.get_value()), self.p_wait_unit.get_active_id() or "sec"),

@@ -567,6 +567,8 @@ def schedule_text(item: dict[str, Any]) -> str:
         out.append(f"{fmt_minutes(a['minutes'])} a {a.get('period', 'day')}")
     elif a["type"] == "rolling":
         out.append(f"{fmt_minutes(a['minutes'])} in any {a['hours']} h")
+    if item.get("allowance_during") and a["type"] != "none":
+        out.append("allowance only " + ", ".join(week_text(item["allowance_during"])))
     if item.get("prompt"):
         out.append("gentle prompt")
     elif a["type"] == "rotate":
