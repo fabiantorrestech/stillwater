@@ -161,6 +161,7 @@ async fn run(args: Args) -> Result<()> {
     let (vcfg_tx, vcfg_rx) = watch::channel(stillwater_core::item::ImageFilter::default());
     if let Ok(mut h) = hub.lock() {
         h.vision_tx = Some(img_tx);
+        h.daemon_tx = Some(out_tx.clone());
     }
     tokio::spawn(vision::run(
         args.vision_socket.clone(),
@@ -210,6 +211,9 @@ async fn run(args: Args) -> Result<()> {
                     }
                     ToWatch::Display { display, .. } => { let _ = xcmd_tx.send(XCmd::SetDisplay(Some(display))); }
                     ToWatch::NoDisplay => { let _ = xcmd_tx.send(XCmd::SetDisplay(None)); }
+                    ToWatch::SessionResult { fid, ok, message } => {
+                        if let Ok(mut h) = hub.lock() { h.session_result(fid, ok, message); }
+                    }
                     ToWatch::PortOwner { port, pid, browser } => {
                         if let Ok(mut h) = hub.lock() { h.attest(port, pid, browser.as_deref()); }
                     }

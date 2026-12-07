@@ -124,6 +124,8 @@ pub struct Daemon {
     preset_dirs: Vec<std::path::PathBuf>,
     /// Bumped whenever presets are reloaded; sent to the watcher.
     presets_rev: u64,
+    /// When each item's gentle-prompt wait started.
+    prompt_opened: BTreeMap<ItemId, Timestamp>,
 }
 
 /// Daemon-side state of the watcher link.
@@ -230,6 +232,7 @@ impl Daemon {
             lists: crate::lists::Lists::disabled(),
             preset_dirs: Vec::new(),
             presets_rev: 0,
+            prompt_opened: BTreeMap::new(),
         })
     }
 
@@ -311,7 +314,7 @@ impl Daemon {
             Request::GetItem { id } => {
                 let eval = self.evaluation(now);
                 let item = self.state.item(id).ok_or_else(|| not_found(id))?;
-                Ok(Reply::Item(view(item, &eval, now)))
+                Ok(Reply::Item(self.view(item, &eval, now)))
             }
             Request::CreateItem { item } => self.create_item(item, now),
             Request::UpdateItem { item } => self.update_item(item, now),
@@ -398,6 +401,29 @@ impl Daemon {
                 backup: self.export(now),
             }),
             Request::Import { backup, replace } => self.import(backup, replace, now),
+            Request::OpenPrompt { id } => {
+                if self
+                    .state
+                    .item(id)
+                    .and_then(|i| i.prompt.as_ref())
+                    .is_none()
+                {
+                    return Err(bad("this block has no gentle prompt"));
+                }
+                Ok(Reply::Prompt {
+                    wait_left_secs: self.open_prompt(id, now),
+                })
+            }
+            Request::StartSession {
+                id,
+                minutes,
+                intent,
+            } => self.start_session(id, minutes, &intent, now),
+            Request::EndSession { id } => {
+                self.runtime.usage.sessions.remove(&id);
+                self.save_runtime(now);
+                Ok(Reply::Done)
+            }
             Request::Lists => Ok(Reply::Lists {
                 lists: self.lists.info(&self.state.settings),
             }),
@@ -409,6 +435,100 @@ impl Daemon {
                 Ok(Reply::Done)
             }
         }
+    }
+
+    fn view(&self, item: &BlockItem, eval: &Evaluation, now: Timestamp) -> ItemView {
+        let usage = &self.runtime.usage;
+        ItemView {
+            item: item.clone(),
+            status: eval
+                .status
+                .get(&item.id)
+                .cloned()
+                .unwrap_or(stillwater_core::ItemStatus::Disabled),
+            locked: item.is_locked(now),
+            used_secs: usage.used(item.id, &item.allowance, &self.zoned(now)),
+            session: usage
+                .sessions
+                .get(&item.id)
+                .filter(|s| s.until > now)
+                .cloned(),
+        }
+    }
+
+    /// Start (or keep) a gentle prompt's wait. Returns seconds still to wait.
+    fn open_prompt(&mut self, id: ItemId, now: Timestamp) -> u64 {
+        let Some(wait) = self
+            .state
+            .item(id)
+            .and_then(|i| i.prompt.as_ref())
+            .map(|p| i64::from(p.wait_secs))
+        else {
+            return 0;
+        };
+        // A wait started long ago (page left open, abandoned) starts over.
+        let stale = |t: &Timestamp| now.duration_since(*t).as_secs() > wait + 300;
+        if self.prompt_opened.get(&id).is_none_or(stale) {
+            self.prompt_opened.insert(id, now);
+        }
+        let since = self
+            .prompt_opened
+            .get(&id)
+            .map_or(0, |t| now.duration_since(*t).as_secs());
+        u64::try_from(wait - since).unwrap_or(0)
+    }
+
+    fn start_session(&mut self, id: ItemId, minutes: u32, intent: &str, now: Timestamp) -> Res {
+        let item = self.state.item(id).ok_or_else(|| not_found(id))?;
+        let prompt = item
+            .prompt
+            .clone()
+            .ok_or_else(|| bad("this block has no gentle prompt"))?;
+        let eval = self.evaluation(now);
+        match eval.status.get(&id) {
+            Some(stillwater_core::ItemStatus::Gated { .. }) => {}
+            Some(stillwater_core::ItemStatus::Allowed { .. }) => {
+                return Err(bad("a session is already open"));
+            }
+            _ => return Err(bad("this block is not letting anyone in right now")),
+        }
+        let max = stillwater_core::item::MAX_INTENT_CHARS as usize;
+        let min = (self.state.settings.min_intent_chars as usize).min(max);
+        let intent: String = intent.trim().chars().take(max).collect();
+        if prompt.ask_intent && intent.chars().count() < min.max(1) {
+            return Err(bad(format!(
+                "say what you are here to do in at least {min} characters"
+            )));
+        }
+        if minutes == 0 || minutes > prompt.max_minutes {
+            return Err(bad(format!("choose 1 to {} minutes", prompt.max_minutes)));
+        }
+        let waited = self
+            .prompt_opened
+            .get(&id)
+            .map(|t| now.duration_since(*t).as_secs());
+        // One second of slack for clock ticks between page and daemon.
+        if waited.is_none_or(|w| w + 1 < i64::from(prompt.wait_secs)) {
+            let left = self.open_prompt(id, now);
+            return Err(bad(format!("wait {left} more seconds")));
+        }
+        let until = now
+            .checked_add(SignedDuration::from_mins(i64::from(minutes)))
+            .map_err(internal)?;
+        let today = self.zoned(now).date();
+        self.runtime.usage.start_session(
+            id,
+            stillwater_core::allowance::Session {
+                started: now,
+                until,
+                intent: intent.clone(),
+            },
+            today,
+        );
+        self.prompt_opened.remove(&id);
+        self.save_runtime(now);
+        info!(item = %id, minutes, %intent, "prompt session started");
+        Ok(Reply::Done)
     }
 
     fn export(&self, now: Timestamp) -> Backup {
@@ -521,7 +641,7 @@ impl Daemon {
                 .state
                 .items
                 .iter()
-                .map(|i| view(i, &eval, now))
+                .map(|i| self.view(i, &eval, now))
                 .collect(),
             hosts_entries: self.hosts_entries,
             friend_password_set: self.friend.is_set(),
@@ -855,6 +975,12 @@ impl Daemon {
         for l in &new.custom_lists {
             l.validate().map_err(|e| bad(e.to_string()))?;
         }
+        if new.min_intent_chars > stillwater_core::item::MAX_INTENT_CHARS {
+            return Err(bad(format!(
+                "the shortest intent can be at most {} characters",
+                stillwater_core::item::MAX_INTENT_CHARS
+            )));
+        }
         if new.custom_lists.len() > stillwater_core::item::MAX_CUSTOM_LISTS {
             return Err(bad(format!(
                 "at most {} lists of your own",
@@ -1017,6 +1143,7 @@ impl Daemon {
 
         // Housekeeping.
         self.expire_codes(now);
+        self.end_sessions(now);
         self.clean_finished(now);
         if self
             .last_runtime_save
@@ -1285,6 +1412,37 @@ impl Daemon {
         self.pending_codes.retain(|_, c| c.expires > now);
     }
 
+    /// Close gentle-prompt sessions whose time is up, with a notice.
+    fn end_sessions(&mut self, now: Timestamp) {
+        let ended: Vec<(ItemId, String)> = self
+            .runtime
+            .usage
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.until <= now)
+            .map(|(id, s)| (*id, s.intent.clone()))
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        self.runtime.usage.end_sessions(now);
+        for (id, intent) in ended {
+            let name = self
+                .state
+                .item(id)
+                .map_or_else(String::new, |i| i.name.clone());
+            let body = if intent.is_empty() {
+                "Your session is over.".to_owned()
+            } else {
+                format!("Your session is over. You came to: {intent}")
+            };
+            self.backends
+                .notifier
+                .notify(&format!("Time's up: {name}"), &body, false);
+        }
+        self.save_runtime(now);
+    }
+
     fn clean_finished(&mut self, now: Timestamp) {
         let cutoff = now
             .checked_sub(SignedDuration::from_hours(FINISHED_RETENTION_HOURS))
@@ -1380,7 +1538,7 @@ impl Daemon {
                 let legit = self.state.item(item).is_some_and(|i| {
                     eval.status
                         .get(&item)
-                        .is_some_and(stillwater_core::ItemStatus::is_blocking)
+                        .is_some_and(stillwater_core::ItemStatus::blocks_apps)
                         && i.apps.iter().any(|a| !a.is_process_rule())
                 });
                 if let (true, Some(p)) = (legit, self.backends.procs.get(pid))
@@ -1403,6 +1561,24 @@ impl Daemon {
                 self.watch.extensions_at = Some(self.now());
                 None
             }
+            FromWatch::PromptOpened { item } => {
+                let now = self.now();
+                self.open_prompt(item, now);
+                None
+            }
+            FromWatch::StartSession {
+                fid,
+                item,
+                minutes,
+                intent,
+            } => {
+                let now = self.now();
+                let (ok, message) = match self.start_session(item, minutes, &intent, now) {
+                    Ok(_) => (true, String::new()),
+                    Err((_, m)) => (false, m),
+                };
+                Some(ToWatch::SessionResult { fid, ok, message })
+            }
             FromWatch::WhoOwnsPort { port } => {
                 let pid = stillwater_sys::net::local_tcp_owner(port);
                 let browser = pid
@@ -1416,18 +1592,6 @@ impl Daemon {
 
 fn not_found(id: ItemId) -> (ErrorCode, String) {
     (ErrorCode::NotFound, format!("no item {id}"))
-}
-
-fn view(item: &BlockItem, eval: &Evaluation, now: Timestamp) -> ItemView {
-    ItemView {
-        item: item.clone(),
-        status: eval
-            .status
-            .get(&item.id)
-            .cloned()
-            .unwrap_or(stillwater_core::ItemStatus::Disabled),
-        locked: item.is_locked(now),
-    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2008,6 +2172,69 @@ mod tests {
             list: vec![report(false)],
         });
         assert_eq!(notes.0.lock().map_or(0, |v| v.len()), 2);
+    }
+
+    #[test]
+    fn gentle_prompt_session() {
+        let mut r = Rig::new();
+        let mut i = item("yt", &["youtube.com"]);
+        i.prompt = Some(stillwater_core::item::Prompt {
+            wait_secs: 20,
+            ask_intent: true,
+            max_minutes: 15,
+            per_day: 1,
+        });
+        let id = r.create(i);
+        r.d.tick();
+        assert!(matches!(
+            r.get(id).status,
+            ItemStatus::Gated {
+                sessions_left: Some(1),
+                ..
+            }
+        ));
+        // No prompt opened yet, no intent, too long: refused.
+        let start = |m: u32, intent: &str| R::StartSession {
+            id,
+            minutes: m,
+            intent: intent.into(),
+        };
+        assert_eq!(r.err(start(5, "watch a lecture")), ErrorCode::BadRequest);
+        let Reply::Prompt { wait_left_secs } = r.ok(R::OpenPrompt { id }) else {
+            unreachable!()
+        };
+        assert_eq!(wait_left_secs, 20);
+        r.advance(10);
+        assert_eq!(r.err(start(5, "watch a lecture")), ErrorCode::BadRequest);
+        r.advance(10);
+        assert_eq!(r.err(start(5, "")), ErrorCode::BadRequest);
+        // 40 characters by default.
+        assert_eq!(r.err(start(5, "watch a lecture")), ErrorCode::BadRequest);
+        let long = "watch the linear algebra lecture for class";
+        assert_eq!(r.err(start(16, long)), ErrorCode::BadRequest);
+        let Reply::Settings { mut settings } = r.ok(R::GetSettings) else {
+            unreachable!()
+        };
+        settings.min_intent_chars = 10;
+        r.ok(R::UpdateSettings { settings });
+        r.ok(start(5, "watch a lecture"));
+        let v = r.get(id);
+        assert!(matches!(
+            v.status,
+            ItemStatus::Allowed {
+                remaining_secs: 300
+            }
+        ));
+        assert_eq!(
+            v.session.map(|s| s.intent).as_deref(),
+            Some("watch a lecture")
+        );
+        // Behind a prompt, sites stay reachable at the network level.
+        assert!(!r.hosts().contains("youtube.com"));
+        // Time's up: back behind the prompt, and the one visit is used.
+        r.advance(301);
+        r.d.tick();
+        assert!(r.get(id).status.is_blocking());
     }
 
     #[test]

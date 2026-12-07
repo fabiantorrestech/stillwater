@@ -97,6 +97,8 @@ function connect() {
     pending.clear();
     for (const resolve of pendingImages.values()) resolve("retry");
     pendingImages.clear();
+    for (const resolve of pendingSessions.values()) resolve({ ok: false, message: "Stillwater disconnected" });
+    pendingSessions.clear();
     scheduleReconnect();
   };
   ws.onerror = () => {};
@@ -134,6 +136,14 @@ async function onMessage(m) {
     case "ping":
       send({ type: "pong", nonce: m.nonce });
       break;
+    case "session_result": {
+      const resolve = pendingSessions.get(m.req);
+      if (resolve) {
+        pendingSessions.delete(m.req);
+        resolve({ ok: !!m.ok, message: m.message ?? "" });
+      }
+      break;
+    }
     case "image_verdict": {
       const resolve = pendingImages.get(m.req);
       if (resolve) {
@@ -207,6 +217,7 @@ function blockPageUrl(url, page, overlay = false) {
     p.set("item", String(page.item));
     p.set("name", page.name);
     if (page.until) p.set("until", page.until);
+    if (page.prompt) p.set("prompt", JSON.stringify(page.prompt));
     for (const r of page.reminders ?? []) p.append("r", r);
   }
   return `${BLOCK_PAGE}?${p}`;
@@ -336,6 +347,22 @@ async function shrink(blob) {
   return toBase64(await out.arrayBuffer());
 }
 
+const pendingSessions = new Map(); // req -> resolve
+
+function startSession(item, minutes, intent) {
+  return new Promise((resolve) => {
+    const req = ++reqSeq;
+    if (!send({ type: "start_session", req, item, minutes, intent })) {
+      resolve({ ok: false, message: "Stillwater is not connected" });
+      return;
+    }
+    pendingSessions.set(req, resolve);
+    setTimeout(() => {
+      if (pendingSessions.delete(req)) resolve({ ok: false, message: "No answer from Stillwater; try again" });
+    }, 10_000);
+  });
+}
+
 function askImage(data) {
   return new Promise((resolve) => {
     const req = ++reqSeq;
@@ -421,6 +448,14 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ src: null });
       }
     });
+    return true;
+  }
+  if (msg?.type === "open-prompt") {
+    send({ type: "open_prompt", item: Number(msg.item) });
+    return false;
+  }
+  if (msg?.type === "start-session") {
+    startSession(Number(msg.item), Number(msg.minutes), String(msg.intent ?? "")).then(sendResponse);
     return true;
   }
   if (msg?.type === "still-blocked") {

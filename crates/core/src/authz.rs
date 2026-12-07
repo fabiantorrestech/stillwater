@@ -147,8 +147,19 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         (_, AppAction::Close) | (AppAction::Minimize, AppAction::Auto) => Change::Tighten,
         _ => Change::Loosen,
     };
+    // A prompt in front of an allowance adds friction; a prompt in front of
+    // a flat block lets you in.
+    let gives_time = new.allowance != crate::allowance::Allowance::None;
+    let prompt = match (&old.prompt, &new.prompt) {
+        (a, b) if a == b => Change::Neutral,
+        (None, Some(_)) if gives_time => Change::Tighten,
+        (Some(_), None) if !gives_time => Change::Tighten,
+        (Some(a), Some(b)) if b.is_at_most(a) => Change::Tighten,
+        _ => Change::Loosen,
+    };
     flag(old.enabled, new.enabled)
         .join(web)
+        .join(prompt)
         .join(web_action)
         .join(app_action)
         .join(grow_set(&old.apps, &new.apps))
@@ -211,6 +222,15 @@ pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
         .join(grow_set(&old.custom_lists, &new.custom_lists))
         .join(image_filter_change(&old.image_filter, &new.image_filter))
         .join(warn)
+        .join(if new.min_intent_chars >= old.min_intent_chars {
+            if new.min_intent_chars == old.min_intent_chars {
+                Change::Neutral
+            } else {
+                Change::Tighten
+            }
+        } else {
+            Change::Loosen
+        })
 }
 
 #[cfg(test)]
@@ -231,6 +251,35 @@ mod tests {
     }
     fn now() -> Timestamp {
         Timestamp::from_second(1_800_000_000).unwrap_or(Timestamp::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn prompts() {
+        let now = Timestamp::UNIX_EPOCH;
+        let p = |wait, max| crate::item::Prompt {
+            wait_secs: wait,
+            ask_intent: true,
+            max_minutes: max,
+            per_day: 0,
+        };
+        let mut a = BlockItem::new(ItemId(1), "a");
+        let mut b = a.clone();
+        b.prompt = Some(p(10, 15));
+        // Flat block: adding a prompt lets you in.
+        assert_eq!(classify_item_update(&a, &b, now), Change::Loosen);
+        assert_eq!(classify_item_update(&b, &a, now), Change::Tighten);
+        // With an allowance it is extra friction.
+        a.allowance = Allowance::Daily {
+            minutes: 30,
+            period: crate::allowance::Period::Day,
+        };
+        b.allowance = a.allowance.clone();
+        assert_eq!(classify_item_update(&a, &b, now), Change::Tighten);
+        assert_eq!(classify_item_update(&b, &a, now), Change::Loosen);
+        let mut c = b.clone();
+        c.prompt = Some(p(30, 10));
+        assert_eq!(classify_item_update(&b, &c, now), Change::Tighten);
+        assert_eq!(classify_item_update(&c, &b, now), Change::Loosen);
     }
 
     #[test]
@@ -303,7 +352,10 @@ mod tests {
         e.kind = ItemKind::Focus;
         assert_eq!(classify_item_update(&a, &e, now()), Change::Loosen);
         let mut f = a.clone();
-        f.allowance = Allowance::Daily { minutes: 30 };
+        f.allowance = Allowance::Daily {
+            minutes: 30,
+            period: crate::allowance::Period::Day,
+        };
         assert_eq!(classify_item_update(&a, &f, now()), Change::Loosen);
         assert_eq!(classify_item_update(&f, &a, now()), Change::Tighten);
     }
@@ -391,8 +443,14 @@ mod tests {
                     };
                     i.allowance = match allowance {
                         0 => Allowance::None,
-                        1 => Allowance::Daily { minutes: 5 },
-                        _ => Allowance::Daily { minutes: 30 },
+                        1 => Allowance::Daily {
+                            minutes: 5,
+                            period: crate::allowance::Period::Day,
+                        },
+                        _ => Allowance::Daily {
+                            minutes: 30,
+                            period: crate::allowance::Period::Day,
+                        },
                     };
                     if ends {
                         i.ends_at = now().checked_add(jiff::SignedDuration::from_hours(48)).ok();

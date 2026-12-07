@@ -147,6 +147,21 @@ pub enum Request {
         #[serde(default)]
         replace: bool,
     },
+    /// Start a gentle prompt's wait for an item.
+    OpenPrompt {
+        id: ItemId,
+    },
+    /// Answer an item's gentle prompt: let me in for `minutes`.
+    StartSession {
+        id: ItemId,
+        minutes: u32,
+        #[serde(default)]
+        intent: String,
+    },
+    /// Close a gentle-prompt session early.
+    EndSession {
+        id: ItemId,
+    },
     /// Downloaded blocklists and their state.
     Lists,
     /// Download every list again now.
@@ -158,6 +173,12 @@ pub struct ItemView {
     pub item: BlockItem,
     pub status: ItemStatus,
     pub locked: bool,
+    /// Seconds used in the current allowance period.
+    #[serde(default)]
+    pub used_secs: u64,
+    /// Open gentle-prompt session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<stillwater_core::allowance::Session>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +254,10 @@ pub enum Reply {
     },
     Lists {
         lists: Vec<ListInfo>,
+    },
+    /// Answer to `OpenPrompt`.
+    Prompt {
+        wait_left_secs: u64,
     },
     Imported {
         created: Vec<ItemId>,
@@ -360,6 +385,12 @@ pub mod watch {
             /// Browser identity the daemon verified for that process.
             browser: Option<String>,
         },
+        /// Answer to `StartSession`.
+        SessionResult {
+            fid: u64,
+            ok: bool,
+            message: String,
+        },
     }
 
     /// One browser's extension as seen by the watcher.
@@ -394,6 +425,17 @@ pub mod watch {
         /// Peer-attestation question: which process owns this local TCP port?
         WhoOwnsPort {
             port: u16,
+        },
+        /// A block page started a gentle prompt's wait.
+        PromptOpened {
+            item: ItemId,
+        },
+        /// Open a gentle-prompt session (answered with `SessionResult`).
+        StartSession {
+            fid: u64,
+            item: ItemId,
+            minutes: u32,
+            intent: String,
         },
     }
 }
@@ -448,6 +490,18 @@ pub mod ext {
         Pong {
             nonce: String,
         },
+        /// A block page started a gentle prompt's wait.
+        OpenPrompt {
+            item: u64,
+        },
+        /// The prompt was answered: open a session.
+        StartSession {
+            req: u64,
+            item: u64,
+            minutes: u32,
+            #[serde(default)]
+            intent: String,
+        },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,6 +533,26 @@ pub mod ext {
             req: u64,
             verdict: super::vision::Verdict,
         },
+        /// Answer to `StartSession`.
+        SessionResult {
+            req: u64,
+            ok: bool,
+            message: String,
+        },
+    }
+
+    /// The gentle prompt part of a block page.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PromptPage {
+        pub wait_secs: u32,
+        pub ask_intent: bool,
+        pub max_minutes: u32,
+        /// Allowance left, if the item has one.
+        pub remaining_secs: Option<u64>,
+        pub sessions_left: Option<u32>,
+        /// Shortest intent accepted, in characters.
+        #[serde(default)]
+        pub min_intent_chars: u32,
     }
 
     /// What the block page shows.
@@ -491,6 +565,9 @@ pub mod ext {
         /// Cover the page instead of replacing it.
         #[serde(default)]
         pub overlay: bool,
+        /// Gentle prompt: the page asks your intent and opens a session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub prompt: Option<PromptPage>,
     }
 }
 

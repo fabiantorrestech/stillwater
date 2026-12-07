@@ -130,11 +130,26 @@ pub enum ItemStatus {
     Blocking {
         until: Option<Timestamp>,
     },
+    /// In force behind a gentle prompt: blocked until you pass the prompt.
+    /// `remaining_secs`: allowance left, if the item has one.
+    Gated {
+        remaining_secs: Option<u64>,
+        /// Passes left today, if the prompt limits them.
+        #[serde(default)]
+        sessions_left: Option<u32>,
+    },
 }
 
 impl ItemStatus {
+    /// Fully blocking (hosts file, network rules).
     pub fn is_blocking(&self) -> bool {
         matches!(self, Self::Blocking { .. })
+    }
+
+    /// Blocked apps are closed (a prompt cannot be shown inside an app;
+    /// open a session from Stillwater instead).
+    pub fn blocks_apps(&self) -> bool {
+        matches!(self, Self::Blocking { .. } | Self::Gated { .. })
     }
 }
 
@@ -162,12 +177,39 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
             starts_in_minutes: item.schedule.minutes_until_active(now),
         };
     }
-    match usage.state(item.id, &item.allowance, now) {
-        AllowanceState::Remaining { secs } => ItemStatus::Allowed {
-            remaining_secs: secs,
-        },
-        AllowanceState::NoAllowance => ItemStatus::Blocking {
+    let session = usage.session_left(item.id, ts);
+    let sessions_left = item.prompt.as_ref().filter(|p| p.per_day > 0).map(|p| {
+        p.per_day
+            .saturating_sub(usage.sessions_started(item.id, now.date()))
+    });
+    if session.is_none() && sessions_left == Some(0) {
+        // No passes left today.
+        return ItemStatus::Blocking {
             until: item.ends_at,
+        };
+    }
+    match usage.state(item.id, &item.allowance, now) {
+        AllowanceState::Remaining { secs } => match (&item.prompt, session) {
+            (None, _) => ItemStatus::Allowed {
+                remaining_secs: secs,
+            },
+            (Some(_), Some(s)) => ItemStatus::Allowed {
+                remaining_secs: s.min(secs),
+            },
+            (Some(_), None) => ItemStatus::Gated {
+                remaining_secs: Some(secs),
+                sessions_left,
+            },
+        },
+        AllowanceState::NoAllowance => match (&item.prompt, session) {
+            (None, _) => ItemStatus::Blocking {
+                until: item.ends_at,
+            },
+            (Some(_), Some(s)) => ItemStatus::Allowed { remaining_secs: s },
+            (Some(_), None) => ItemStatus::Gated {
+                remaining_secs: None,
+                sessions_left,
+            },
         },
         AllowanceState::Exhausted { until } => ItemStatus::Blocking {
             until: match (until, item.ends_at) {
@@ -241,6 +283,8 @@ pub fn page_verdict(
         return PageVerdict::Allow;
     }
     let mut counting = Vec::new();
+    // A full block wins over a prompt for the same page.
+    let mut gated = None;
     for item in &state.items {
         let Some(status) = eval.status.get(&item.id) else {
             continue;
@@ -260,8 +304,14 @@ pub fn page_verdict(
         match status {
             ItemStatus::Blocking { .. } => return PageVerdict::Block { item: item.id },
             ItemStatus::Allowed { .. } => counting.push(item.id),
+            ItemStatus::Gated { .. } => {
+                gated.get_or_insert(item.id);
+            }
             _ => {}
         }
+    }
+    if let Some(item) = gated {
+        return PageVerdict::Block { item };
     }
     if counting.is_empty() {
         PageVerdict::Allow
@@ -322,7 +372,7 @@ pub fn blocking_app_rules<'a>(
         .iter()
         .filter(|i| {
             i.kind == ItemKind::Blocker
-                && eval.status.get(&i.id).is_some_and(ItemStatus::is_blocking)
+                && eval.status.get(&i.id).is_some_and(ItemStatus::blocks_apps)
         })
         .flat_map(|i| i.apps.iter().map(move |a| (i.id, a)))
         .collect()
@@ -422,6 +472,73 @@ mod tests {
         let mut s = State::default();
         s.items.push(item);
         s
+    }
+
+    #[test]
+    fn gentle_prompt_gates_until_a_session_opens() {
+        let mut s = State::default();
+        let mut i = BlockItem::new(ItemId(1), "yt");
+        i.web
+            .block
+            .insert(WebPattern::parse("youtube.com").unwrap_or_else(|e| unreachable!("{e}")));
+        i.prompt = Some(crate::item::Prompt {
+            wait_secs: 10,
+            ask_intent: true,
+            max_minutes: 15,
+            per_day: 0,
+        });
+        i.allowance = Allowance::Daily {
+            minutes: 30,
+            period: crate::allowance::Period::Day,
+        };
+        s.items.push(i);
+        let now = jiff::civil::date(2026, 12, 7)
+            .at(10, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut u = UsageLedger::default();
+        let pg = page("https://www.youtube.com/watch?v=x");
+        let e = evaluate(&s, &u, &now);
+        assert_eq!(
+            e.status[&ItemId(1)],
+            ItemStatus::Gated {
+                remaining_secs: Some(1800),
+                sessions_left: None
+            }
+        );
+        assert_eq!(
+            page_verdict(&s, &e, &PresetLibrary::new(), &pg),
+            PageVerdict::Block { item: ItemId(1) }
+        );
+        assert!(hosts_domains(&s, &e, &PresetLibrary::new()).is_empty());
+        let ts = now.timestamp();
+        u.start_session(
+            ItemId(1),
+            crate::allowance::Session {
+                started: ts,
+                until: ts
+                    .checked_add(jiff::SignedDuration::from_mins(5))
+                    .unwrap_or(ts),
+                intent: "watch a talk".into(),
+            },
+            now.date(),
+        );
+        let e = evaluate(&s, &u, &now);
+        assert_eq!(
+            e.status[&ItemId(1)],
+            ItemStatus::Allowed {
+                remaining_secs: 300
+            }
+        );
+        assert_eq!(
+            page_verdict(&s, &e, &PresetLibrary::new(), &pg),
+            PageVerdict::Count {
+                items: vec![ItemId(1)]
+            }
+        );
+        // Allowance used up: blocked even with a session open.
+        u.record(ItemId(1), &s.items[0].allowance, 1800, &now);
+        assert!(evaluate(&s, &u, &now).status[&ItemId(1)].is_blocking());
     }
 
     #[test]
@@ -536,7 +653,10 @@ mod tests {
             &[0],
             &["09:00-17:00".parse().unwrap_or(crate::TimeRange::WHOLE_DAY)],
         ));
-        i.allowance = Allowance::Daily { minutes: 1 };
+        i.allowance = Allowance::Daily {
+            minutes: 1,
+            period: crate::allowance::Period::Day,
+        };
         let s = state_with(i);
         let mut u = UsageLedger::default();
         let p = PresetLibrary::new();

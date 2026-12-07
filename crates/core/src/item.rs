@@ -135,6 +135,67 @@ pub struct BlockItem {
     pub web_action: WebAction,
     #[serde(default)]
     pub app_action: AppAction,
+    /// Gentle prompt: instead of a flat block, ask (after a wait) what you
+    /// came to do and let you in for a while.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<Prompt>,
+}
+
+/// A gentle prompt in front of an item's sites and apps.
+///
+/// With a time allowance the prompt guards the allowance: you pass it to
+/// spend allowed time, and once the allowance is used up the item blocks.
+/// Without one, each pass lets you in for up to `max_minutes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prompt {
+    /// Seconds to wait before you may continue.
+    #[serde(default)]
+    pub wait_secs: u32,
+    /// Ask "what are you here to do?" (shown on screen while you are in).
+    #[serde(default = "yes")]
+    pub ask_intent: bool,
+    /// Longest session one pass can open.
+    pub max_minutes: u32,
+    /// Sessions allowed per day (0 = no limit).
+    #[serde(default)]
+    pub per_day: u32,
+}
+
+/// Default shortest intent for gentle prompts.
+pub const DEFAULT_MIN_INTENT_CHARS: u32 = 40;
+/// Intents are cut to this length.
+pub const MAX_INTENT_CHARS: u32 = 200;
+
+fn default_min_intent() -> u32 {
+    DEFAULT_MIN_INTENT_CHARS
+}
+
+/// Longest gentle-prompt wait.
+pub const MAX_PROMPT_WAIT_SECS: u32 = 3600;
+
+impl Prompt {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.max_minutes == 0 || self.max_minutes > 24 * 60 {
+            return Err(PolicyError::Item(
+                "a prompt session must be 1 minute to 24 hours".into(),
+            ));
+        }
+        if self.wait_secs > MAX_PROMPT_WAIT_SECS {
+            return Err(PolicyError::Item(
+                "the prompt wait can be at most 1 hour".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// True when `self` lets in no more than `other`.
+    pub fn is_at_most(&self, other: &Self) -> bool {
+        let per_day = |n: u32| if n == 0 { u32::MAX } else { n };
+        self.wait_secs >= other.wait_secs
+            && self.max_minutes <= other.max_minutes
+            && per_day(self.per_day) <= per_day(other.per_day)
+            && (self.ask_intent || !other.ask_intent)
+    }
 }
 
 fn yes() -> bool {
@@ -159,6 +220,7 @@ impl BlockItem {
             created_at: None,
             web_action: WebAction::Redirect,
             app_action: AppAction::Auto,
+            prompt: None,
         }
     }
 
@@ -176,6 +238,9 @@ impl BlockItem {
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.name.trim().is_empty() || self.name.len() > 200 {
             return Err(PolicyError::Item("name must be 1–200 characters".into()));
+        }
+        if let Some(p) = &self.prompt {
+            p.validate()?;
         }
         if let Some(k) = self
             .web
@@ -252,6 +317,13 @@ pub struct Settings {
     /// tightens or loosens anything).
     #[serde(default)]
     pub clock_24h: bool,
+    /// Show the on-screen readout of allowance time used and left (and
+    /// the intent of an open prompt session). Display only.
+    #[serde(default = "yes")]
+    pub usage_hud: bool,
+    /// Shortest intent a gentle prompt accepts, in characters.
+    #[serde(default = "default_min_intent")]
+    pub min_intent_chars: u32,
     /// Your own blocklists, downloaded and kept up to date by the daemon.
     /// Each is used as `preset:custom-NAME`.
     #[serde(default)]
@@ -387,6 +459,8 @@ impl Default for Settings {
             packs: BTreeSet::new(),
             image_filter: ImageFilter::default(),
             clock_24h: false,
+            usage_hud: true,
+            min_intent_chars: DEFAULT_MIN_INTENT_CHARS,
             custom_lists: BTreeSet::new(),
         }
     }

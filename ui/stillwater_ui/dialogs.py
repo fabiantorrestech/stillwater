@@ -92,6 +92,73 @@ def ask_list(parent: Gtk.Window | None) -> tuple[str, str] | None:
     return out
 
 
+def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any]) -> None:
+    """Let yourself in through a block's gentle prompt (for apps, or any time)."""
+    item = view["item"]
+    prompt = item.get("prompt") or {}
+    try:
+        wait = client.open_prompt(item["id"])
+    except DaemonError as e:
+        error(parent, e)
+        return
+    d = Gtk.Dialog(title=f"“{item['name']}”: are you sure?", transient_for=parent, modal=True)
+    d.add_buttons("Never mind", Gtk.ResponseType.CANCEL, "Go in", Gtk.ResponseType.OK)
+    go = d.get_widget_for_response(Gtk.ResponseType.OK)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=14)
+    head = Gtk.Label(xalign=0)
+    box.add(head)
+    min_chars = int(client.settings().get("min_intent_chars", 40)) if prompt.get("ask_intent", True) else 0
+    intent = Gtk.Entry(placeholder_text=f"What are you here to do? (at least {min_chars} characters)", activates_default=True, max_length=200, width_chars=50)
+    counter = Gtk.Label(xalign=1)
+    counter.get_style_context().add_class("dim-label")
+    if prompt.get("ask_intent", True):
+        box.add(intent)
+        box.add(counter)
+    cap = int(prompt.get("max_minutes", 15))
+    rem = view["status"].get("remaining_secs")
+    if rem is not None:
+        cap = max(1, min(cap, -(-int(rem) // 60)))
+    row = Gtk.Box(spacing=6)
+    minutes = Gtk.SpinButton.new_with_range(1, cap, 1)
+    minutes.set_value(min(10, cap))
+    for w in (Gtk.Label(label="For"), minutes, Gtk.Label(label=f"minutes (up to {cap})")):
+        row.add(w)
+    box.add(row)
+    d.get_content_area().add(box)
+    d.set_default_response(Gtk.ResponseType.OK)
+    end = GLib.get_monotonic_time() / 1e6 + wait
+
+    def enough() -> bool:
+        n = len(intent.get_text().strip())
+        counter.set_text(f"{n} / {min_chars} characters" if min_chars else "")
+        return n >= min_chars
+
+    def tick() -> bool:
+        left = int(end - GLib.get_monotonic_time() / 1e6 + 0.999)
+        if left > 0:
+            head.set_text(f"Take a breath. You can continue in {left} s.")
+            go.set_sensitive(False)
+            return True
+        head.set_text("Still want to go in?")
+        go.set_sensitive(enough())
+        return False
+
+    intent.connect("changed", lambda _e: tick())
+
+    tick()
+    timer = GLib.timeout_add(250, tick)
+    d.show_all()
+    while d.run() == Gtk.ResponseType.OK:
+        try:
+            client.start_session(item["id"], int(minutes.get_value()), intent.get_text().strip())
+            break
+        except DaemonError as e:
+            error(d, e)
+    if tick():
+        GLib.source_remove(timer)
+    d.destroy()
+
+
 class DurationPicker(Gtk.Box):
     """Ready-made lengths (10 minutes … 1 day) plus a custom amount."""
 
@@ -511,8 +578,17 @@ class ItemEditor(Gtk.Dialog):
         allow = (item or {}).get("allowance", {"type": "none"})
         self.a_none = Gtk.RadioButton.new_with_label(None, "Blocked the whole time")
         self.a_daily = Gtk.RadioButton.new_with_label_from_widget(self.a_none, "Allow")
-        self.daily_min = Gtk.SpinButton.new_with_range(1, 1440, 5)
-        self.daily_min.set_value(allow.get("minutes", 30))
+        amount, unit = model.split_minutes(allow.get("minutes", 30))
+        self.daily_min = Gtk.SpinButton.new_with_range(1, 744, 1)
+        self.daily_min.set_value(amount)
+        self.daily_unit = Gtk.ComboBoxText()
+        self.daily_unit.append("min", "minutes")
+        self.daily_unit.append("hours", "hours")
+        self.daily_unit.set_active_id(unit)
+        self.daily_period = Gtk.ComboBoxText()
+        for k, t in (("day", "a day"), ("week", "a week"), ("month", "a month")):
+            self.daily_period.append(k, t)
+        self.daily_period.set_active_id(allow.get("period", "day"))
         self.a_rot = Gtk.RadioButton.new_with_label_from_widget(self.a_none, "Rotate:")
         self.rot_on = Gtk.SpinButton.new_with_range(1, 1440, 5)
         self.rot_on.set_value(allow.get("allowed_minutes", 10))
@@ -522,7 +598,7 @@ class ItemEditor(Gtk.Dialog):
         abox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         abox.add(self.a_none)
         r1 = Gtk.Box(spacing=6)
-        for w in (self.a_daily, self.daily_min, Gtk.Label(label="minutes a day, then block")):
+        for w in (self.a_daily, self.daily_min, self.daily_unit, self.daily_period, Gtk.Label(label="then block")):
             r1.add(w)
         abox.add(r1)
         r2 = Gtk.Box(spacing=6)
@@ -531,6 +607,45 @@ class ItemEditor(Gtk.Dialog):
         abox.add(r2)
         g.attach(label("Allowance"), 0, row, 1, 1)
         g.attach(abox, 1, row, 1, 1)
+        row += 1
+
+        # Gentle prompt
+        pr = (item or {}).get("prompt")
+        self.p_on = Gtk.CheckButton(label="Ask before letting me in (gentle prompt)")
+        self.p_on.set_active(bool(pr))
+        pr = pr or {"wait_secs": 15, "ask_intent": True, "max_minutes": 15, "per_day": 0}
+        self.p_wait = Gtk.SpinButton.new_with_range(0, 3600, 5)
+        self.p_wait.set_value(pr.get("wait_secs", 15))
+        self.p_max = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.p_max.set_value(pr.get("max_minutes", 15))
+        self.p_day = Gtk.SpinButton.new_with_range(0, 100, 1)
+        self.p_day.set_value(pr.get("per_day", 0))
+        self.p_intent = Gtk.CheckButton(label="Ask what I'm there to do (shown on screen while I'm in)")
+        self.p_intent.set_active(pr.get("ask_intent", True))
+        pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pbox.add(self.p_on)
+        self.p_details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=24)
+        r = Gtk.Box(spacing=6)
+        for w in (Gtk.Label(label="Wait"), self.p_wait, Gtk.Label(label="seconds, then up to"), self.p_max, Gtk.Label(label="minutes per visit")):
+            r.add(w)
+        self.p_details.add(r)
+        r = Gtk.Box(spacing=6)
+        for w in (Gtk.Label(label="At most"), self.p_day, Gtk.Label(label="visits a day (0 = no limit)")):
+            r.add(w)
+        self.p_details.add(r)
+        self.p_details.add(self.p_intent)
+        ph = Gtk.Label(
+            label="Instead of a flat block, the page asks you to pause and say why you came. "
+            "With an allowance, the visits use it up; without one, each visit lets you in for the time you choose.",
+            xalign=0, wrap=True, max_width_chars=60,
+        )
+        ph.get_style_context().add_class("dim-label")
+        self.p_details.add(ph)
+        pbox.add(self.p_details)
+        self.p_on.connect("toggled", lambda _w: self.p_details.set_sensitive(self.p_on.get_active()))
+        self.p_details.set_sensitive(self.p_on.get_active())
+        g.attach(label("Prompt"), 0, row, 1, 1)
+        g.attach(pbox, 1, row, 1, 1)
         row += 1
 
         # Lock
@@ -652,11 +767,24 @@ class ItemEditor(Gtk.Dialog):
         else:
             new["schedule"] = {"type": "always"}
         if self.a_daily.get_active():
-            new["allowance"] = {"type": "daily", "minutes": int(self.daily_min.get_value())}
+            new["allowance"] = {
+                "type": "daily",
+                "minutes": model.join_minutes(int(self.daily_min.get_value()), self.daily_unit.get_active_id() or "min"),
+                "period": self.daily_period.get_active_id() or "day",
+            }
         elif self.a_rot.get_active():
             new["allowance"] = {"type": "rotate", "allowed_minutes": int(self.rot_on.get_value()), "blocked_minutes": int(self.rot_off.get_value())}
         else:
             new["allowance"] = {"type": "none"}
+        if self.p_on.get_active():
+            new["prompt"] = {
+                "wait_secs": int(self.p_wait.get_value()),
+                "ask_intent": self.p_intent.get_active(),
+                "max_minutes": int(self.p_max.get_value()),
+                "per_day": int(self.p_day.get_value()),
+            }
+        else:
+            new.pop("prompt", None)
         k = self.lock.get_active_id() or "none"
         old = (self.item or {}).get("lock")
         if k == "until" and old:

@@ -52,8 +52,26 @@ impl Policy {
 
     pub fn block_page(&self, id: ItemId) -> Option<BlockPage> {
         let item = self.state.item(id)?;
-        let until = match self.eval.status.get(&id) {
+        let status = self.eval.status.get(&id);
+        let until = match status {
             Some(stillwater_core::ItemStatus::Blocking { until }) => until.map(|t| t.to_string()),
+            _ => None,
+        };
+        let prompt = match (status, &item.prompt) {
+            (
+                Some(stillwater_core::ItemStatus::Gated {
+                    remaining_secs,
+                    sessions_left,
+                }),
+                Some(p),
+            ) => Some(stillwater_proto::ext::PromptPage {
+                wait_secs: p.wait_secs,
+                ask_intent: p.ask_intent,
+                max_minutes: p.max_minutes,
+                remaining_secs: *remaining_secs,
+                sessions_left: *sessions_left,
+                min_intent_chars: self.state.settings.min_intent_chars,
+            }),
             _ => None,
         };
         Some(BlockPage {
@@ -62,6 +80,7 @@ impl Policy {
             reminders: item.reminders.clone(),
             until,
             overlay: item.web_action == stillwater_core::item::WebAction::Overlay,
+            prompt,
         })
     }
 

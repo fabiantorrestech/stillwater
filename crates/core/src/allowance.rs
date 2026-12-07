@@ -1,4 +1,5 @@
-//! Daily allowances and rotating allowed/blocked cycles.
+//! Allowances (per day, week or month), rotating allowed/blocked cycles,
+//! and sessions opened through a gentle prompt.
 
 use std::collections::BTreeMap;
 
@@ -14,8 +15,13 @@ pub enum Allowance {
     /// Blocked whenever the item is in force.
     #[default]
     None,
-    /// Allowed for `minutes` of use per day, then blocked until midnight.
-    Daily { minutes: u32 },
+    /// Allowed for `minutes` of use per `period`, then blocked until the
+    /// next period starts.
+    Daily {
+        minutes: u32,
+        #[serde(default)]
+        period: Period,
+    },
     /// Allowed for `allowed_minutes` of use, then blocked for
     /// `blocked_minutes` of wall-clock time, repeating.
     Rotate {
@@ -24,15 +30,71 @@ pub enum Allowance {
     },
 }
 
+/// How often a time allowance renews.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Period {
+    #[default]
+    Day,
+    /// Monday to Sunday.
+    Week,
+    /// Calendar month.
+    Month,
+}
+
+impl Period {
+    /// First day of the period containing `d`.
+    pub fn start(self, d: Date) -> Date {
+        match self {
+            Self::Day => d,
+            Self::Week => d
+                .checked_sub(jiff::Span::new().days(i64::from(d.weekday().to_monday_zero_offset())))
+                .unwrap_or(d),
+            Self::Month => d.first_of_month(),
+        }
+    }
+
+    /// First day of the next period after the one containing `d`.
+    pub fn next_start(self, d: Date) -> Option<Date> {
+        let s = self.start(d);
+        match self {
+            Self::Day => s.tomorrow().ok(),
+            Self::Week => s.checked_add(jiff::Span::new().days(7)).ok(),
+            Self::Month => s.checked_add(jiff::Span::new().months(1)).ok(),
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+}
+
 impl Allowance {
     /// True when `self` never allows more use than `other`.
     pub fn is_at_most(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::None, _) => true,
             (_, Self::None) => false,
-            (Self::Daily { minutes: a }, Self::Daily { minutes: b }) => a <= b,
+            // A longer period with no more minutes allows no more use in
+            // any stretch of time (60/week ≤ 60/day), never the reverse.
             (
-                Self::Daily { minutes: a },
+                Self::Daily {
+                    minutes: a,
+                    period: pa,
+                },
+                Self::Daily {
+                    minutes: b,
+                    period: pb,
+                },
+            ) => a <= b && pa >= pb,
+            (
+                Self::Daily { minutes: a, .. },
                 Self::Rotate {
                     allowed_minutes: b, ..
                 },
@@ -55,7 +117,7 @@ impl Allowance {
 /// Usage counters for one item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemUsage {
-    /// Local day the counter belongs to.
+    /// First local day of the period the counter belongs to.
     pub day: Option<Date>,
     pub used_secs: u64,
     /// Rotating mode: blocked until this instant.
@@ -75,40 +137,83 @@ pub enum AllowanceState {
     Exhausted { until: Option<Timestamp> },
 }
 
+/// Time let in through a gentle prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub started: Timestamp,
+    pub until: Timestamp,
+    /// What the user said they came to do.
+    #[serde(default)]
+    pub intent: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageLedger {
     #[serde(default)]
     pub items: BTreeMap<ItemId, ItemUsage>,
+    /// Open prompt sessions.
+    #[serde(default)]
+    pub sessions: BTreeMap<ItemId, Session>,
+    /// Sessions started per item on a local day.
+    #[serde(default)]
+    pub sessions_today: BTreeMap<ItemId, (Date, u32)>,
 }
 
-fn next_midnight(now: &Zoned) -> Option<Timestamp> {
-    now.date()
-        .tomorrow()
-        .ok()?
-        .to_zoned(now.time_zone().clone())
+fn day_start(d: Option<Date>, now: &Zoned) -> Option<Timestamp> {
+    d?.to_zoned(now.time_zone().clone())
         .ok()
         .map(|z| z.timestamp())
 }
 
 impl UsageLedger {
+    /// Seconds left in an open prompt session.
+    pub fn session_left(&self, id: ItemId, now: Timestamp) -> Option<u64> {
+        let s = self.sessions.get(&id)?;
+        let left = s.until.duration_since(now).as_secs();
+        (left > 0).then(|| u64::try_from(left).unwrap_or(0))
+    }
+
+    /// Sessions already started today for an item.
+    pub fn sessions_started(&self, id: ItemId, today: Date) -> u32 {
+        self.sessions_today
+            .get(&id)
+            .filter(|(d, _)| *d == today)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    pub fn start_session(&mut self, id: ItemId, session: Session, today: Date) {
+        let n = self.sessions_started(id, today) + 1;
+        self.sessions_today.insert(id, (today, n));
+        self.sessions.insert(id, session);
+    }
+
+    /// Seconds used in the current period (time allowances only).
+    pub fn used(&self, id: ItemId, allowance: &Allowance, now: &Zoned) -> u64 {
+        let usage = self.items.get(&id);
+        match allowance {
+            Allowance::None => 0,
+            Allowance::Daily { period, .. } => usage
+                .filter(|u| u.day == Some(period.start(now.date())))
+                .map_or(0, |u| u.used_secs),
+            Allowance::Rotate { .. } => usage
+                .filter(|u| u.blocked_until.is_none())
+                .map_or(0, |u| u.used_secs),
+        }
+    }
+
     pub fn state(&self, id: ItemId, allowance: &Allowance, now: &Zoned) -> AllowanceState {
         let usage = self.items.get(&id);
-        let today = now.date();
-        let used_today = usage
-            .filter(|u| u.day == Some(today))
-            .map_or(0, |u| u.used_secs);
         match allowance {
             Allowance::None => AllowanceState::NoAllowance,
-            Allowance::Daily { minutes } => {
+            Allowance::Daily { minutes, period } => {
                 let limit = u64::from(*minutes) * 60;
-                if used_today >= limit {
+                let used = self.used(id, allowance, now);
+                if used >= limit {
                     AllowanceState::Exhausted {
-                        until: next_midnight(now),
+                        until: day_start(period.next_start(now.date()), now),
                     }
                 } else {
-                    AllowanceState::Remaining {
-                        secs: limit - used_today,
-                    }
+                    AllowanceState::Remaining { secs: limit - used }
                 }
             }
             Allowance::Rotate {
@@ -136,10 +241,11 @@ impl UsageLedger {
         let entry = self.items.entry(id).or_default();
         match allowance {
             Allowance::None => {}
-            Allowance::Daily { .. } => {
-                if entry.day != Some(today) {
+            Allowance::Daily { period, .. } => {
+                let start = period.start(today);
+                if entry.day != Some(start) {
                     *entry = ItemUsage {
-                        day: Some(today),
+                        day: Some(start),
                         ..ItemUsage::default()
                     };
                 }
@@ -170,6 +276,13 @@ impl UsageLedger {
     /// Drop counters for items that no longer exist.
     pub fn retain(&mut self, mut keep: impl FnMut(ItemId) -> bool) {
         self.items.retain(|id, _| keep(*id));
+        self.sessions.retain(|id, _| keep(*id));
+        self.sessions_today.retain(|id, _| keep(*id));
+    }
+
+    /// Forget sessions that have ended.
+    pub fn end_sessions(&mut self, now: Timestamp) {
+        self.sessions.retain(|_, s| s.until > now);
     }
 }
 
@@ -186,7 +299,10 @@ mod tests {
 
     #[test]
     fn daily_resets_next_day() {
-        let a = Allowance::Daily { minutes: 10 };
+        let a = Allowance::Daily {
+            minutes: 10,
+            period: Period::Day,
+        };
         let mut l = UsageLedger::default();
         let id = ItemId(1);
         l.record(id, &a, 600, &at("2026-12-07T10:00"));
@@ -229,7 +345,10 @@ mod tests {
         let mut l = UsageLedger::default();
         l.record(
             ItemId(7),
-            &Allowance::Daily { minutes: 5 },
+            &Allowance::Daily {
+                minutes: 5,
+                period: Period::Day,
+            },
             30,
             &at("2026-12-07T10:00"),
         );
@@ -240,8 +359,54 @@ mod tests {
 
     #[test]
     fn ordering() {
-        assert!(Allowance::None.is_at_most(&Allowance::Daily { minutes: 5 }));
-        assert!(!Allowance::Daily { minutes: 5 }.is_at_most(&Allowance::None));
-        assert!(Allowance::Daily { minutes: 5 }.is_at_most(&Allowance::Daily { minutes: 6 }));
+        let d = |m, p| Allowance::Daily {
+            minutes: m,
+            period: p,
+        };
+        assert!(Allowance::None.is_at_most(&d(5, Period::Day)));
+        assert!(!d(5, Period::Day).is_at_most(&Allowance::None));
+        assert!(d(5, Period::Day).is_at_most(&d(6, Period::Day)));
+        assert!(d(60, Period::Week).is_at_most(&d(60, Period::Day)));
+        assert!(!d(10, Period::Day).is_at_most(&d(60, Period::Week)));
+        // Old documents without a period are per day.
+        let old: Allowance =
+            serde_json::from_str(r#"{"type":"daily","minutes":5}"#).unwrap_or_default();
+        assert_eq!(old, d(5, Period::Day));
+    }
+
+    #[test]
+    fn weekly_and_monthly_periods() {
+        let a = Allowance::Daily {
+            minutes: 60,
+            period: Period::Week,
+        };
+        let mut l = UsageLedger::default();
+        let id = ItemId(1);
+        // 2026-12-07 is a Monday.
+        l.record(id, &a, 1800, &at("2026-12-07T10:00"));
+        l.record(id, &a, 1800, &at("2026-12-10T10:00"));
+        match l.state(id, &a, &at("2026-12-13T23:00")) {
+            AllowanceState::Exhausted { until: Some(t) } => {
+                assert_eq!(t.to_string(), "2026-12-14T00:00:00Z");
+            }
+            s => unreachable!("{s:?}"),
+        }
+        assert_eq!(
+            l.state(id, &a, &at("2026-12-14T00:00")),
+            AllowanceState::Remaining { secs: 3600 }
+        );
+        let m = Allowance::Daily {
+            minutes: 1,
+            period: Period::Month,
+        };
+        l.record(ItemId(2), &m, 60, &at("2026-12-31T10:00"));
+        assert!(matches!(
+            l.state(ItemId(2), &m, &at("2026-12-02T10:00")),
+            AllowanceState::Exhausted { .. }
+        ));
+        assert_eq!(
+            l.state(ItemId(2), &m, &at("2027-01-01T00:00")),
+            AllowanceState::Remaining { secs: 60 }
+        );
     }
 }

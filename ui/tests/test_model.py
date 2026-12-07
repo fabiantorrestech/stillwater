@@ -65,7 +65,7 @@ class Display(unittest.TestCase):
     def test_status_text(self):
         self.assertEqual(model.status_text({"type": "blocking", "until": "2026-12-07T11:30:00.123456789Z"}, NOW), "Blocking — 1h 30m left")
         self.assertEqual(model.status_text({"type": "scheduled", "starts_in_minutes": 5}, NOW), "Starts in 5m")
-        self.assertEqual(model.status_text({"type": "allowed", "remaining_secs": 600}, NOW), "Allowed — 10m left today")
+        self.assertEqual(model.status_text({"type": "allowed", "remaining_secs": 600}, NOW), "Allowed — 10m left")
         self.assertEqual(model.status_text({"type": "disabled"}, NOW), "Off")
 
     def test_app_patterns(self):
@@ -75,6 +75,39 @@ class Display(unittest.TestCase):
         self.assertEqual(model.split_lines("a.com\n# c\n b.com, c.com"), ["a.com", "b.com", "c.com"])
         self.assertEqual(model.exceptions_text({"web": {"allow": ["a.com", "b.com"]}}), "a.com\nb.com")
         self.assertEqual(model.exceptions_text({"kind": "focus", "web": {"allow": ["a.com"]}}), "")
+
+    def test_minutes_units(self):
+        self.assertEqual(model.split_minutes(120), (2, "hours"))
+        self.assertEqual(model.split_minutes(90), (90, "min"))
+        self.assertEqual(model.join_minutes(3, "hours"), 180)
+
+    def test_hud_rows(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+        view = {
+            "item": {"name": "YouTube", "allowance": {"type": "daily", "minutes": 120, "period": "week"}},
+            "status": {"type": "allowed", "remaining_secs": 300},
+            "used_secs": 1800,
+            "session": {"until": "2026-12-07T10:05:00Z", "intent": "lecture"},
+        }
+        rows = model.hud_rows(view, now)
+        self.assertEqual(rows[0], "YouTube: 5:00 left in this visit")
+        self.assertEqual(rows[1], "→ lecture")
+        self.assertIn("30m used", rows[2])
+        self.assertIn("this week", rows[2])
+        self.assertEqual(model.hud_rows({"item": {"name": "x"}, "status": {"type": "blocking"}}, now), [])
+
+    def test_hud_markup(self):
+        cfg = dict(model.HUD_DEFAULTS, font_size=14, intent_size=20, intent_style="italic", text_color="#ffffff", intent_color="bad")
+        m = model.hud_markup(["YouTube: 5m used", "→ a <lecture> & notes"], cfg)
+        self.assertIn('size="14336"', m)
+        self.assertIn('size="20480"', m)
+        self.assertIn('style="italic"', m)
+        self.assertNotIn('weight="bold"', m)
+        self.assertIn("#ffffff", m)
+        self.assertIn("#7cc4ae", m)  # bad colour falls back
+        self.assertIn("a &lt;lecture&gt; &amp; notes", m)
+        self.assertNotIn("lecture", model.hud_markup(["→ lecture"], dict(cfg, show_intent=False)))
 
     def test_lists(self):
         self.assertEqual(model.list_name("  My Adult List! "), "my-adult-list")

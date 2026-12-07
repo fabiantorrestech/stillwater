@@ -304,7 +304,14 @@ def status_text(status: dict[str, Any], now: datetime) -> str:
         m = status.get("starts_in_minutes")
         return f"Starts in {fmt_minutes(m)}" if m is not None else "Not scheduled"
     if kind == "allowed":
-        return f"Allowed — {fmt_minutes(int(status['remaining_secs']) // 60)} left today"
+        return f"Allowed — {fmt_minutes(int(status['remaining_secs']) // 60)} left"
+    if kind == "gated":
+        bits = ["Behind a prompt"]
+        if status.get("remaining_secs") is not None:
+            bits.append(f"{fmt_minutes(int(status['remaining_secs']) // 60)} allowed")
+        if status.get("sessions_left") is not None:
+            bits.append(f"{status['sessions_left']} visits left today")
+        return " — ".join(bits[:1]) + (" — " + ", ".join(bits[1:]) if bits[1:] else "")
     if kind == "blocking":
         until = status.get("until")
         if until:
@@ -315,7 +322,7 @@ def status_text(status: dict[str, Any], now: datetime) -> str:
 
 
 def is_active(status: dict[str, Any]) -> bool:
-    return status.get("type") in ("blocking", "allowed")
+    return status.get("type") in ("blocking", "allowed", "gated")
 
 
 def summary(item: dict[str, Any]) -> str:
@@ -346,7 +353,9 @@ def schedule_text(item: dict[str, Any]) -> str:
     elif s["type"] == "cycle":
         out.append(f"Pomodoro {s['work_minutes']}/{s['break_minutes']} × {s['rounds']}")
     if a["type"] == "daily":
-        out.append(f"{a['minutes']} min a day")
+        out.append(f"{fmt_minutes(a['minutes'])} a {a.get('period', 'day')}")
+    if item.get("prompt"):
+        out.append("gentle prompt")
     elif a["type"] == "rotate":
         out.append(f"{a['allowed_minutes']} on / {a['blocked_minutes']} off")
     return " · ".join(out)
@@ -442,3 +451,113 @@ def list_status(info: dict[str, Any]) -> str:
     if info.get("error"):
         text += f" — last try failed: {info['error']}"
     return text
+
+
+def split_minutes(minutes: int) -> tuple[int, str]:
+    """30 → (30, "min"); 120 → (2, "hours")."""
+    if minutes >= 60 and minutes % 60 == 0:
+        return minutes // 60, "hours"
+    return minutes, "min"
+
+
+def join_minutes(amount: int, unit: str) -> int:
+    return amount * 60 if unit == "hours" else amount
+
+
+def hud_rows(view: dict[str, Any], now: datetime) -> list[str]:
+    """What the on-screen readout shows for one block (empty: nothing)."""
+    item, status = view["item"], view["status"]
+    a = item.get("allowance", {"type": "none"})
+    lines: list[str] = []
+    session = view.get("session")
+    if session:
+        left = max(0, int((parse_time(session["until"]) - now).total_seconds()))
+        lines.append(f"{item['name']}: {left // 60}:{left % 60:02d} left in this visit")
+        if session.get("intent"):
+            lines.append(f"→ {session['intent']}")
+    if a["type"] == "daily" and status.get("type") in ("allowed", "gated", "blocking"):
+        used = int(view.get("used_secs", 0)) // 60
+        limit = int(a["minutes"])
+        left = max(0, limit - used)
+        lines.append(f"{item['name']}: {fmt_minutes(used)} used · {fmt_minutes(left)} left this {a.get('period', 'day')}")
+    return lines
+
+
+# On-screen readout appearance (user-side; ~/.config/stillwater/hud.json).
+HUD_DEFAULTS: dict[str, Any] = {
+    "font": "Sans",
+    "font_size": 10,
+    "intent_size": 12,
+    "intent_style": "bold",  # normal | bold | italic | bold-italic
+    "width_chars": 48,
+    "opacity": 62,  # background, percent
+    "text_color": "#e6ece9",
+    "intent_color": "#7cc4ae",
+    "background": "#141917",
+    "align": "left",  # left | center | right
+    "padding": 10,
+    "show_usage": True,
+    "show_intent": True,
+}
+
+
+def hud_config_path() -> Path:
+    import os
+
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "stillwater" / "hud.json"
+
+
+def load_hud_config() -> dict[str, Any]:
+    cfg = dict(HUD_DEFAULTS)
+    try:
+        saved = json.loads(hud_config_path().read_text())
+        if isinstance(saved, dict):
+            cfg.update({k: v for k, v in saved.items() if k in HUD_DEFAULTS or k in ("x", "y")})
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_hud_config(**changes: Any) -> None:
+    p = hud_config_path()
+    try:
+        saved = json.loads(p.read_text())
+        if not isinstance(saved, dict):
+            saved = {}
+    except (OSError, ValueError):
+        saved = {}
+    saved.update(changes)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(saved, indent=1))
+
+
+def _hex(c: Any, fallback: str) -> str:
+    return c if isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c) else fallback
+
+
+def hud_markup(rows: list[str], cfg: dict[str, Any]) -> str:
+    """Pango markup for the readout's lines ("→ " lines are the intent)."""
+    from html import escape
+
+    font = escape(str(cfg.get("font") or "Sans"), quote=True)
+    out = []
+    for r in rows:
+        intent = r.startswith("→ ")
+        if intent and not cfg.get("show_intent", True):
+            continue
+        if not intent and not cfg.get("show_usage", True):
+            continue
+        size = int(cfg.get("intent_size" if intent else "font_size", 10))
+        attrs = [f'font_family="{font}"', f'size="{max(6, min(size, 72)) * 1024}"']
+        if intent:
+            style = str(cfg.get("intent_style", "bold"))
+            attrs.append(f'foreground="{_hex(cfg.get("intent_color"), "#7cc4ae")}"')
+            if "bold" in style:
+                attrs.append('weight="bold"')
+            if "italic" in style:
+                attrs.append('style="italic"')
+        else:
+            attrs.append(f'foreground="{_hex(cfg.get("text_color"), "#e6ece9")}"')
+        out.append(f"<span {' '.join(attrs)}>{escape(r, quote=False)}</span>")
+    return "\n".join(out)

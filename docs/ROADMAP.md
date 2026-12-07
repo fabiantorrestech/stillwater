@@ -15,9 +15,10 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V2 | Locks: restart lock, your-own-password lock, schedule lock, "no unlocking during active hours" | Cold Turkey, DigitalZen |
 | V2 | Pause friction: daily pause limit and a delay before a pause starts | DigitalZen |
 | V2 | Autostart: at sign-in / wake, once at a set time, daily at a time on chosen days | Cold Turkey 4.6 |
-| V3 | Allowances in minutes or hours per day, week or month (and rolling); break types: delay, typed code, sessions per day, earned reward | Cold Turkey 4.6 |
-| V3 | Gentle prompts: optional pop-up on a blocked site that asks your intent (after an optional wait), then lets you in for a chosen time | Curbox |
-| V4 | Usage HUD: transparent, click-through on-screen readout of time used / left and your stated intent; hold a hotkey to drag it | Curbox |
+| V3 ✅ | Allowances in minutes or hours per day, week or month | Cold Turkey 4.6 |
+| V3 ✅ | Gentle prompts: wait, state your intent (minimum length, 40 characters by default), choose how long, limited visits per day | Curbox |
+| V3 | More break types: typed code, earned reward, rolling allowance | Cold Turkey 4.6 |
+| V4 ✅ | On-screen readout of time used / left and your intent: see-through, click-through, Ctrl+Shift to drag, adjustable font, sizes, colours, width, alignment | Curbox |
 | V4 | Do Not Disturb settings: silence notifications during focus sessions and chosen blocks | DigitalZen |
 | V4 | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |
 | V4 | Optional on-screen countdown widget | DigitalZen |

@@ -94,6 +94,11 @@ class ItemRow(Gtk.ListBoxRow):
         self.switch = Gtk.Switch(active=item.get("enabled", True), valign=Gtk.Align.CENTER, tooltip_text="On / off")
         self.switch.connect("state-set", self._toggle)
         buttons.add(self.switch)
+        if item.get("prompt"):
+            self.visit = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
+            self.visit.set_relief(Gtk.ReliefStyle.NONE)
+            self.visit.connect("clicked", self._visit)
+            buttons.add(self.visit)
         for icon, tip, cb in (
             ("document-edit-symbolic", "Edit", self._edit),
             ("media-playback-pause-symbolic", "Pause", self._pause),
@@ -113,10 +118,13 @@ class ItemRow(Gtk.ListBoxRow):
         self.view = view
         st = view["status"]
         self.status.set_text(model.status_text(st, now()))
+        if getattr(self, "visit", None) is not None:
+            self.visit.set_tooltip_text("End this visit" if view.get("session") else "Let me in (gentle prompt)")
+            self.visit.set_sensitive(bool(view.get("session")) or st["type"] == "gated")
         ctx = self.status.get_style_context()
         for c in ("sw-status-blocking", "sw-status-allowed", "sw-status-idle"):
             ctx.remove_class(c)
-        ctx.add_class({"blocking": "sw-status-blocking", "allowed": "sw-status-allowed"}.get(st["type"], "sw-status-idle"))
+        ctx.add_class({"blocking": "sw-status-blocking", "gated": "sw-status-blocking", "allowed": "sw-status-allowed"}.get(st["type"], "sw-status-idle"))
         phase = model.cycle_phase(view["item"], now()) or model.elapsed_text(view["item"], now()) or ""
         self.phase.set_text(phase)
         self.phase.set_visible(bool(phase))
@@ -125,6 +133,16 @@ class ItemRow(Gtk.ListBoxRow):
 
     def _target(self) -> dict[str, Any]:
         return item_target(self.item_id)
+
+    def _visit(self, _b: Gtk.Button) -> None:
+        if self.view.get("session"):
+            try:
+                self.win.client.end_session(self.item_id)
+            except DaemonError as e:
+                dialogs.error(self.win, e)
+        else:
+            dialogs.gentle_prompt(self.win, self.win.client, self.view)
+        self.win.refresh(True)
 
     def _toggle(self, _sw: Gtk.Switch, state: bool) -> bool:
         item = dict(self.view["item"])
@@ -403,6 +421,23 @@ class MainWindow(Gtk.ApplicationWindow):
         row.add(self.s_clock)
         box.add(row)
         box.add(dim("Used here, in the panel, on the block page, in notifications and by stillwaterctl."))
+        sw = Gtk.CheckButton(label="On-screen readout of allowance time used and left, and why you came in")
+        sw.connect("toggled", self._setting_toggled, "usage_hud")
+        self.s_widgets["usage_hud"] = sw
+        box.add(sw)
+        box.add(dim("A small see-through panel that clicks through to what is under it. Hold Ctrl+Shift and drag it to move it."))
+        exp = Gtk.Expander(label="Readout appearance")
+        exp.add(self._hud_style_box())
+        box.add(exp)
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Gentle prompts: the reason you type must be at least"))
+        mi = Gtk.SpinButton.new_with_range(1, 200, 5)
+        mi.connect("value-changed", lambda w: self._apply_setting("min_intent_chars", int(w.get_value())))
+        self.s_widgets["min_intent_chars"] = mi
+        row.add(mi)
+        row.add(Gtk.Label(label="characters"))
+        box.add(row)
+        box.add(dim("Lowering it needs the settings lock open."))
 
         box.add(section("Protection"))
         for key, text in (
@@ -695,7 +730,7 @@ class MainWindow(Gtk.ApplicationWindow):
             elif isinstance(w, Gtk.ComboBoxText):
                 w.set_active_id(s.get(k, "disabled"))
             elif isinstance(w, Gtk.SpinButton):
-                w.set_value(s.get(k, 5))
+                w.set_value(s.get(k, 40 if k == "min_intent_chars" else 5))
         for pid, cb in self.pack_checks.items():
             cb.set_active(pid in s.get("packs", []))
         f = s.get("image_filter", {})
@@ -756,6 +791,82 @@ class MainWindow(Gtk.ApplicationWindow):
             self._apply_setting(key, w.get_active_id())
         elif isinstance(w, Gtk.SpinButton):
             self._apply_setting(key, int(w.get_value()))
+
+    def _hud_style_box(self) -> Gtk.Widget:
+        """Size, text and colours of the on-screen readout (saved per user)."""
+        cfg = model.load_hud_config()
+        g = Gtk.Grid(column_spacing=10, row_spacing=6, margin_start=12, margin_top=6)
+        row = 0
+
+        def put(text: str, w: Gtk.Widget) -> None:
+            nonlocal row
+            g.attach(Gtk.Label(label=text, xalign=1), 0, row, 1, 1)
+            g.attach(w, 1, row, 1, 1)
+            row += 1
+
+        def spin(key: str, lo: int, hi: int, step: int = 1) -> Gtk.SpinButton:
+            s = Gtk.SpinButton.new_with_range(lo, hi, step)
+            s.set_value(int(cfg.get(key, model.HUD_DEFAULTS[key])))
+            s.connect("value-changed", lambda w: model.save_hud_config(**{key: int(w.get_value())}))
+            return s
+
+        def colour(key: str) -> Gtk.ColorButton:
+            rgba = Gdk.RGBA()
+            rgba.parse(str(cfg.get(key, model.HUD_DEFAULTS[key])))
+            b = Gtk.ColorButton.new_with_rgba(rgba)
+
+            def changed(w: Gtk.ColorButton) -> None:
+                c = w.get_rgba()
+                model.save_hud_config(**{key: "#{:02x}{:02x}{:02x}".format(*(round(v * 255) for v in (c.red, c.green, c.blue)))})
+
+            b.connect("color-set", changed)
+            return b
+
+        def combo(key: str, choices: tuple[tuple[str, str], ...]) -> Gtk.ComboBoxText:
+            c = Gtk.ComboBoxText()
+            for k, t in choices:
+                c.append(k, t)
+            c.set_active_id(str(cfg.get(key, model.HUD_DEFAULTS[key])))
+            c.connect("changed", lambda w: model.save_hud_config(**{key: w.get_active_id()}))
+            return c
+
+        fb = Gtk.FontButton(use_font=True, show_size=False)
+        fb.set_level(Gtk.FontChooserLevel.FAMILY)
+        fb.set_font(f"{cfg.get('font', 'Sans')} 11")
+        fb.connect("font-set", lambda w: model.save_hud_config(font=w.get_font_family().get_name() if w.get_font_family() else "Sans"))
+        put("Font", fb)
+        put("Text size (pt)", spin("font_size", 6, 72))
+        put("Intent size (pt)", spin("intent_size", 6, 72))
+        put("Intent style", combo("intent_style", (("normal", "Normal"), ("bold", "Bold"), ("italic", "Italic"), ("bold-italic", "Bold italic"))))
+        put("Width (characters)", spin("width_chars", 10, 200, 2))
+        put("Padding", spin("padding", 0, 60))
+        put("Alignment", combo("align", (("left", "Left"), ("center", "Centre"), ("right", "Right"))))
+        put("Text colour", colour("text_color"))
+        put("Intent colour", colour("intent_color"))
+        put("Background", colour("background"))
+        put("Background opacity (%)", spin("opacity", 0, 100, 5))
+        show = Gtk.Box(spacing=12)
+        for key, text in (("show_usage", "Time used / left"), ("show_intent", "Your intent")):
+            cb = Gtk.CheckButton(label=text, active=bool(cfg.get(key, True)))
+            cb.connect("toggled", lambda w, k=key: model.save_hud_config(**{k: w.get_active()}))
+            show.add(cb)
+        put("Show", show)
+        reset = Gtk.Button(label="Reset look and position", halign=Gtk.Align.START)
+
+        def do_reset(_b: Gtk.Button) -> None:
+            try:
+                model.hud_config_path().unlink()
+            except OSError:
+                pass
+            dialogs.message(self, "Readout reset", "Reopen Settings to see the default values. The readout moves back to the bottom right next time it appears.")
+            app = self.get_application()
+            if isinstance(app, StillwaterApp) and app.hud is not None:
+                app.hud.placed = False
+                app.hud.hide()
+
+        reset.connect("clicked", do_reset)
+        g.attach(reset, 1, row, 1, 1)
+        return g
 
     def _add_list(self, _b: Gtk.Button) -> None:
         got = dialogs.ask_list(self)
@@ -1003,6 +1114,7 @@ class StillwaterApp(Gtk.Application):
         self.window: MainWindow | None = None
         self.tray = None
         self.hold_for_tray = False
+        self.hud: Any = None
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
@@ -1022,6 +1134,12 @@ class StillwaterApp(Gtk.Application):
             menu.show_all()
             self.tray.set_secondary_menu(menu)
             self.hold()
+        try:
+            from .hud import Hud
+
+            self.hud = Hud(self.client)
+        except Exception as e:  # noqa: BLE001 — the readout is optional
+            print(f"stillwater-ui: on-screen readout unavailable: {e}", file=sys.stderr)
 
     def do_command_line(self, cmd: Gio.ApplicationCommandLine) -> int:
         args = cmd.get_arguments()[1:]

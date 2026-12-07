@@ -15,6 +15,22 @@
   <h1 id="title">This page is blocked</h1>
   <p class="sub" id="url"></p>
   <p class="until" id="until" hidden></p>
+  <section id="prompt" hidden>
+    <p class="breath" id="breath">Take a breath.</p>
+    <p class="wait" id="wait"></p>
+    <form id="prompt-form" hidden>
+      <label for="intent" id="intent-label">What are you here to do?</label>
+      <textarea id="intent" rows="2" maxlength="200" placeholder="e.g. watch the lecture for class"></textarea>
+      <label for="minutes">For how long?</label>
+      <select id="minutes"></select>
+      <p class="left" id="left"></p>
+      <div class="buttons">
+        <button type="submit" id="go">Go in</button>
+        <button type="button" id="leave" class="quiet">Never mind</button>
+      </div>
+      <p class="bad" id="prompt-error" hidden></p>
+    </form>
+  </section>
   <section id="reminders-box" hidden>
     <h2>Instead, try</h2>
     <ul id="reminders"></ul>

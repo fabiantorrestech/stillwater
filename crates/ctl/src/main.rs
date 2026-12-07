@@ -57,9 +57,20 @@ enum Cmd {
         /// none | until | code[:LEN] | cooldown:DURATION | friend. Timed blocks default to `until`.
         #[arg(long)]
         lock: Option<String>,
-        /// Allow these minutes per day before blocking.
+        /// Allowed time before blocking, e.g. 30 (minutes), 45m, 2h. Per day
+        /// unless --per says otherwise.
         #[arg(long, conflicts_with = "rotate")]
-        daily: Option<u32>,
+        daily: Option<String>,
+        /// The allowance period: day | week | month.
+        #[arg(long, value_parser = ["day", "week", "month"], requires = "daily")]
+        per: Option<String>,
+        /// Gentle prompt instead of a flat block: WAIT/MAX[/PER_DAY], e.g.
+        /// 30s/15m/3 = wait 30 s, then say why, then up to 15 min, 3 times a day.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// With --prompt: don't ask for an intent.
+        #[arg(long, requires = "prompt")]
+        no_intent: bool,
         /// Rotate ALLOWED/BLOCKED minutes, e.g. 50/10.
         #[arg(long)]
         rotate: Option<String>,
@@ -124,6 +135,9 @@ enum Cmd {
     Disable {
         id: u64,
     },
+    /// Gentle-prompt sessions: let yourself in through a block's prompt.
+    #[command(subcommand)]
+    Session(SessionCmd),
     Delete {
         id: u64,
     },
@@ -224,6 +238,19 @@ fn get_settings(c: &mut Client) -> Result<stillwater_core::item::Settings> {
         bail!("unexpected reply")
     };
     Ok(settings)
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCmd {
+    /// Wait out the prompt, then open a session: `session start 3 15m "reply to Sam"`.
+    Start {
+        id: u64,
+        minutes: String,
+        #[arg(default_value = "")]
+        intent: String,
+    },
+    /// Close a session early.
+    End { id: u64 },
 }
 
 #[derive(Debug, Subcommand)]
@@ -558,6 +585,19 @@ fn fmt_status(s: &ItemStatus) -> String {
         ),
         ItemStatus::Blocking { until: Some(t) } => format!("BLOCKING until {}", fmt_time(*t)),
         ItemStatus::Blocking { until: None } => "BLOCKING".into(),
+        ItemStatus::Gated {
+            remaining_secs,
+            sessions_left,
+        } => {
+            let mut parts = vec!["behind a gentle prompt".to_owned()];
+            if let Some(r) = remaining_secs {
+                parts.push(format!("{} allowed", fmt_minutes((*r / 60) as usize)));
+            }
+            if let Some(n) = sessions_left {
+                parts.push(format!("{n} visits left today"));
+            }
+            parts.join(", ")
+        }
     }
 }
 
@@ -642,6 +682,66 @@ fn print_view(v: &ItemView) {
     if !how.is_empty() {
         println!("    {}", how.join(", "));
     }
+    if let Allowance::Daily { minutes, period } = &i.allowance {
+        println!(
+            "    allowance: {} used of {} per {}",
+            fmt_minutes((v.used_secs / 60) as usize),
+            fmt_minutes(*minutes as usize),
+            period.noun()
+        );
+    }
+    if let Some(p) = &i.prompt {
+        println!(
+            "    gentle prompt: wait {}s, up to {} per session{}{}",
+            p.wait_secs,
+            fmt_minutes(p.max_minutes as usize),
+            if p.per_day > 0 {
+                format!(", {} a day", p.per_day)
+            } else {
+                String::new()
+            },
+            if p.ask_intent {
+                ", asks your intent"
+            } else {
+                ""
+            }
+        );
+    }
+    if let Some(s) = &v.session {
+        println!(
+            "    session open until {}{}",
+            fmt_time(s.until),
+            if s.intent.is_empty() {
+                String::new()
+            } else {
+                format!(" — “{}”", s.intent)
+            }
+        );
+    }
+}
+
+/// "30" (minutes), "45m", "2h".
+fn parse_minutes(s: &str) -> Result<u32> {
+    if let Ok(m) = s.parse::<u32>() {
+        return Ok(m);
+    }
+    let d = parse_duration(s)?;
+    u32::try_from(d.as_secs() / 60).map_err(|e| anyhow!("{e}"))
+}
+
+/// WAIT/MAX[/PER_DAY], e.g. 30s/15m/3.
+fn parse_prompt(s: &str, ask_intent: bool) -> Result<stillwater_core::item::Prompt> {
+    let parts: Vec<&str> = s.split('/').collect();
+    if !(2..=3).contains(&parts.len()) {
+        bail!("--prompt wants WAIT/MAX[/PER_DAY], e.g. 30s/15m/3");
+    }
+    let wait = u32::try_from(parse_duration(parts[0])?.as_secs()).map_err(|e| anyhow!("{e}"))?;
+    Ok(stillwater_core::item::Prompt {
+        wait_secs: wait,
+        ask_intent,
+        max_minutes: parse_minutes(parts[1])?,
+        per_day: parts.get(2).map(|n| n.parse()).transpose()?.unwrap_or(0),
+    })
 }
 
 fn target_of(s: &str) -> Result<LockTarget> {
@@ -812,6 +912,9 @@ fn run() -> Result<()> {
             name,
             lock,
             daily,
+            per,
+            prompt,
+            no_intent,
             rotate,
             schedule,
             focus,
@@ -838,7 +941,17 @@ fn run() -> Result<()> {
                 item.ends_at = Some(Timestamp::now().checked_add(parse_duration(d)?)?);
             }
             if let Some(m) = daily {
-                item.allowance = Allowance::Daily { minutes: m };
+                item.allowance = Allowance::Daily {
+                    minutes: parse_minutes(&m)?,
+                    period: match per.as_deref() {
+                        Some("week") => stillwater_core::allowance::Period::Week,
+                        Some("month") => stillwater_core::allowance::Period::Month,
+                        _ => stillwater_core::allowance::Period::Day,
+                    },
+                };
+            }
+            if let Some(p) = prompt {
+                item.prompt = Some(parse_prompt(&p, !no_intent)?);
             }
             if let Some(r) = rotate {
                 let (a, b) = r
@@ -906,6 +1019,33 @@ fn run() -> Result<()> {
             i.enabled = false;
             Ok(())
         })?,
+        Cmd::Session(SessionCmd::Start {
+            id,
+            minutes,
+            intent,
+        }) => {
+            let id = ItemId(id);
+            let Reply::Prompt { wait_left_secs } = c.call(&Request::OpenPrompt { id })? else {
+                bail!("unexpected reply")
+            };
+            if wait_left_secs > 0 {
+                if !cli.json {
+                    println!("Waiting {wait_left_secs} s…");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(wait_left_secs + 1));
+            }
+            c.call(&Request::StartSession {
+                id,
+                minutes: parse_minutes(&minutes)?,
+                intent,
+            })?;
+            if !cli.json {
+                println!("Session open.");
+            }
+        }
+        Cmd::Session(SessionCmd::End { id }) => {
+            c.call(&Request::EndSession { id: ItemId(id) })?;
+        }
         Cmd::Delete { id } => {
             c.call(&Request::DeleteItem { id: ItemId(id) })?;
         }

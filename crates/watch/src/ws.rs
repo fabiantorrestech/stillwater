@@ -52,6 +52,11 @@ pub struct Hub {
     pub pending_images: HashMap<u64, crate::vision::Pending>,
     next_image: u64,
     pub vision_tx: Option<mpsc::Sender<(u64, String)>>,
+    /// To the daemon (gentle-prompt sessions).
+    pub daemon_tx: Option<mpsc::Sender<FromWatch>>,
+    /// Session requests waiting for the daemon: forwarding id → (conn, req).
+    pending_sessions: HashMap<u64, (u64, u64)>,
+    next_session: u64,
 }
 
 pub type SharedHub = Arc<Mutex<Hub>>;
@@ -61,6 +66,15 @@ impl Hub {
     pub fn broadcast(&self, msg: &ToExt) {
         for c in self.conns.values() {
             let _ = c.tx.send(msg.clone());
+        }
+    }
+
+    /// Pass the daemon's answer to a session request back to its page.
+    pub fn session_result(&mut self, fid: u64, ok: bool, message: String) {
+        if let Some((conn, req)) = self.pending_sessions.remove(&fid)
+            && let Some(c) = self.conns.get(&conn)
+        {
+            let _ = c.tx.send(ToExt::SessionResult { req, ok, message });
         }
     }
 
@@ -208,11 +222,13 @@ async fn handle(
     if let Ok(mut h) = hub.lock() {
         h.conns.remove(&id);
         h.pending_images.retain(|_, p| p.conn != id);
+        h.pending_sessions.retain(|_, (c, _)| *c != id);
     }
     info!(id, "extension disconnected");
     result
 }
 
+#[allow(clippy::too_many_lines)] // one arm per message
 fn on_message(id: u64, m: FromExt, hub: &SharedHub, policy: &SharedPolicy) -> Vec<ToExt> {
     let Ok(mut h) = hub.lock() else { return vec![] };
     let Some(c) = h.conns.get_mut(&id) else {
@@ -299,6 +315,47 @@ fn on_message(id: u64, m: FromExt, hub: &SharedHub, policy: &SharedPolicy) -> Ve
             }
             h.pending_images
                 .insert(fid, crate::vision::Pending { conn: id, req });
+            vec![]
+        }
+        FromExt::OpenPrompt { item } => {
+            if let Some(tx) = &h.daemon_tx {
+                let _ = tx.try_send(FromWatch::PromptOpened {
+                    item: stillwater_core::item::ItemId(item),
+                });
+            }
+            vec![]
+        }
+        FromExt::StartSession {
+            req,
+            item,
+            minutes,
+            intent,
+        } => {
+            let fail = |m: &str| {
+                vec![ToExt::SessionResult {
+                    req,
+                    ok: false,
+                    message: m.into(),
+                }]
+            };
+            let Some(tx) = h.daemon_tx.clone() else {
+                return fail("Stillwater is not connected");
+            };
+            if h.pending_sessions.len() >= 64 {
+                return fail("too many requests");
+            }
+            h.next_session += 1;
+            let fid = h.next_session;
+            let msg = FromWatch::StartSession {
+                fid,
+                item: stillwater_core::item::ItemId(item),
+                minutes,
+                intent: intent.chars().take(200).collect(),
+            };
+            if tx.try_send(msg).is_err() {
+                return fail("Stillwater is busy; try again");
+            }
+            h.pending_sessions.insert(fid, (id, req));
             vec![]
         }
         FromExt::Pong { nonce } => {

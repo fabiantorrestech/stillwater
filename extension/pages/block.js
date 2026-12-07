@@ -45,6 +45,84 @@ if (q.get("offline")) {
   }
 }
 
+// Gentle prompt: wait, say why, choose how long, go in.
+const promptInfo = (() => {
+  try {
+    return JSON.parse(q.get("prompt") ?? "null");
+  } catch {
+    return null;
+  }
+})();
+if (promptInfo && !q.get("offline")) {
+  const item = q.get("item");
+  $("title").textContent = `“${q.get("name") ?? "This site"}” — are you sure?`;
+  $("prompt").hidden = false;
+  $("foot").hidden = true;
+  api.runtime.sendMessage({ type: "open-prompt", item }).catch(() => {});
+  const fmt = (m) => (m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`);
+  let cap = promptInfo.max_minutes;
+  if (promptInfo.remaining_secs != null) cap = Math.max(1, Math.min(cap, Math.ceil(promptInfo.remaining_secs / 60)));
+  const choices = [...new Set([1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, cap])].filter((m) => m <= cap).sort((a, b) => a - b);
+  for (const m of choices) $("minutes").append(new Option(fmt(m), String(m)));
+  $("minutes").value = String(choices.includes(10) ? 10 : choices[choices.length - 1]);
+  const bits = [];
+  if (promptInfo.remaining_secs != null) bits.push(`${fmt(Math.floor(promptInfo.remaining_secs / 60))} of your allowance left`);
+  if (promptInfo.sessions_left != null) bits.push(`${promptInfo.sessions_left} ${promptInfo.sessions_left === 1 ? "visit" : "visits"} left today`);
+  $("left").textContent = bits.join(" · ");
+  if (promptInfo.ask_intent && promptInfo.min_intent_chars > 1) {
+    $("intent-label").textContent = `What are you here to do? (at least ${promptInfo.min_intent_chars} characters)`;
+    const count = () => {
+      const n = [...$("intent").value.trim()].length;
+      $("left").textContent = `${n} / ${promptInfo.min_intent_chars} characters` + (bits.length ? ` · ${bits.join(" · ")}` : "");
+    };
+    $("intent").addEventListener("input", count);
+    count();
+  }
+  if (!promptInfo.ask_intent) {
+    $("intent").hidden = true;
+    $("intent-label").hidden = true;
+  }
+  const end = Date.now() + promptInfo.wait_secs * 1000;
+  const tick = () => {
+    const s = Math.ceil((end - Date.now()) / 1000);
+    if (s > 0) {
+      $("wait").textContent = `You can continue in ${s} s.`;
+      setTimeout(tick, 250);
+    } else {
+      $("breath").textContent = "Still want to go in?";
+      $("wait").textContent = "";
+      $("prompt-form").hidden = false;
+      if (promptInfo.ask_intent) $("intent").focus();
+    }
+  };
+  tick();
+  $("leave").addEventListener("click", () => {
+    if (history.length > 1) history.back();
+    else window.close();
+  });
+  $("prompt-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const intent = $("intent").value.trim();
+    const min = Math.max(1, promptInfo.min_intent_chars ?? 1);
+    if (promptInfo.ask_intent && [...intent].length < min) {
+      $("prompt-error").textContent = `Say what you are here to do in at least ${min} characters (${[...intent].length} so far).`;
+      $("prompt-error").hidden = false;
+      return;
+    }
+    $("go").disabled = true;
+    const r = await api.runtime.sendMessage({ type: "start-session", item, minutes: Number($("minutes").value), intent }).catch(() => null);
+    if (r?.ok) {
+      $("breath").textContent = "Go ahead. Stillwater will tell you when the time is up.";
+      $("prompt-form").hidden = true;
+      if (!q.get("overlay") && url) setTimeout(() => location.replace(url), 700);
+    } else {
+      $("go").disabled = false;
+      $("prompt-error").textContent = r?.message ? r.message[0].toUpperCase() + r.message.slice(1) + "." : "Could not reach Stillwater.";
+      $("prompt-error").hidden = false;
+    }
+  });
+}
+
 // Go back to the page once it is no longer blocked. (As an overlay the
 // background takes the cover off instead.)
 async function poll() {

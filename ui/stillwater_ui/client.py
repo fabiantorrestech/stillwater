@@ -115,6 +115,16 @@ class Client:
     def import_backup(self, backup: dict[str, Any], replace: bool = False) -> dict[str, Any]:
         return self.call({"op": "import", "backup": backup, "replace": replace})
 
+    def open_prompt(self, item_id: int) -> int:
+        """Start a gentle prompt's wait; returns seconds still to wait."""
+        return int(self.call({"op": "open_prompt", "id": item_id})["wait_left_secs"])
+
+    def start_session(self, item_id: int, minutes: int, intent: str) -> None:
+        self.call({"op": "start_session", "id": item_id, "minutes": minutes, "intent": intent})
+
+    def end_session(self, item_id: int) -> None:
+        self.call({"op": "end_session", "id": item_id})
+
     def lists(self) -> list[dict[str, Any]]:
         return self.call({"op": "lists"})["lists"]
 
