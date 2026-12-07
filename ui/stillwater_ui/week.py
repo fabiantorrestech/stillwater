@@ -101,8 +101,11 @@ class WeekView(Gtk.Box):
         )
 
     def set_items(self, items: list[dict[str, Any]]) -> None:
-        # Turned-off rules only show their autostart times.
-        self.items = [i for i in items if i.get("enabled", True) or i.get("autostart")]
+        # Turned-off rules only show their autostart times; the rule being
+        # edited (first) is always shown, so its lane stays lane 1.
+        keep = items[:1] if self.editor is not None else []
+        rest = items[1:] if self.editor is not None else items
+        self.items = keep + [i for i in rest if i.get("enabled", True) or i.get("autostart")]
         for c in self.legend.get_children():
             self.legend.remove(c)
         for n, item in enumerate(self.items, 1):
@@ -200,8 +203,9 @@ class WeekView(Gtk.Box):
         if edge:
             key, r, which = edge
             a, b = model.range_minutes(r)
+            edge_m = a if which == "start" else (b if b else 1440)
             self._drag = {"mode": "resize", "col": col, "key": key, "range": r, "which": which,
-                          "m0": a if which == "end" else b, "m1": minute, "moved": False}
+                          "m0": a if which == "end" else b, "m1": edge_m, "orig": edge_m, "moved": False}
         else:
             self._drag = {"mode": "new", "col": col, "m0": self._snap(minute), "m1": self._snap(minute), "moved": False,
                           "ev": ev.copy()}
@@ -220,7 +224,10 @@ class WeekView(Gtk.Box):
             m = self._snap(at[1])
             if m != self._drag["m1"]:
                 self._drag["m1"] = m
-                self._drag["moved"] = abs(m - self._drag["m0"]) >= self.SNAP or self._drag["mode"] == "resize"
+                if self._drag["mode"] == "resize":
+                    self._drag["moved"] = m != self._drag["orig"]
+                else:
+                    self._drag["moved"] = abs(m - self._drag["m0"]) >= self.SNAP
                 self.area.queue_draw()
         return True
 
@@ -266,10 +273,10 @@ class WeekView(Gtk.Box):
                 item(f"Make {day:%a %d %b} different…", lambda: self.editor.week_make_date(day))
         else:
             gap = model.gap_at(s, day, minute) if self._schedule() else (0, 1440)
-            if gap:
+            if gap and gap[1] - gap[0] >= self.SNAP:
                 a, b = gap
                 item(f"Fill this gap ({model.fmt_hm(a)}–{model.fmt_hm(b % 1440)})", lambda: self.editor.week_add(day, a, b))
-            start = self._snap(minute)
+            start = min(self._snap(minute), 1440 - 60)
             item(f"Add an interval here ({model.fmt_hm(start)}, 1 hour)", lambda: self.editor.week_add(day, start, min(1440, start + 60)))
         menu.show_all()
         menu.attach_to_widget(self.area, None)

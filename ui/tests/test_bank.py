@@ -219,6 +219,11 @@ def test_week_view_edits_the_rule(monkeypatch):
     # Fill the gap after Tuesday's slot, and make a date different.
     a, b = model.gap_at(e.week.schedule(), model.week_start(datetime.now().astimezone()).date().replace() + timedelta(days=1), 900)
     assert (a, b) == (780, 1440)
+    # Dragging an edge past the other one swaps them, never overnight.
+    e.week_resize("tue", "09:00-13:00", "start", 14 * 60)
+    assert e.week.get_slots()["tue"] == [(780, 840)]
+    e.week_resize("tue", "13:00-14:00", "end", 9 * 60)
+    assert e.week.get_slots()["tue"] == [(540, 780)]
     out = e.result()
     assert out["schedule"]["tue"] == ["09:00-13:00"]
     assert out["allowance_during"]["tue"] == ["09:00-13:00"]

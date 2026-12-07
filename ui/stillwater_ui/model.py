@@ -189,11 +189,21 @@ def pattern_for_file(path: str) -> str | None:
             entry = cp["Desktop Entry"]
         except (KeyError, OSError, configparser.Error):
             return None
-        exec_ = entry.get("Exec", "").split()
+        import shlex
+
+        try:
+            words = shlex.split(entry.get("Exec", ""))
+        except ValueError:
+            words = entry.get("Exec", "").split()
+        # Skip `env VAR=value …` and the %u-style field codes.
+        words = [w for w in words if not w.startswith("%")]
+        while words and (Path(words[0]).name == "env" or ("=" in words[0] and not words[0].startswith("/"))):
+            words.pop(0)
+        exec_ = words
         flatpak = None
         if exec_ and Path(exec_[0]).name == "flatpak":
             flatpak = next((a for a in exec_[1:] if a.count(".") >= 2 and not a.startswith("-")), None)
-        exe = next((a for a in exec_ if not a.startswith("-") and "=" not in a), None) if exec_ else None
+        exe = exec_[0] if exec_ else None
         if flatpak:
             return f"flatpak:{flatpak}"
         return app_pattern_for(p.stem, exe, None) if exe else None
@@ -839,8 +849,8 @@ def join_minutes(amount: int, unit: str) -> int:
 
 
 # What the readout says, one rule at a time. Placeholders are filled from
-# the rule; a line whose placeholders (other than {rule}) are all empty is
-# left out. Lines with {intent} are drawn in the intent style.
+# the rule; a line with an empty placeholder is left out. Lines with
+# {intent} are drawn in the intent style.
 READOUT_PLACEHOLDERS: dict[str, str] = {
     "rule": "the rule's name",
     "intent": "what you said you came to do",
@@ -858,7 +868,8 @@ DEFAULT_READOUT = (
     "{rule}: {visit_left} left in this visit\n"
     "→ {intent}\n"
     "{used} used · {left} left {period}\n"
-    "{interval_left} left in this interval · {visits_left} visits left"
+    "{interval_left} left in this interval\n"
+    "{visits_left} visits left today"
 )
 _INTENT_MARK = "\x01"
 
@@ -927,10 +938,16 @@ def render_readout(view: dict[str, Any], template: str, now: datetime) -> list[s
     vals = readout_values(view, now)
     out: list[str] = []
     for line in (template or DEFAULT_READOUT).split("\n"):
-        names = [f for _t, f, _s, _c in string.Formatter().parse(line) if f]
-        # {rule} alone doesn't keep a line: the others are the news.
+        try:
+            names = [f for _t, f, _s, _c in string.Formatter().parse(line) if f]
+        except ValueError:  # a stray { or }: show the line as typed
+            if line.strip():
+                out.append(line)
+            continue
+        # A line is shown only when all its placeholders have something
+        # ({rule} always does).
         data = [n for n in names if n in vals and n != "rule"]
-        if data and not any(vals[n] for n in data):
+        if data and not all(vals[n] for n in data):
             continue
         try:
             text = line.format_map({**{n: "{" + n + "}" for n in names}, **vals})

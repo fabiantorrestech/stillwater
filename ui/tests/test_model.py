@@ -464,7 +464,10 @@ def test_readout_template_drops_empty_lines():
         "reentry": {"entries_today": 2, "next_wait_secs": 180},
     }
     rows = model.render_readout(view, model.DEFAULT_READOUT, now)
-    assert rows == ["10m used · 50m left today", "45m left in this interval · 4 visits left"]
+    assert rows == ["10m used · 50m left today", "45m left in this interval", "4 visits left today"]
+    # A line with an empty placeholder is left out; a stray brace shows as typed.
+    assert model.render_readout(dict(view, interval_ends=None), "{interval_left} left · {visits_left} visits", now) == []
+    assert model.render_readout(view, "{used", now) == ["{used"]
     custom = "{rule}\n\n[{entries_today} in, next wait {next_wait}]\nIntent: {intent}\nunknown {nope} stays"
     rows = model.render_readout(view, custom, now)
     assert rows == ["Socials", "[2 in, next wait 3m]", "unknown {nope} stays"]
@@ -492,3 +495,13 @@ def test_pattern_for_a_browsed_program(tmp_path):
     f = tmp_path / "d.desktop"
     f.write_text("[Desktop Entry]\nName=Discord\nExec=/usr/bin/flatpak run --branch=stable com.discordapp.Discord\n")
     assert model.pattern_for_file(str(f)) == "flatpak:com.discordapp.Discord"
+
+
+
+def test_browsed_snap_launcher_names_the_program(tmp_path):
+    d = tmp_path / "firefox.desktop"
+    d.write_text('[Desktop Entry]\nExec=env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/firefox.desktop /snap/bin/firefox %u\n')
+    assert model.pattern_for_file(str(d)) == "exe:firefox"
+    q = tmp_path / "q.desktop"
+    q.write_text('[Desktop Entry]\nExec="/opt/My App/myapp" --flag %F\n')
+    assert model.pattern_for_file(str(q)) == "exe:myapp"

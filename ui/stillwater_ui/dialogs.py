@@ -2110,8 +2110,14 @@ class ItemEditor(Gtk.Dialog):
         iso = day.isoformat()
         row = self.dates.row_for(iso)
         if row is not None:
-            row.mode.set_active_id("times")
-            self.dates.add_date_slot(row, a, b % 1440)
+            if row.mode.get_active_id() != "times":
+                # A day off becomes a day with just this slot.
+                for c in row.box.get_children():
+                    c.destroy()
+                self.dates.add_date_slot(row, a, b % 1440)
+                row.mode.set_active_id("times")
+            else:
+                self.dates.add_date_slot(row, a, b % 1440)
         else:
             key = model.DAYS[day.weekday()]
             self.week.add_slot(key, a, b % 1440)
@@ -2123,7 +2129,16 @@ class ItemEditor(Gtk.Dialog):
         if row is None:
             return
         a, b = model.range_minutes(rng)
+        overnight = b < a
         new_a, new_b = (minute, b) if which == "start" else (a, minute)
+        if overnight:
+            # Its end is on the next day: keep it there.
+            if which == "end":
+                new_b = min(minute, a - 15) if minute < 1440 else b
+            new_a = min(new_a, 1440 - 15)
+        elif new_a > new_b:
+            new_a, new_b = new_b, new_a  # an edge dragged past the other one
+        new_a = min(new_a, 1440 - 15)
         if new_a % 1440 == new_b % 1440:
             return
         row.pickers[0].set_minutes(new_a)
@@ -2184,9 +2199,10 @@ class ItemEditor(Gtk.Dialog):
         if d.run() == Gtk.ResponseType.OK:
             try:
                 na, nb = p1.get_minutes(), p2.get_minutes()
+                new_rng = model.make_range(na, nb)  # checks it first
                 row.pickers[0].set_minutes(na)
                 row.pickers[1].set_minutes(nb)
-                self.a_times.renamed((key, rng), (key, model.make_range(na, nb)))
+                self.a_times.renamed((key, rng), (key, new_rng))
                 self._edited()
             except ValueError as e:
                 message(d, "Please check", str(e))

@@ -1336,7 +1336,8 @@ class MainWindow(Gtk.ApplicationWindow):
         help_ = Gtk.Expander(label="Placeholders")
         hl = Gtk.Label(
             label="\n".join(f"{{{k}}} — {v}" for k, v in model.READOUT_PLACEHOLDERS.items())
-            + "\n\nA line is left out when its placeholders (other than {rule}) are all empty. Lines with {intent} use the intent style.",
+            + "\n\nA line is left out when one of its placeholders is empty, so put things that may be missing on lines of their own. "
+            "Lines with {intent} use the intent style.",
             xalign=0, wrap=True, max_width_chars=60, selectable=True,
         )
         hl.set_margin_start(12)
