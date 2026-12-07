@@ -45,7 +45,7 @@ if (q.get("offline")) {
   }
 }
 
-// Breaks the block allows: the Stillwater tray asks for the code.
+// Breaks the rule allows: the Stillwater tray asks for the code.
 const breakMinutes = Number(q.get("break") ?? 0);
 if (breakMinutes > 0 && !q.get("offline") && !q.get("prompt")) {
   $("break-box").hidden = false;
@@ -72,14 +72,17 @@ if (promptInfo && !q.get("offline")) {
   // Start the wait (the daemon keeps it if it is already running).
   api.runtime.sendMessage({ type: "open-prompt", item }).catch(() => {});
   const fmt = (m) => (m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`);
-  let cap = promptInfo.max_minutes;
-  if (promptInfo.remaining_secs != null) cap = Math.max(1, Math.min(cap, Math.ceil(promptInfo.remaining_secs / 60)));
+  // An allowance with no time budget (e.g. "unlimited") sends no
+  // remaining_secs: then there is nothing "left" to show or cap by.
+  const remaining = Number.isFinite(promptInfo.remaining_secs) ? Math.max(0, promptInfo.remaining_secs) : null;
+  let cap = Number.isFinite(promptInfo.max_minutes) && promptInfo.max_minutes > 0 ? Math.floor(promptInfo.max_minutes) : 240;
+  if (remaining != null) cap = Math.max(1, Math.min(cap, Math.ceil(remaining / 60)));
   const choices = [...new Set([1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, cap])].filter((m) => m <= cap).sort((a, b) => a - b);
   for (const m of choices) $("minutes").append(new Option(fmt(m), String(m)));
   $("minutes").value = String(choices.includes(10) ? 10 : choices[choices.length - 1]);
   const bits = [];
-  if (promptInfo.remaining_secs != null) bits.push(`${fmt(Math.floor(promptInfo.remaining_secs / 60))} of your allowance left`);
-  if (promptInfo.sessions_left != null) bits.push(`${promptInfo.sessions_left} ${promptInfo.sessions_left === 1 ? "visit" : "visits"} left today`);
+  if (remaining != null) bits.push(remaining < 60 ? "Under a minute of your allowance left" : `${fmt(Math.floor(remaining / 60))} of your allowance left`);
+  if (Number.isFinite(promptInfo.sessions_left)) bits.push(`${promptInfo.sessions_left} ${promptInfo.sessions_left === 1 ? "visit" : "visits"} left today`);
   $("left").textContent = bits.join(" · ");
   if (promptInfo.ask_intent && promptInfo.min_intent_chars > 1) {
     $("intent-label").textContent = `What are you here to do? (at least ${promptInfo.min_intent_chars} characters)`;
@@ -95,7 +98,7 @@ if (promptInfo && !q.get("offline")) {
     $("intent-label").hidden = true;
   }
   const started = promptInfo.wait_started ? Date.parse(promptInfo.wait_started) : NaN;
-  const end = (Number.isFinite(started) ? started : Date.now()) + promptInfo.wait_secs * 1000;
+  const end = (Number.isFinite(started) ? started : Date.now()) + (Number(promptInfo.wait_secs) || 0) * 1000;
   const span = (s) => {
     const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
     if (d) return `${d} d ${h} h`;
@@ -144,11 +147,20 @@ if (promptInfo && !q.get("offline")) {
 }
 
 // Go back to the page once it is no longer blocked. (As an overlay the
-// background takes the cover off instead.)
+// background takes the cover off instead.) The question goes to whoever
+// blocked the page: a block the extension made itself carries a `reason`
+// and is re-checked by the extension; otherwise the Stillwater service is
+// asked, with the title and YouTube channel the page was blocked on.
 async function poll() {
-  if (!url || q.get("overlay")) return;
+  if (!url || q.get("overlay") || q.get("offline")) return;
   try {
-    const r = await api.runtime.sendMessage({ type: "still-blocked", url });
+    const r = await api.runtime.sendMessage({
+      type: "still-blocked",
+      url,
+      reason: q.get("reason"),
+      title: q.get("t"),
+      channel: q.get("ch"),
+    });
     if (r && r.blocked === false) location.replace(url);
   } catch {
     /* background asleep */

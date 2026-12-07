@@ -3,7 +3,9 @@
 // It holds no rules of its own: the local Stillwater watcher
 // (ws://127.0.0.1:47600) decides. The extension reports what you are
 // looking at, redirects blocked tabs to the block page, and keeps the last
-// network rules installed so plain-domain blocks survive a watcher restart.
+// network rules installed so plain-domain rules survive a watcher restart.
+// (The one block it makes itself is the Reddit 18+ check that the
+// "Reddit: no NSFW" pack asks of the content script.)
 // No data ever leaves this computer.
 "use strict";
 
@@ -149,6 +151,7 @@ async function onMessage(m) {
       recheckAll();
       break;
     case "features":
+      featuresHeard = true;
       features = m.features ?? {};
       maybeUpdate(features.extension_version);
       await api.storage.local.set({ features });
@@ -233,9 +236,14 @@ function ask(url, title, channel) {
   });
 }
 
-function blockPageUrl(url, page, overlay = false) {
+// `ctx` is what the page was checked with besides its address (title,
+// YouTube channel): the block page asks again with the same facts, or a
+// title- or channel-based rule would look lifted and send it straight back.
+function blockPageUrl(url, page, overlay = false, ctx = {}) {
   const p = new URLSearchParams({ url });
   if (overlay) p.set("overlay", "1");
+  if (ctx.title) p.set("t", String(ctx.title).slice(0, 500));
+  if (ctx.channel) p.set("ch", String(ctx.channel));
   if (page) {
     p.set("item", String(page.item));
     p.set("name", page.name);
@@ -266,22 +274,23 @@ async function setOverlay(tabId, src) {
 
 async function checkTab(tab, force = false) {
   if (!tab || tab.id === undefined || !checkable(tab.url)) return;
-  const channel = channels.get(tab.id) ?? null;
+  const channel = channelOf(tab);
   const key = `${tab.url}|${tab.title ?? ""}|${channel ?? ""}`;
   if (!force && lastChecked.get(tab.id) === key) return;
   lastChecked.set(tab.id, key);
   const v = await ask(tab.url, tab.title, channel);
+  const ctx = { title: tab.title, channel };
   if (v?.block && v.page?.overlay) {
     overlaid.add(tab.id);
-    if (!(await setOverlay(tab.id, blockPageUrl(tab.url, v.page, true)))) {
+    if (!(await setOverlay(tab.id, blockPageUrl(tab.url, v.page, true, ctx)))) {
       // No content script (e.g. a store page): fall back to the block page.
       overlaid.delete(tab.id);
-      api.tabs.update(tab.id, { url: blockPageUrl(tab.url, v.page) }).catch(() => {});
+      api.tabs.update(tab.id, { url: blockPageUrl(tab.url, v.page, false, ctx) }).catch(() => {});
     }
   } else if (v?.block) {
     overlaid.delete(tab.id);
     try {
-      await api.tabs.update(tab.id, { url: blockPageUrl(tab.url, v.page) });
+      await api.tabs.update(tab.id, { url: blockPageUrl(tab.url, v.page, false, ctx) });
     } catch {
       /* tab closed */
     }
@@ -434,7 +443,50 @@ async function classifyImage(url, dataUrl) {
 
 // ---------------------------------------------------------------- content scripts
 
-const channels = new Map(); // tabId -> YouTube channel handle
+// tabId -> { url, channel }: the YouTube channel the content script found
+// on that address. A channel only counts for the address it was seen on, so
+// after a blocked video the next page in the tab (home, another channel's
+// video) is not judged by the old channel.
+const channels = new Map();
+
+function samePage(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.split("#")[0] === b.split("#")[0];
+}
+
+function channelOf(tab) {
+  const c = channels.get(tab.id);
+  return c && samePage(c.url, tab.url) ? c.channel : null;
+}
+
+function hostMatches(h, list) {
+  return list.some((d) => h === d || h.endsWith("." + d));
+}
+
+// Blocks the extension makes on its own, without the Stillwater service,
+// are re-checked here rather than asked of the service (which knows nothing
+// of them and would always say "not blocked").
+//   reddit_nsfw: a subreddit marked 18+, while the "Reddit: no NSFW" pack is on.
+// Returns true/false, or null when it cannot tell yet.
+async function extensionStillBlocks(reason, url) {
+  await featuresLoaded;
+  if (reason === "reddit_nsfw") {
+    if (!Array.isArray(features.packs)) return null; // never heard the settings
+    let host;
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+    return features.packs.some((p) => p?.nsfw_check === "reddit" && hostMatches(host, p.hosts ?? []));
+  }
+  return null; // a reason this copy does not know: stay blocked
+}
+
+async function stillBlocked(msg) {
+  if (msg.reason) return { blocked: await extensionStillBlocks(String(msg.reason), msg.url), connected };
+  const v = await ask(msg.url, msg.title ?? null, msg.channel ?? null);
+  return { blocked: v ? !!v.block : null, connected };
+}
 
 function broadcastFeatures() {
   api.tabs.query({}).then((tabs) => {
@@ -446,9 +498,10 @@ function broadcastFeatures() {
 
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "channel" && sender.tab) {
+    const url = typeof msg.href === "string" ? msg.href : sender.tab.url;
     const prev = channels.get(sender.tab.id);
-    if (prev !== msg.channel) {
-      channels.set(sender.tab.id, msg.channel);
+    if (!prev || prev.channel !== msg.channel || !samePage(prev.url, url)) {
+      channels.set(sender.tab.id, { url, channel: msg.channel });
       checkTab(sender.tab, true);
     }
     return false;
@@ -465,10 +518,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "overlay-query" && sender?.tab) {
     // A page just loaded: should it be covered?
     const tab = sender.tab;
-    ask(tab.url, tab.title, channels.get(tab.id) ?? null).then((v) => {
+    const channel = channelOf(tab);
+    ask(tab.url, tab.title, channel).then((v) => {
       if (v?.block && v.page?.overlay) {
         overlaid.add(tab.id);
-        sendResponse({ src: blockPageUrl(tab.url, v.page, true) });
+        sendResponse({ src: blockPageUrl(tab.url, v.page, true, { title: tab.title, channel }) });
       } else {
         sendResponse({ src: null });
       }
@@ -488,8 +542,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg?.type === "still-blocked") {
-    // From the block page: is this address still blocked?
-    ask(msg.url, null, null).then((v) => sendResponse({ blocked: v ? !!v.block : null, connected }));
+    // From the block page: is this address still blocked? Asked of whoever
+    // blocked it: the extension itself (`reason`) or the Stillwater service.
+    stillBlocked(msg).then(sendResponse);
     return true;
   }
   if (msg?.type === "status") {
@@ -549,8 +604,11 @@ async function syncEarlyBlur() {
   }
 }
 
-api.storage.local.get("features").then(async (s) => {
-  features = s.features ?? {};
+let featuresHeard = false; // from the service, since this copy started
+const featuresLoaded = api.storage.local.get("features").then((s) => {
+  if (!featuresHeard) features = s.features ?? {};
+}).catch(() => {});
+featuresLoaded.then(async () => {
   if (!IS_FIREFOX) {
     const regs = await api.scripting.getRegisteredContentScripts({ ids: ["sw-blur"] }).catch(() => []);
     earlyBlur = regs.length ? true : null;
