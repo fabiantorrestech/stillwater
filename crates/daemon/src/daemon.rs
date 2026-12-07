@@ -14,7 +14,8 @@ use stillwater_core::lock::{Lock, LockKind, LockNeeds};
 use stillwater_core::{ProcInfo, TrustedClock};
 use stillwater_proto::watch::{ExtensionReport, FromWatch, Snapshot, ToWatch};
 use stillwater_proto::{
-    ErrorCode, ItemView, LockTarget, Proof, Reply, Request, Response, StatusView, UnlockInfo,
+    BACKUP_FORMAT, BACKUP_VERSION, Backup, ErrorCode, ItemView, LockTarget, Proof, Reply, Request,
+    Response, StatusView, UnlockInfo,
 };
 use stillwater_sys::clock::ClockSource;
 use stillwater_sys::hosts::{self, HostsBackend};
@@ -365,7 +366,111 @@ impl Daemon {
                     reason,
                 })
             }
+            Request::Export => Ok(Reply::Backup {
+                backup: self.export(now),
+            }),
+            Request::Import { backup, replace } => self.import(backup, replace, now),
         }
+    }
+
+    fn export(&self, now: Timestamp) -> Backup {
+        let strip = |l: &mut Option<Lock>| {
+            if let Some(l) = l {
+                l.state = stillwater_core::lock::LockState::default();
+            }
+        };
+        let mut settings = self.state.settings.clone();
+        strip(&mut settings.protection_lock);
+        let items = self
+            .state
+            .items
+            .iter()
+            .filter(|i| !i.is_finished(now))
+            .cloned()
+            .map(|mut i| {
+                strip(&mut i.lock);
+                i.paused_until = None;
+                i.created_at = None;
+                i
+            })
+            .collect();
+        Backup {
+            format: BACKUP_FORMAT.into(),
+            version: BACKUP_VERSION,
+            exported_at: now,
+            settings,
+            items,
+        }
+    }
+
+    fn import(&mut self, backup: Backup, replace: bool, now: Timestamp) -> Res {
+        if backup.format != BACKUP_FORMAT || backup.version > BACKUP_VERSION {
+            return Err(bad("not a Stillwater backup this version can read"));
+        }
+        let mut skipped = Vec::new();
+        if replace {
+            let ids: Vec<ItemId> = self.state.items.iter().map(|i| i.id).collect();
+            for id in ids {
+                if let Err((_, why)) = self.delete_item(id, now) {
+                    skipped.push(format!("kept existing block {id}: {why}"));
+                }
+            }
+        }
+        let mut created = Vec::new();
+        for mut item in backup.items {
+            if item.is_finished(now) {
+                skipped.push(format!("{}: already ended", item.name));
+                continue;
+            }
+            // A lock-until in the past would be open anyway.
+            if let Some(Lock {
+                kind: LockKind::Until { at },
+                ..
+            }) = &item.lock
+                && *at <= now
+            {
+                item.lock = None;
+            }
+            let name = item.name.clone();
+            match self.create_item(item, now) {
+                Ok(Reply::Created { id }) => created.push(id),
+                Ok(_) => {}
+                Err((_, why)) => skipped.push(format!("{name}: {why}")),
+            }
+        }
+        let mut settings = backup.settings;
+        // Keep the current settings lock unless there is none yet.
+        if self.state.settings.protection_lock.is_some() || settings.protection_lock.is_none() {
+            settings.protection_lock.clone_from(&self.state.settings.protection_lock);
+        } else if let Some(Lock {
+            kind: LockKind::Until { at },
+            ..
+        }) = &settings.protection_lock
+            && *at <= now
+        {
+            settings.protection_lock = None;
+        }
+        if settings.friend_is_master && !self.friend.is_set() {
+            settings.friend_is_master = false;
+            skipped.push("friend password as master key: no friend password is set here".into());
+        }
+        let settings_applied = match self.update_settings(settings, now) {
+            Ok(_) => true,
+            Err((_, why)) => {
+                skipped.push(format!("settings: {why}"));
+                false
+            }
+        };
+        info!(
+            created = created.len(),
+            skipped = skipped.len(),
+            "backup imported"
+        );
+        Ok(Reply::Imported {
+            created,
+            skipped,
+            settings_applied,
+        })
     }
 
     fn status(&self, now: Timestamp) -> StatusView {
@@ -1841,5 +1946,64 @@ mod tests {
             list: vec![report(false)],
         });
         assert_eq!(notes.0.lock().map_or(0, |v| v.len()), 2);
+    }
+
+    #[test]
+    fn export_import_round_trip() {
+        let mut r = Rig::new();
+        let mut locked = item("locked", &["reddit.com"]);
+        locked.lock = Some(Lock {
+            kind: LockKind::Code { length: 8 },
+            state: stillwater_core::LockState::default(),
+        });
+        let lid = r.create(locked);
+        r.create(item("free", &["x.com"]));
+        let Reply::Backup { backup } = r.ok(R::Export) else {
+            unreachable!()
+        };
+        assert_eq!(backup.items.len(), 2);
+        let json = serde_json::to_string(&backup).unwrap_or_default();
+        assert!(!json.contains("open_until"));
+
+        // Replace: the locked block stays, the free one is replaced.
+        let Reply::Imported {
+            created, skipped, ..
+        } = r.ok(R::Import {
+            backup: backup.clone(),
+            replace: true,
+        })
+        else {
+            unreachable!()
+        };
+        assert_eq!(created.len(), 2);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(r.get(lid).locked);
+
+        // A locked settings lock is not loosened by importing.
+        let s = Settings {
+            extension_enforcement: true,
+            protection_lock: Some(Lock {
+                kind: LockKind::Code { length: 8 },
+                state: stillwater_core::LockState::default(),
+            }),
+            ..Settings::default()
+        };
+        r.ok(R::UpdateSettings { settings: s });
+        let mut b = backup;
+        b.settings.extension_enforcement = false;
+        let Reply::Imported {
+            settings_applied, ..
+        } = r.ok(R::Import {
+            backup: b,
+            replace: false,
+        })
+        else {
+            unreachable!()
+        };
+        assert!(!settings_applied);
+        let Reply::Settings { settings } = r.ok(R::GetSettings) else {
+            unreachable!()
+        };
+        assert!(settings.extension_enforcement);
     }
 }

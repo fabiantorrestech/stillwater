@@ -13,6 +13,70 @@
     return list.some((d) => h === d || h.endsWith("." + d));
   }
 
+  // ---------------------------------------------------------------- overlay
+
+  // A block shown on top of the page (blocks set to "overlay"): the page
+  // keeps its state underneath but cannot be seen, scrolled or heard.
+  let overlayHost = null;
+  let overlaySrc = null;
+  let overlayTimer = null;
+
+  function attachOverlay() {
+    if (!overlaySrc) return;
+    if (!overlayHost) {
+      overlayHost = document.createElement("stillwater-overlay");
+      const root = overlayHost.attachShadow({ mode: "closed" });
+      const frame = document.createElement("iframe");
+      frame.src = overlaySrc;
+      frame.setAttribute("style", "border:0;width:100%;height:100%;display:block;background:#1e1f22");
+      root.appendChild(frame);
+    }
+    overlayHost.setAttribute(
+      "style",
+      "all:initial;position:fixed!important;inset:0!important;z-index:2147483647!important;display:block!important;" +
+        "width:100vw!important;height:100vh!important;opacity:1!important;visibility:visible!important",
+    );
+    if (!overlayHost.isConnected) document.documentElement.appendChild(overlayHost);
+    document.documentElement.style.setProperty("overflow", "hidden", "important");
+  }
+
+  function quietPage() {
+    for (const m of document.querySelectorAll("video, audio")) {
+      if (!m.paused) m.pause();
+    }
+    attachOverlay(); // put it back if the page removed it
+  }
+
+  function showOverlay(src) {
+    if (overlaySrc === src && overlayHost?.isConnected) return;
+    if (overlayHost && overlaySrc !== src) {
+      overlayHost.remove();
+      overlayHost = null;
+    }
+    overlaySrc = src;
+    attachOverlay();
+    quietPage();
+    clearInterval(overlayTimer);
+    overlayTimer = setInterval(quietPage, 500);
+  }
+
+  function hideOverlay() {
+    overlaySrc = null;
+    clearInterval(overlayTimer);
+    overlayTimer = null;
+    overlayHost?.remove();
+    overlayHost = null;
+    document.documentElement.style.removeProperty("overflow");
+  }
+
+  new MutationObserver(() => {
+    if (overlaySrc && !overlayHost?.isConnected) attachOverlay();
+  }).observe(document.documentElement, { childList: true });
+
+  api.runtime.sendMessage({ type: "overlay-query" }).then((r) => {
+    if (r?.src) showOverlay(r.src);
+  }).catch(() => {});
+
   // ---------------------------------------------------------------- image blur
 
   const MIN_SIDE = 128;
@@ -172,6 +236,8 @@
   }).observe(document.documentElement, { childList: true, subtree: true });
 
   api.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === "overlay") showOverlay(msg.src);
+    if (msg?.type === "overlay-off") hideOverlay();
     if (msg?.type === "features") {
       features = msg.features ?? {};
       applyFeatures();

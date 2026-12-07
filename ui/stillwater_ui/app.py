@@ -501,6 +501,17 @@ class MainWindow(Gtk.ApplicationWindow):
         row.add(b)
         box.add(row)
 
+        box.add(section("Backup & restore"))
+        box.add(dim("Saves every block and setting to a file (no passwords or keys). Restoring adds the blocks; locked blocks and locked settings are never loosened."))
+        row = Gtk.Box(spacing=8)
+        b = Gtk.Button(label="Export backup…")
+        b.connect("clicked", self._export_backup)
+        row.add(b)
+        b = Gtk.Button(label="Restore from backup…")
+        b.connect("clicked", self._import_backup)
+        row.add(b)
+        box.add(row)
+
         box.add(section("Settings lock"))
         self.s_lock_label = dim("")
         box.add(self.s_lock_label)
@@ -728,6 +739,52 @@ class MainWindow(Gtk.ApplicationWindow):
             self._apply_setting(key, w.get_active_id())
         elif isinstance(w, Gtk.SpinButton):
             self._apply_setting(key, int(w.get_value()))
+
+    def _export_backup(self, _b: Gtk.Button) -> None:
+        try:
+            backup = self.client.export()
+        except DaemonError as e:
+            dialogs.error(self, e)
+            return
+        fc = Gtk.FileChooserNative.new("Export backup", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+        fc.set_do_overwrite_confirmation(True)
+        fc.set_current_name(f"stillwater-backup-{datetime.now():%Y-%m-%d}.json")
+        if fc.run() == Gtk.ResponseType.ACCEPT:
+            try:
+                Path(fc.get_filename()).write_text(json.dumps(backup, indent=2) + "\n")
+                dialogs.message(self, "Backup saved", f"{len(backup.get('items', []))} blocks and all settings.")
+            except OSError as e:
+                dialogs.message(self, "Could not save the backup", str(e), Gtk.MessageType.ERROR)
+        fc.destroy()
+
+    def _import_backup(self, _b: Gtk.Button) -> None:
+        fc = Gtk.FileChooserNative.new("Restore from backup", self, Gtk.FileChooserAction.OPEN, "Open", "Cancel")
+        path = fc.get_filename() if fc.run() == Gtk.ResponseType.ACCEPT else None
+        fc.destroy()
+        if not path:
+            return
+        try:
+            backup = json.loads(Path(path).read_text())
+        except (OSError, ValueError) as e:
+            dialogs.message(self, "Not a Stillwater backup", str(e), Gtk.MessageType.ERROR)
+            return
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, text="Restore this backup?")
+        d.format_secondary_text(f"It has {len(backup.get('items', []))} blocks. Keep your current blocks and add these, or replace the unlocked ones?")
+        d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Replace", 2, "Add", Gtk.ResponseType.OK)
+        resp = d.run()
+        d.destroy()
+        if resp not in (Gtk.ResponseType.OK, 2):
+            return
+        try:
+            r = self.client.import_backup(backup, replace=resp == 2)
+        except DaemonError as e:
+            dialogs.error(self, e)
+            return
+        lines = [f"Added {len(r.get('created', []))} blocks.", "Settings restored." if r.get("settings_applied") else "Settings not changed."]
+        lines += [f"• {s}" for s in r.get("skipped", [])]
+        dialogs.message(self, "Backup restored", "\n".join(lines))
+        self._settings_cache = None
+        self.refresh(True)
 
     def _lock_settings(self, _b: Gtk.Button) -> None:
         kind = self.s_lock_kind.get_active_id() or "cooldown"

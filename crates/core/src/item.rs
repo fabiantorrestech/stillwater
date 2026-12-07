@@ -56,6 +56,31 @@ pub enum ItemKind {
     Focus,
 }
 
+/// What happens to a blocked web page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebAction {
+    /// Replace the tab with the block page (strictest).
+    #[default]
+    Redirect,
+    /// Cover the page and pause its media, keeping the tab as it was.
+    Overlay,
+}
+
+/// What happens to a blocked app.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAction {
+    /// Close apps matched by program, class or Flatpak id; minimise
+    /// windows matched by title.
+    #[default]
+    Auto,
+    /// Close the app.
+    Close,
+    /// Minimise its windows.
+    Minimize,
+}
+
 /// Website rules of an item.
 ///
 /// For a `Blocker`, `block`, `keywords`, `presets` and `youtube_channels`
@@ -106,6 +131,10 @@ pub struct BlockItem {
     /// When the item was created (set by the daemon; stopwatch display).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<Timestamp>,
+    #[serde(default)]
+    pub web_action: WebAction,
+    #[serde(default)]
+    pub app_action: AppAction,
 }
 
 fn yes() -> bool {
@@ -128,6 +157,8 @@ impl BlockItem {
             lock: None,
             reminders: Vec::new(),
             created_at: None,
+            web_action: WebAction::Redirect,
+            app_action: AppAction::Auto,
         }
     }
 

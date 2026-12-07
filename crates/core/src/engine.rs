@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::allowance::{AllowanceState, UsageLedger};
 use crate::apps::{AppPattern, ProcInfo, WindowInfo};
-use crate::item::{BlockItem, ItemId, ItemKind, State};
+use crate::item::{AppAction, BlockItem, ItemId, ItemKind, State};
 use crate::web::{Page, WebPattern, domain_covers, keyword_matches};
 
 /// A named website list shipped with Stillwater.
@@ -279,11 +279,36 @@ pub fn blocking_app_rules<'a>(
         .collect()
 }
 
-/// Which blocking item, if any, forbids this process.
+/// Which blocking item, if any, makes the daemon close this process.
+/// Items that only minimise are left to the watcher.
 pub fn process_verdict(state: &State, eval: &Evaluation, p: &ProcInfo) -> Option<ItemId> {
     blocking_app_rules(state, eval)
         .into_iter()
+        .filter(|(id, _)| {
+            state
+                .item(*id)
+                .is_some_and(|i| i.app_action != AppAction::Minimize)
+        })
         .find(|(_, rule)| rule.matches_process(p))
+        .map(|(id, _)| id)
+}
+
+/// Which "minimise" item, if any, covers this window by its window or by
+/// its process (the watcher can only minimise, not close, for these).
+pub fn minimize_verdict(
+    state: &State,
+    eval: &Evaluation,
+    w: &WindowInfo,
+    p: Option<&ProcInfo>,
+) -> Option<ItemId> {
+    blocking_app_rules(state, eval)
+        .into_iter()
+        .filter(|(id, _)| {
+            state
+                .item(*id)
+                .is_some_and(|i| i.app_action == AppAction::Minimize)
+        })
+        .find(|(_, rule)| rule.matches_window(w) || p.is_some_and(|p| rule.matches_process(p)))
         .map(|(id, _)| id)
 }
 
@@ -348,6 +373,29 @@ mod tests {
         let mut s = State::default();
         s.items.push(item);
         s
+    }
+
+    #[test]
+    fn minimize_items_are_left_to_the_watcher() {
+        let mut i = BlockItem::new(ItemId(1), "discord");
+        i.apps.insert(
+            crate::apps::AppPattern::parse("exe:discord").unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        i.app_action = crate::item::AppAction::Minimize;
+        let s = state_with(i);
+        let e = evaluate(&s, &UsageLedger::default(), &at("2026-12-07T10:00"));
+        let p = ProcInfo {
+            pid: 5,
+            comm: "discord".into(),
+            ..ProcInfo::default()
+        };
+        let w = WindowInfo {
+            class: "discord".into(),
+            title: "Discord".into(),
+            pid: Some(5),
+        };
+        assert_eq!(process_verdict(&s, &e, &p), None);
+        assert_eq!(minimize_verdict(&s, &e, &w, Some(&p)), Some(ItemId(1)));
     }
 
     #[test]

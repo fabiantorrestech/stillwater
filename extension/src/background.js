@@ -200,8 +200,9 @@ function ask(url, title, channel) {
   });
 }
 
-function blockPageUrl(url, page) {
+function blockPageUrl(url, page, overlay = false) {
   const p = new URLSearchParams({ url });
+  if (overlay) p.set("overlay", "1");
   if (page) {
     p.set("item", String(page.item));
     p.set("name", page.name);
@@ -212,6 +213,21 @@ function blockPageUrl(url, page) {
 }
 
 const lastChecked = new Map(); // tabId -> "url|title|channel"
+const overlaid = new Set(); // tabs currently covered by an overlay
+
+// Ask the tab's content script to cover (or uncover) the page. It may not
+// be loaded yet on a fresh navigation, so retry a few times.
+async function setOverlay(tabId, src) {
+  for (let i = 0; i < 10; i++) {
+    try {
+      await api.tabs.sendMessage(tabId, src ? { type: "overlay", src } : { type: "overlay-off" });
+      return true;
+    } catch {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  return false;
+}
 
 async function checkTab(tab, force = false) {
   if (!tab || tab.id === undefined || !checkable(tab.url)) return;
@@ -220,12 +236,23 @@ async function checkTab(tab, force = false) {
   if (!force && lastChecked.get(tab.id) === key) return;
   lastChecked.set(tab.id, key);
   const v = await ask(tab.url, tab.title, channel);
-  if (v?.block) {
+  if (v?.block && v.page?.overlay) {
+    overlaid.add(tab.id);
+    if (!(await setOverlay(tab.id, blockPageUrl(tab.url, v.page, true)))) {
+      // No content script (e.g. a store page): fall back to the block page.
+      overlaid.delete(tab.id);
+      api.tabs.update(tab.id, { url: blockPageUrl(tab.url, v.page) }).catch(() => {});
+    }
+  } else if (v?.block) {
+    overlaid.delete(tab.id);
     try {
       await api.tabs.update(tab.id, { url: blockPageUrl(tab.url, v.page) });
     } catch {
       /* tab closed */
     }
+  } else if (v && overlaid.has(tab.id)) {
+    overlaid.delete(tab.id);
+    setOverlay(tab.id, null);
   }
 }
 
@@ -242,6 +269,7 @@ api.tabs.onUpdated.addListener((tabId, info, tab) => {
 api.tabs.onActivated.addListener(() => reportActive());
 api.tabs.onRemoved.addListener((tabId) => {
   lastChecked.delete(tabId);
+  overlaid.delete(tabId);
   channels.delete(tabId);
 });
 api.windows.onFocusChanged.addListener(() => reportActive());
@@ -381,6 +409,19 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // also used by the setup page
     sendResponse({ features });
     return false;
+  }
+  if (msg?.type === "overlay-query" && sender?.tab) {
+    // A page just loaded: should it be covered?
+    const tab = sender.tab;
+    ask(tab.url, tab.title, channels.get(tab.id) ?? null).then((v) => {
+      if (v?.block && v.page?.overlay) {
+        overlaid.add(tab.id);
+        sendResponse({ src: blockPageUrl(tab.url, v.page, true) });
+      } else {
+        sendResponse({ src: null });
+      }
+    });
+    return true;
   }
   if (msg?.type === "still-blocked") {
     // From the block page: is this address still blocked?

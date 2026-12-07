@@ -73,6 +73,23 @@ enum Cmd {
         /// while working, free during breaks.
         #[arg(long, conflicts_with_all = ["schedule", "duration", "daily", "rotate"])]
         pomodoro: Option<String>,
+        /// Cover blocked pages instead of replacing them with the block page.
+        #[arg(long)]
+        overlay: bool,
+        /// What to do with blocked apps: auto | close | minimize.
+        #[arg(long, value_parser = ["auto", "close", "minimize"])]
+        apps: Option<String>,
+    },
+    /// Save all settings and blocks to a file (or stdout). No secrets.
+    Export {
+        file: Option<std::path::PathBuf>,
+    },
+    /// Restore a backup made with `export`. Blocks are added; with
+    /// --replace, unlocked existing blocks are removed first.
+    ImportBackup {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        replace: bool,
     },
     /// Add every domain in a file (one per line, or hosts-file format) to an item.
     Import {
@@ -589,6 +606,18 @@ fn print_view(v: &ItemView) {
             ""
         },
     );
+    let mut how = Vec::new();
+    if i.web_action == stillwater_core::item::WebAction::Overlay {
+        how.push("pages covered by an overlay");
+    }
+    match i.app_action {
+        stillwater_core::item::AppAction::Close => how.push("apps closed"),
+        stillwater_core::item::AppAction::Minimize => how.push("apps minimised"),
+        stillwater_core::item::AppAction::Auto => {}
+    }
+    if !how.is_empty() {
+        println!("    {}", how.join(", "));
+    }
 }
 
 fn target_of(s: &str) -> Result<LockTarget> {
@@ -763,8 +792,18 @@ fn run() -> Result<()> {
             schedule,
             focus,
             pomodoro,
+            overlay,
+            apps,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
+            if overlay {
+                item.web_action = stillwater_core::item::WebAction::Overlay;
+            }
+            item.app_action = match apps.as_deref() {
+                Some("close") => stillwater_core::item::AppAction::Close,
+                Some("minimize") => stillwater_core::item::AppAction::Minimize,
+                _ => stillwater_core::item::AppAction::Auto,
+            };
             if focus {
                 item.kind = ItemKind::Focus;
                 apply_targets(&mut item, &targets, true, true)?;
@@ -1069,6 +1108,53 @@ fn run() -> Result<()> {
                 })?;
             }
             println!("{}", serde_json::to_string_pretty(&settings.image_filter)?);
+        }
+        Cmd::Export { file } => {
+            let Reply::Backup { backup } = c.call(&Request::Export)? else {
+                bail!("unexpected reply")
+            };
+            let text = serde_json::to_string_pretty(&backup)? + "\n";
+            match file {
+                Some(f) => {
+                    std::fs::write(&f, text).with_context(|| format!("writing {}", f.display()))?;
+                    if !cli.json {
+                        println!(
+                            "Saved {} blocks and the settings to {}.",
+                            backup.items.len(),
+                            f.display()
+                        );
+                    }
+                }
+                None => print!("{text}"),
+            }
+        }
+        Cmd::ImportBackup { file, replace } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let backup: stillwater_proto::Backup =
+                serde_json::from_str(&text).context("not a Stillwater backup file")?;
+            let Reply::Imported {
+                created,
+                skipped,
+                settings_applied,
+            } = c.call(&Request::Import { backup, replace })?
+            else {
+                bail!("unexpected reply")
+            };
+            if !cli.json {
+                println!(
+                    "Added {} blocks; settings {}.",
+                    created.len(),
+                    if settings_applied {
+                        "restored"
+                    } else {
+                        "not changed"
+                    }
+                );
+                for s in skipped {
+                    println!("  skipped: {s}");
+                }
+            }
         }
         Cmd::CanUninstall => {
             let Reply::CanUninstall { allowed, reason } = c.call(&Request::CanUninstall)? else {

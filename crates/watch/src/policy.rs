@@ -60,6 +60,7 @@ impl Policy {
             name: item.name.clone(),
             reminders: item.reminders.clone(),
             until,
+            overlay: item.web_action == stillwater_core::item::WebAction::Overlay,
         })
     }
 

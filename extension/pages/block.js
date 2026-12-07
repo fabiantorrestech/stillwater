@@ -45,9 +45,10 @@ if (q.get("offline")) {
   }
 }
 
-// Go back to the page once it is no longer blocked.
+// Go back to the page once it is no longer blocked. (As an overlay the
+// background takes the cover off instead.)
 async function poll() {
-  if (!url) return;
+  if (!url || q.get("overlay")) return;
   try {
     const r = await api.runtime.sendMessage({ type: "still-blocked", url });
     if (r && r.blocked === false) location.replace(url);

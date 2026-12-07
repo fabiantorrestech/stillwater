@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Stillwater",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "Enforces your Stillwater focus blocks in this browser. Talks only to the Stillwater service on this computer.",
   "permissions": ["tabs", "storage", "alarms", "declarativeNetRequestWithHostAccess", "<all_urls>", "*://127.0.0.1/*"],
   "background": { "scripts": ["background.js"], "persistent": true },

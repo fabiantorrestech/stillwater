@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 
-use crate::item::{BlockItem, ItemKind, PrivateWindows, Settings};
+use crate::item::{AppAction, BlockItem, ItemKind, PrivateWindows, Settings, WebAction};
 use crate::lock::Lock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -136,8 +136,21 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
             }
         }
     };
+    let web_action = match (old.web_action, new.web_action) {
+        (a, b) if a == b => Change::Neutral,
+        (_, WebAction::Redirect) => Change::Tighten,
+        _ => Change::Loosen,
+    };
+    // Closing is the strictest; "auto" closes all but title matches.
+    let app_action = match (old.app_action, new.app_action) {
+        (a, b) if a == b => Change::Neutral,
+        (_, AppAction::Close) | (AppAction::Minimize, AppAction::Auto) => Change::Tighten,
+        _ => Change::Loosen,
+    };
     flag(old.enabled, new.enabled)
         .join(web)
+        .join(web_action)
+        .join(app_action)
         .join(grow_set(&old.apps, &new.apps))
         .join(schedule)
         .join(allowance)
@@ -216,6 +229,31 @@ mod tests {
     }
     fn now() -> Timestamp {
         Timestamp::from_second(1_800_000_000).unwrap_or(Timestamp::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn block_actions() {
+        use crate::item::{AppAction, WebAction};
+        let now = Timestamp::UNIX_EPOCH;
+        let base = BlockItem::new(crate::item::ItemId(1), "x");
+        let overlay = BlockItem {
+            web_action: WebAction::Overlay,
+            ..base.clone()
+        };
+        assert_eq!(classify_item_update(&base, &overlay, now), Change::Loosen);
+        assert_eq!(classify_item_update(&overlay, &base, now), Change::Tighten);
+        let close = BlockItem {
+            app_action: AppAction::Close,
+            ..base.clone()
+        };
+        let min = BlockItem {
+            app_action: AppAction::Minimize,
+            ..base.clone()
+        };
+        assert_eq!(classify_item_update(&base, &close, now), Change::Tighten);
+        assert_eq!(classify_item_update(&close, &min, now), Change::Loosen);
+        assert_eq!(classify_item_update(&min, &base, now), Change::Tighten);
+        assert_eq!(classify_item_update(&base, &min, now), Change::Loosen);
     }
 
     #[test]

@@ -68,6 +68,14 @@ class Display(unittest.TestCase):
         self.assertEqual(model.status_text({"type": "allowed", "remaining_secs": 600}, NOW), "Allowed — 10m left today")
         self.assertEqual(model.status_text({"type": "disabled"}, NOW), "Off")
 
+    def test_app_patterns(self):
+        self.assertEqual(model.app_pattern_for("discord", "/opt/discord/Discord", None), "exe:Discord")
+        self.assertEqual(model.app_pattern_for("x", "/usr/bin/x", "com.example.App"), "flatpak:com.example.App")
+        self.assertEqual(model.app_pattern_for("blueman-applet", "/usr/bin/python3.12", None), "exe:blueman-applet")
+        self.assertEqual(model.split_lines("a.com\n# c\n b.com, c.com"), ["a.com", "b.com", "c.com"])
+        self.assertEqual(model.exceptions_text({"web": {"allow": ["a.com", "b.com"]}}), "a.com\nb.com")
+        self.assertEqual(model.exceptions_text({"kind": "focus", "web": {"allow": ["a.com"]}}), "")
+
     def test_lock_durations(self):
         self.assertEqual(model.duration_minutes("10m"), 10)
         self.assertEqual(model.duration_minutes("1d"), 1440)

@@ -12,6 +12,21 @@ use stillwater_core::lock::{LockKind, LockNeeds};
 
 pub const CTL_SOCKET: &str = "/run/stillwater/ctl.sock";
 
+/// A backup of settings and blocks. Holds no secrets: no friend password,
+/// no API key, no lock codes and no lock state (only what kind of lock).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Backup {
+    /// Always `stillwater-backup`.
+    pub format: String,
+    pub version: u32,
+    pub exported_at: Timestamp,
+    pub settings: Settings,
+    pub items: Vec<BlockItem>,
+}
+
+pub const BACKUP_FORMAT: &str = "stillwater-backup";
+pub const BACKUP_VERSION: u32 = 1;
+
 /// Something that opens a lock.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -109,6 +124,16 @@ pub enum Request {
     NuclearRelease {
         password: String,
     },
+    /// All settings and blocks as a [`Backup`].
+    Export,
+    /// Restore a [`Backup`]. Blocks are added as new ones; with `replace`,
+    /// unlocked existing blocks are deleted first. Settings go through the
+    /// usual rules, so nothing locked is loosened.
+    Import {
+        backup: Backup,
+        #[serde(default)]
+        replace: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +210,15 @@ pub enum Reply {
     Nuclear {
         until: Timestamp,
         trial: bool,
+    },
+    Backup {
+        backup: Backup,
+    },
+    Imported {
+        created: Vec<ItemId>,
+        /// What was left out, and why.
+        skipped: Vec<String>,
+        settings_applied: bool,
     },
 }
 
@@ -431,6 +465,9 @@ pub mod ext {
         pub name: String,
         pub reminders: Vec<String>,
         pub until: Option<String>,
+        /// Cover the page instead of replacing it.
+        #[serde(default)]
+        pub overlay: bool,
     }
 }
 

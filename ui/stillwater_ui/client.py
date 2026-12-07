@@ -109,6 +109,12 @@ class Client:
     def friend_status(self) -> dict[str, Any]:
         return self.call({"op": "friend_status"})
 
+    def export(self) -> dict[str, Any]:
+        return self.call({"op": "export"})["backup"]
+
+    def import_backup(self, backup: dict[str, Any], replace: bool = False) -> dict[str, Any]:
+        return self.call({"op": "import", "backup": backup, "replace": replace})
+
 
 def item_target(item_id: int) -> dict[str, Any]:
     return {"type": "item", "id": item_id}

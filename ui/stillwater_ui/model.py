@@ -65,6 +65,69 @@ def join_targets(item: dict[str, Any], allowlist: bool = False) -> str:
     return "\n".join(lines)
 
 
+def exceptions_text(item: dict[str, Any]) -> str:
+    """A blocker's exceptions (``web.allow``), one per line."""
+    if item.get("kind") == "focus":
+        return ""
+    return "\n".join(item.get("web", {}).get("allow", []))
+
+
+def split_lines(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"[\n,]", text) if s.strip() and not s.strip().startswith("#")]
+
+
+# Background processes that are never worth blocking (running-app picker).
+_NOISE = re.compile(
+    r"^(bash|sh|zsh|fish|sudo|ssh|ssh-agent|systemd.*|dbus.*|at-spi.*|gvfs.*|xdg-.*|pipewire.*|wireplumber|pulseaudio|"
+    r"cinnamon.*|csd-.*|nemo-desktop|mintUpdate|mintreport.*|applet\.py|python3?|ibus.*|gnome-keyring.*|"
+    r"evolution-.*|goa-.*|polkit.*|xapp.*|Xorg|xbrlapi|bwrap|flatpak.*|stillwater.*|claude|node|cat|sleep|tail|less|"
+    r"speech-dispatch.*|sd_.*|blueman-.*|nm-applet|redshift.*|\(.*\))$"
+)
+
+# Interpreters: block the script by its process name, never the interpreter.
+_INTERPRETERS = re.compile(r"^(python[0-9.]*|perl|ruby|node|java|bash|sh|gjs|mono)$")
+
+
+def app_pattern_for(comm: str, exe: str | None, flatpak_id: str | None) -> str:
+    """The pattern the editor adds for a picked app."""
+    if flatpak_id:
+        return f"flatpak:{flatpak_id}"
+    name = Path(exe).name if exe else comm
+    if _INTERPRETERS.match(name):
+        name = comm
+    return f"exe:{name}"
+
+
+def running_apps(proc: Path = Path("/proc"), uid: int | None = None) -> list[tuple[str, str]]:
+    """(label, pattern) for this user's running programs, most useful first."""
+    import os
+
+    uid = os.getuid() if uid is None else uid
+    seen: dict[str, str] = {}
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            if d.stat().st_uid != uid:
+                continue
+            comm = (d / "comm").read_text().strip()
+            if not comm or _NOISE.match(comm):
+                continue
+            try:
+                exe = os.readlink(d / "exe")
+            except OSError:
+                exe = None
+            if exe and exe.startswith(("/usr/lib", "/usr/libexec", "/lib")):
+                continue
+            cgroup = (d / "cgroup").read_text(errors="replace")
+        except OSError:
+            continue
+        m = re.search(r"app-flatpak-([A-Za-z0-9._-]+)-\d+\.scope", cgroup)
+        pattern = app_pattern_for(comm, exe, m.group(1) if m else None)
+        seen.setdefault(pattern, m.group(1) if m else comm)
+    return sorted(((label, pat) for pat, label in seen.items()), key=lambda x: x[0].lower())
+
+
 def read_blocklist(text: str) -> list[str]:
     """Domains from a plain or hosts-format list (comments, IPs and
     localhost names skipped). Mirrors ``stillwaterctl import``."""

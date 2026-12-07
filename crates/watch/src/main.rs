@@ -18,7 +18,7 @@ use anyhow::Result;
 use clap::Parser;
 use stillwater_core::apps::{AppPattern, ProcInfo};
 use stillwater_core::engine::{self, PageVerdict, Preset, PresetLibrary};
-use stillwater_core::item::ItemId;
+use stillwater_core::item::{AppAction, ItemId};
 use stillwater_proto::ext::WS_PORT;
 use stillwater_proto::watch::{ExtensionReport, FromWatch, ToWatch, WATCH_SOCKET};
 use tokio::sync::{mpsc, watch};
@@ -256,17 +256,28 @@ fn second(
         return (counted, closes, minimizes);
     }
 
-    // Window rules (class / title).
+    // Window rules (class / title), and "minimise" items by process.
     for w in &xs.windows {
+        let proc_ = || w.info.pid.and_then(proc_info);
+        if engine::minimize_verdict(&p.state, &p.eval, &w.info, proc_().as_ref()).is_some() {
+            minimizes.push(w.id);
+            continue;
+        }
         let Some(item) = engine::window_verdict(&p.state, &p.eval, &w.info) else {
             continue;
         };
+        let action = p.state.item(item).map(|i| i.app_action).unwrap_or_default();
         let by_title = p.state.item(item).is_some_and(|i| {
             i.apps
                 .iter()
                 .any(|a| matches!(a, AppPattern::WindowTitle(_)) && a.matches_window(&w.info))
         });
-        if by_title || browser_of_class(&w.info.class).is_some() {
+        let minimize = match action {
+            AppAction::Minimize => true,
+            AppAction::Close => false,
+            AppAction::Auto => by_title,
+        };
+        if minimize || browser_of_class(&w.info.class).is_some() {
             // Never kill a whole browser over one window title; hide it.
             minimizes.push(w.id);
         } else if let Some(pid) = w.info.pid

@@ -10,7 +10,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 from .client import Client, DaemonError  # noqa: E402
@@ -282,6 +282,67 @@ def show_once(parent: Gtk.Window | None, password: str) -> None:
 # ------------------------------------------------------------------ item editor
 
 
+class AppPicker(Gtk.Dialog):
+    """Choose apps from those installed or running. `result()` gives patterns."""
+
+    def __init__(self, parent: Gtk.Window | None) -> None:
+        super().__init__(title="Add apps", transient_for=parent, modal=True)
+        self.set_default_size(460, 520)
+        self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Add", Gtk.ResponseType.OK)
+        nb = Gtk.Notebook(vexpand=True)
+        self.get_content_area().pack_start(nb, True, True, 0)
+        self.lists: list[Gtk.ListBox] = []
+        installed: list[tuple[str, str, Any]] = []
+        seen: set[str] = set()
+        for a in Gio.AppInfo.get_all():
+            if not a.should_show():
+                continue
+            cats = (a.get_categories() or "") if isinstance(a, Gio.DesktopAppInfo) else ""
+            if "Settings" in cats.split(";") or "X-Cinnamon-Settings-Panel" in cats:
+                continue  # settings panels share one program
+            app_id = (a.get_id() or "").removesuffix(".desktop")
+            path = (a.get_filename() or "") if isinstance(a, Gio.DesktopAppInfo) else ""
+            flatpak = app_id if "/flatpak/" in path and app_id.count(".") >= 2 else None
+            pat = model.app_pattern_for(app_id, a.get_executable(), flatpak)
+            if pat in seen:
+                continue
+            seen.add(pat)
+            installed.append((a.get_display_name(), pat, a.get_icon()))
+        installed.sort(key=lambda x: x[0].lower())
+        running = [(label, pat, None) for label, pat in model.running_apps()]
+        for title, rows in (("Installed", installed), ("Running now", running)):
+            lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE, activate_on_single_click=False)
+            for label, pat, icon in rows:
+                r = Gtk.ListBoxRow()
+                r.pattern = pat  # type: ignore[attr-defined]
+                box = Gtk.Box(spacing=8, margin=6)
+                img = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR) if icon else Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.LARGE_TOOLBAR)
+                img.set_pixel_size(24)
+                box.add(img)
+                box.add(Gtk.Label(label=label, xalign=0, hexpand=True))
+                sub_ = Gtk.Label(label=pat, xalign=1)
+                sub_.get_style_context().add_class("dim-label")
+                box.add(sub_)
+                r.add(box)
+                lb.add(r)
+            sw = Gtk.ScrolledWindow()
+            sw.add(lb)
+            nb.append_page(sw, Gtk.Label(label=title))
+            self.lists.append(lb)
+        hint = Gtk.Label(label="Select one or more (Ctrl-click), then Add.", xalign=0, margin=6)
+        hint.get_style_context().add_class("dim-label")
+        self.get_content_area().add(hint)
+        self.show_all()
+
+    def result(self) -> list[str]:
+        out: list[str] = []
+        for lb in self.lists:
+            for r in lb.get_selected_rows():
+                if r.pattern not in out:  # type: ignore[attr-defined]
+                    out.append(r.pattern)  # type: ignore[attr-defined]
+        return out
+
+
 class ItemEditor(Gtk.Dialog):
     """Create or edit a block. `result()` gives the item to send."""
 
@@ -333,10 +394,51 @@ class ItemEditor(Gtk.Dialog):
         )
         hint.get_style_context().add_class("dim-label")
         tbox.add(hint)
-        imp = Gtk.Button(label="Import a list…", halign=Gtk.Align.START)
-        imp.connect("clicked", self._import)
-        tbox.add(imp)
+        brow = Gtk.Box(spacing=6)
+        for text, cb in (("Add apps…", self._pick_apps), ("Import a list…", self._import), ("Export list…", self._export)):
+            b = Gtk.Button(label=text)
+            b.connect("clicked", cb)
+            brow.add(b)
+        tbox.add(brow)
         g.attach(tbox, 1, row, 1, 1)
+        row += 1
+
+        # Exceptions (blockers only; Monk mode's list above is an allowlist).
+        self.exceptions = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True, top_margin=6, bottom_margin=6, left_margin=6)
+        if item:
+            self.exceptions.get_buffer().set_text(model.exceptions_text(item))
+        ef = Gtk.Frame()
+        es = Gtk.ScrolledWindow(min_content_height=60)
+        es.add(self.exceptions)
+        ef.add(es)
+        self.exc_label = label("Except")
+        self.exc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.exc_box.add(ef)
+        eh = Gtk.Label(label="Still allowed although they match the list above, e.g. youtube.com/feed/subscriptions", xalign=0, wrap=True, max_width_chars=60)
+        eh.get_style_context().add_class("dim-label")
+        self.exc_box.add(eh)
+        g.attach(self.exc_label, 0, row, 1, 1)
+        g.attach(self.exc_box, 1, row, 1, 1)
+        row += 1
+        self.focus.connect("toggled", lambda _w: self._kind_changed())
+
+        # What happens when something is blocked.
+        self.web_action = Gtk.ComboBoxText()
+        self.web_action.append("redirect", "Show the block page instead (strictest)")
+        self.web_action.append("overlay", "Cover the page, keep the tab as it is")
+        self.web_action.set_active_id((item or {}).get("web_action", "redirect"))
+        self.app_action = Gtk.ComboBoxText()
+        self.app_action.append("auto", "Close them (minimise title matches)")
+        self.app_action.append("close", "Always close them")
+        self.app_action.append("minimize", "Minimise their windows")
+        self.app_action.set_active_id((item or {}).get("app_action", "auto"))
+        act = Gtk.Grid(column_spacing=8, row_spacing=6)
+        act.attach(Gtk.Label(label="Websites:", xalign=0), 0, 0, 1, 1)
+        act.attach(self.web_action, 1, 0, 1, 1)
+        act.attach(Gtk.Label(label="Apps:", xalign=0), 0, 1, 1, 1)
+        act.attach(self.app_action, 1, 1, 1, 1)
+        g.attach(label("When blocked"), 0, row, 1, 1)
+        g.attach(act, 1, row, 1, 1)
         row += 1
 
         # Schedule
@@ -442,6 +544,37 @@ class ItemEditor(Gtk.Dialog):
         g.attach(self.reminders, 1, row, 1, 1)
         self.show_all()
         self._lock_changed()
+        self._kind_changed()
+
+    def _kind_changed(self) -> None:
+        on = not self.focus.get_active()
+        self.exc_label.set_visible(on)
+        self.exc_box.set_visible(on)
+
+    def _pick_apps(self, _b: Gtk.Button) -> None:
+        d = AppPicker(self)
+        if d.run() == Gtk.ResponseType.OK:
+            picked = d.result()
+            buf = self.targets.get_buffer()
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            have = set(model.split_lines(text))
+            new = [p for p in picked if p not in have]
+            if new:
+                buf.insert(buf.get_end_iter(), ("\n" if text.strip() else "") + "\n".join(new))
+        d.destroy()
+
+    def _export(self, _b: Gtk.Button) -> None:
+        buf = self.targets.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).strip()
+        fc = Gtk.FileChooserNative.new("Export this list", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+        fc.set_do_overwrite_confirmation(True)
+        fc.set_current_name(f"{self.name.get_text().strip() or 'blocklist'}.txt")
+        if fc.run() == Gtk.ResponseType.ACCEPT:
+            try:
+                Path(fc.get_filename()).write_text(text + "\n")
+            except OSError as e:
+                message(self, "Could not save the file", str(e), Gtk.MessageType.ERROR)
+        fc.destroy()
 
     def _lock_changed(self) -> None:
         k = self.lock.get_active_id()
@@ -473,6 +606,11 @@ class ItemEditor(Gtk.Dialog):
             base = dict(self.item)
             base.update({k: new[k] for k in ("name", "kind", "web", "apps")})
             new = base
+        if not self.focus.get_active():
+            eb = self.exceptions.get_buffer()
+            new["web"]["allow"] = model.split_lines(eb.get_text(eb.get_start_iter(), eb.get_end_iter(), False))
+        new["web_action"] = self.web_action.get_active_id() or "redirect"
+        new["app_action"] = self.app_action.get_active_id() or "auto"
         if self._cycle:
             new["schedule"] = self._cycle
         elif self.weekly.get_active():
