@@ -20,6 +20,7 @@
   let overlayHost = null;
   let overlaySrc = null;
   let overlayTimer = null;
+  let overlayPoll = null;
 
   function attachOverlay() {
     if (!overlaySrc) return;
@@ -47,9 +48,22 @@
     attachOverlay(); // put it back if the page removed it
   }
 
+  // What a block page shows, from its address: the rule, its reason
+  // (re-entry wait), when it ends and whether it is a prompt. Other details
+  // (e.g. when a prompt's wait started) change without the block changing,
+  // and reloading the cover for them would lose what was typed into it.
+  function blockKind(src) {
+    try {
+      const p = new URL(src).searchParams;
+      return [p.get("item") ?? "", p.get("why") ?? "", p.get("until") ?? "", p.get("prompt") ? 1 : 0].join("|");
+    } catch {
+      return String(src);
+    }
+  }
+
   function showOverlay(src) {
-    if (overlaySrc === src && overlayHost?.isConnected) return;
-    if (overlayHost && overlaySrc !== src) {
+    if (overlaySrc && overlayHost?.isConnected && blockKind(overlaySrc) === blockKind(src)) return;
+    if (overlayHost) {
       overlayHost.remove();
       overlayHost = null;
     }
@@ -58,15 +72,31 @@
     quietPage();
     clearInterval(overlayTimer);
     overlayTimer = setInterval(quietPage, 500);
+    // The background may restart and forget this cover: ask again now and
+    // then, and uncover (or update the cover) when the block changes.
+    clearInterval(overlayPoll);
+    overlayPoll = setInterval(recheckOverlay, 5000);
   }
 
   function hideOverlay() {
+    if (!overlaySrc && !overlayHost) return;
     overlaySrc = null;
     clearInterval(overlayTimer);
     overlayTimer = null;
+    clearInterval(overlayPoll);
+    overlayPoll = null;
     overlayHost?.remove();
     overlayHost = null;
     document.documentElement.style.removeProperty("overflow");
+  }
+
+  function recheckOverlay() {
+    if (!overlaySrc) return;
+    api.runtime.sendMessage({ type: "overlay-query", recheck: true }).then((r) => {
+      if (!overlaySrc || !r) return;
+      if (r.src) showOverlay(r.src);
+      else if (r.known) hideOverlay(); // only on a clear answer, never when Stillwater is away
+    }).catch(() => {});
   }
 
   new MutationObserver(() => {
@@ -278,31 +308,88 @@
   if (!hostMatches(host, ["youtube.com"])) return;
   let last = null;
 
+  function decode(s) {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
+  }
+
+  // The first channel link under `root` matching one of `sels`.
+  function channelLink(root, sels) {
+    for (const s of sels) {
+      for (const a of root.querySelectorAll(s)) {
+        const m = (a.getAttribute("href") ?? "").match(/^\/(@[^/?#]+)/);
+        if (m) return decode(m[1]);
+      }
+    }
+    return null;
+  }
+
+  // YouTube keeps earlier pages in the document (hidden) after in-page
+  // navigation, so a channel is only read from the page being shown: the
+  // visible watch page, playing the video in the address, or the active
+  // Short. Other pages have no channel (except a channel's own pages, whose
+  // address says it).
   function currentChannel() {
     const p = location.pathname;
     const direct = p.match(/^\/(@[^/]+)/);
-    if (direct) return decodeURIComponent(direct[1]);
-    const sel = [
-      "ytd-watch-metadata ytd-channel-name a[href^='/@']",
-      "ytd-video-owner-renderer a[href^='/@']",
-      "ytd-reel-player-overlay-renderer a[href^='/@']",
-      "yt-reel-channel-bar-view-model a[href^='/@']",
-      "link[itemprop='url'][href*='/@']",
-    ];
-    for (const s of sel) {
-      const a = document.querySelector(s);
-      const href = a?.getAttribute("href") ?? "";
-      const m = href.match(/\/(@[^/?]+)/);
-      if (m) return decodeURIComponent(m[1]);
+    if (direct) return decode(direct[1]);
+    const byId = p.match(/^\/channel\/(UC[\w-]+)/);
+    if (byId) return byId[1];
+    const live = p.match(/^\/live\/([\w-]+)/);
+    if (p === "/watch" || live) {
+      const video = live ? live[1] : new URLSearchParams(location.search).get("v");
+      const page = document.querySelector("ytd-watch-flexy:not([hidden])");
+      if (!page || !video) return null;
+      // Still showing the previous video while the new one loads.
+      const shown = page.getAttribute("video-id");
+      if (shown && shown !== video) return null;
+      return channelLink(page, [
+        "ytd-watch-metadata ytd-channel-name a[href^='/@']",
+        "ytd-watch-metadata ytd-video-owner-renderer a[href^='/@']",
+        "ytd-video-owner-renderer a[href^='/@']",
+      ]);
     }
-    const id = document.querySelector("meta[itemprop='channelId']")?.getAttribute("content");
-    return id || null;
+    if (/^\/shorts\/[\w-]+/.test(p)) {
+      const reel =
+        document.querySelector("ytd-shorts:not([hidden]) ytd-reel-video-renderer[is-active]") ??
+        (document.querySelector("ytd-shorts") ? null : document.querySelector("ytd-reel-video-renderer[is-active]"));
+      if (!reel) return null;
+      return channelLink(reel, [
+        "ytd-reel-player-overlay-renderer a[href^='/@']",
+        "yt-reel-channel-bar-view-model a[href^='/@']",
+        "ytd-reel-player-header-renderer a[href^='/@']",
+      ]);
+    }
+    return null;
   }
+
+  // Right after an in-page navigation the page can still show the last
+  // video's channel: the same channel as the page before is only believed
+  // once it has stayed for a moment.
+  let shownHref = location.href;
+  let hrefSince = Date.now();
+  let channelHere = null; // last channel read for shownHref
+  let channelBefore = null; // the one read for the page before
+  const SETTLE_MS = 2500;
 
   // The channel is sent with the address it was found on: it only counts
   // for that page.
   function report() {
+    if (location.href !== shownHref) {
+      channelBefore = channelHere;
+      channelHere = null;
+      shownHref = location.href;
+      hrefSince = Date.now();
+    }
     const c = currentChannel();
+    channelHere = c;
+    if (c && c === channelBefore && Date.now() - hrefSince < SETTLE_MS) {
+      setTimeout(report, SETTLE_MS - (Date.now() - hrefSince) + 50);
+      return;
+    }
     const key = `${location.href}|${c}`;
     if (c && key !== last) {
       last = key;
