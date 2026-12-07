@@ -1145,6 +1145,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self.s_renew.set_active_id(str(model.RENEW_DAY))
         tr = s.get("week_transition")
         model.RENEW_AFTER = tr["until"] if tr else None
+        if not tr:
+            self.s_renew_note.set_text(
+                "When “10 hours a week” and other weekly allowances start again; shown in the week views as an orange line. "
+                "A change never renews early: the current week runs on to the new day. It counts as loosening (settings lock)."
+            )
         if tr:
             self.s_renew_note.set_text(
                 f"This week runs from {model.fmt_date(tr['from'])} until {model.fmt_date(tr['until'])}, then weeks start on "
@@ -1755,6 +1760,21 @@ def _code_mtime() -> float:
 _LOADED_MTIME = _code_mtime()
 
 
+def _new_code_imports() -> bool:
+    """Whether the installed files load (an install may be half done)."""
+    import subprocess
+
+    here = str(Path(__file__).resolve().parent.parent)
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import stillwater_ui.app", here],
+            capture_output=True, timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
 def code_updated() -> bool:
     """True once a newer version was installed than the one running.
     The panel icon runs all session long, so without this it would keep
@@ -1809,7 +1829,8 @@ class StillwaterApp(Gtk.Application):
 
     def do_command_line(self, cmd: Gio.ApplicationCommandLine) -> int:
         args = cmd.get_arguments()[1:]
-        if "--tray" not in args and code_updated() and not self.asking:
+        busy = self.asking or any(w.is_visible() for w in self.get_windows())
+        if "--tray" not in args and code_updated() and not busy and _new_code_imports():
             # Opened after an update: start the new version and show it.
             GLib.idle_add(self.restart, True)
             return 0
@@ -1826,7 +1847,7 @@ class StillwaterApp(Gtk.Application):
     def _check_update(self) -> bool:
         # Restart into a newly installed version while nothing is open.
         busy = self.asking or any(w.is_visible() for w in self.get_windows())
-        if code_updated() and not busy:
+        if code_updated() and not busy and _new_code_imports():
             self.restart(False)
         return True
 

@@ -127,3 +127,24 @@ def test_daemon_accepts_and_keeps_every_rule(rule, sandbox):
 
         assert [k["type"] for k in model.lock_kinds(got["lock"])] == [k["type"] for k in model.lock_kinds(rule["lock"])]
         assert "new_password" not in json.dumps(got["lock"]), "a lock password must never be stored or sent back"
+
+
+def test_editor_keeps_odd_values_it_cannot_show(monkeypatch):
+    """Settings made from the command line that the editor's boxes can't
+    show exactly must survive a save untouched."""
+    Gtk = _gtk()
+    from stillwater_ui import dialogs
+
+    monkeypatch.setattr(Gtk.Dialog, "show_all", lambda self: None)
+    base = dict(RULES[0], id=9)
+    base["schedule"] = {"type": "weekly", **{d: [] for d in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")}, "mon": ["13:00-17:00"]}
+    base["allowance"] = {"type": "daily", "minutes": 20, "period": "day"}
+    base["allowance_during"] = {"mon": ["13:00-17:00"], "tue": [], "wed": [], "thu": [], "fri": [], "sat": [], "sun": [], "dates": {"2030-12-30": []}}
+    base["lock"] = {"kinds": [{"type": "cooldown", "wait_secs": 90, "relock_secs": 3600}, {"type": "until", "at": "2020-01-01T00:00:00Z"}]}
+    e = dialogs.ItemEditor(None, base, [])
+    try:
+        out = e.result()
+    finally:
+        e.destroy()
+    assert out["allowance_during"]["dates"] == {"2030-12-30": []}
+    assert out["lock"]["kinds"] == [{"type": "cooldown", "wait_secs": 90, "relock_secs": 3600}]  # the passed until is dropped

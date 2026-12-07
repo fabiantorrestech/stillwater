@@ -573,6 +573,19 @@ impl BlockItem {
             .allowance_during
             .as_mut()
             .is_some_and(|w| w.prune_before(keep_from));
+        // An allowance whose only times have all passed allows nothing any
+        // more: that is "blocked the whole time" (equally strict), which
+        // still validates, so the rule can be edited and restored.
+        if self
+            .allowance_during
+            .as_ref()
+            .is_some_and(WeekSchedule::is_empty)
+        {
+            self.allowance = Allowance::None;
+            self.allowance_during = None;
+            self.reentry = None;
+            return true;
+        }
         a || b
     }
 
@@ -1146,6 +1159,30 @@ mod tests {
         s.items[0].web.presets.insert("adult".into());
         s.migrate(); // already current: untouched
         assert!(s.items[0].web.presets.contains("adult"));
+    }
+
+    #[test]
+    fn allowance_times_that_all_passed_become_blocked_the_whole_time() {
+        let mut i = BlockItem::new(ItemId(1), "x");
+        i.allowance = Allowance::Daily {
+            minutes: 20,
+            period: crate::allowance::Period::Day,
+        };
+        let mut w = WeekSchedule::default();
+        w.dates.insert(
+            jiff::civil::date(2026, 12, 7),
+            vec![
+                "13:00-17:00"
+                    .parse()
+                    .unwrap_or_else(|e| unreachable!("{e}")),
+            ],
+        );
+        i.allowance_during = Some(w);
+        assert!(i.validate().is_ok());
+        assert!(i.prune_dates_before(jiff::civil::date(2026, 12, 9)));
+        assert_eq!(i.allowance, Allowance::None);
+        assert!(i.allowance_during.is_none());
+        assert!(i.validate().is_ok());
     }
 
     #[test]

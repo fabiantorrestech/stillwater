@@ -1322,13 +1322,19 @@ impl Daemon {
             .clone();
         new.created_at = old.created_at;
         restore_phc(&mut new.lock, old.lock.as_ref());
+        // A lock-until that has passed holds nothing back: drop it from
+        // both sides (a client re-sending it must not be refused, and
+        // leaving it out is not a loosening).
+        drop_past_until(&mut new.lock, now);
+        let mut old_cmp = old.clone();
+        drop_past_until(&mut old_cmp.lock, now);
         // Lock state is daemon-owned: carry it over when the lock is unchanged.
-        match (&old.lock, &mut new.lock) {
+        match (&old_cmp.lock, &mut new.lock) {
             (Some(o), Some(n)) if Lock::same_kinds(o, n) => n.state = o.state.clone(),
             (_, Some(_)) => Self::check_new_lock(&mut new, now)?,
             _ => {}
         }
-        let change = classify_item_update(&old, &new, now, &self.tz);
+        let change = classify_item_update(&old_cmp, &new, now, &self.tz);
         if change == Change::Loosen && old.is_locked(now, &self.tz) {
             return Err(locked(&format!("rule {} ({})", old.id, old.name)));
         }

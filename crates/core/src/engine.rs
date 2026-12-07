@@ -1112,6 +1112,23 @@ mod tests {
     }
 
     #[test]
+    fn a_week_long_reentry_wait_outlives_the_48_hour_record() {
+        let id = ItemId(1);
+        let i = reentry_item(Allowance::Unlimited, 7 * 24 * 3600, 0);
+        let s = state_with(i.clone());
+        let mut u = UsageLedger::default();
+        assert!(u.record_item(&i, 30, &at("2026-12-07T10:00:00")));
+        // Housekeeping every few hours for four days must not forget it.
+        for day in 7..=11 {
+            for h in [0, 6, 12, 18] {
+                u.settle_reentry(&i, at_ts(&format!("2026-12-{day:02}T{h:02}:00:00")));
+            }
+        }
+        assert!(evaluate(&s, &u, &at("2026-12-11T18:00")).status[&id].is_blocking());
+        assert!(!evaluate(&s, &u, &at("2026-12-14T10:02")).status[&id].is_blocking());
+    }
+
+    #[test]
     fn reentry_without_a_prompt_waits_after_each_stretch() {
         let id = ItemId(1);
         let lib = PresetLibrary::new();

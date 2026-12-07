@@ -485,6 +485,18 @@ def _unlock_steps(parent: Gtk.Window | None, client: Client, target: dict[str, A
             box.add(Gtk.Label(label="Only once the rule's schedule is over.", xalign=0))
         elif until:
             box.add(Gtk.Label(label=f"Not before {until}.", xalign=0))
+    if not any(st["type"] == "friend" for st in info.get("steps", [])):
+        try:
+            master = bool(client.settings().get("friend_is_master"))
+        except DaemonError:
+            master = False
+        if master:
+            head = Gtk.Label(xalign=0)
+            head.set_markup("<b>Or: the friend password</b> (it opens every lock on its own)")
+            box.add(head)
+            e = Gtk.Entry(visibility=False, width_chars=40, activates_default=True)
+            box.add(e)
+            entries.append(("friend", e))
     d.show_all()
     opened = False
     if d.run() == Gtk.ResponseType.OK:
@@ -1089,8 +1101,9 @@ class DatesEditor(Gtk.Box):
     """Calendar dates that differ from the weekly routine: a day off, or
     a day with its own time slots (also one-off dates)."""
 
-    def __init__(self, schedule: dict[str, Any] | None) -> None:
+    def __init__(self, schedule: dict[str, Any] | None, off_label: str = "Day off: not blocked") -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.off_label = off_label
         self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.add(self.rows)
         add = Gtk.Button(label="Add a date…", halign=Gtk.Align.START)
@@ -1131,7 +1144,7 @@ class DatesEditor(Gtk.Box):
         lab.set_markup(f"<b>{GLib.markup_escape_text(model.fmt_date(day))}</b>" + (" (past)" if past else ""))
         head.add(lab)
         mode = Gtk.ComboBoxText()
-        mode.append("off", "Day off: not blocked")
+        mode.append("off", self.off_label)
         mode.append("times", "Its own times:")
         mode.set_active_id("times" if slots else "off")
         head.add(mode)
@@ -1200,7 +1213,7 @@ class AllowanceTimes(Gtk.Box):
         self.checks = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, column_spacing=12, margin_start=24)
         self.custom = WeekEditor({"type": "weekly", **(during or {})} if during else {"type": "weekly"})
         self.custom.set_margin_start(24)
-        self.custom_dates = DatesEditor(during or {})
+        self.custom_dates = DatesEditor(during or {}, off_label="No allowance that day: blocked")
         self.custom_dates.set_margin_start(24)
         self.none_note = Gtk.Label(label="(The rule has no time slots yet: set them under When, or use “only at these times”.)", xalign=0, margin_start=24)
         self.none_note.get_style_context().add_class("dim-label")
@@ -1253,6 +1266,9 @@ class AllowanceTimes(Gtk.Box):
         rebuilt = AllowanceTimes._during_from(ticked, slots)
         same = all(sorted(rebuilt.get(d) or []) == sorted(during.get(d) or []) for d in model.DAYS)
         same = same and (rebuilt.get("dates") or {}) == {k: v for k, v in (during.get("dates") or {}).items() if k in slots}
+        # Dates of its own that aren't among the rule's slots can't be shown
+        # as ticks: keep "only at these times", so nothing is lost.
+        same = same and all(k in slots for k in (during.get("dates") or {}))
         return ticked, same
 
     @staticmethod
@@ -1794,6 +1810,8 @@ class ItemEditor(Gtk.Dialog):
         self._old_lock = lock
         have = {k["type"]: k for k in model.lock_kinds(lock)}
         self._until_kind = have.get("until")  # set by focus sessions; kept as is
+        if self._until_kind and model.parse_time(self._until_kind["at"]) <= datetime.now(timezone.utc):
+            self._until_kind = None  # it has passed and holds nothing back
         self.lock_checks: dict[str, Gtk.CheckButton] = {}
         lbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         if self._until_kind:
@@ -1802,6 +1820,8 @@ class ItemEditor(Gtk.Dialog):
         self.code_len.set_value(have["code"].get("length", 32) if "code" in have else 32)
         self.wait = Gtk.SpinButton.new_with_range(1, 1440, 5)
         self.wait.set_value(int(have["cooldown"]["wait_secs"]) // 60 if "cooldown" in have else 30)
+        self._code_init = int(self.code_len.get_value())
+        self._wait_init = int(self.wait.get_value())
         extras = {
             "code": (self.code_len, Gtk.Label(label="characters")),
             "cooldown": (self.wait, Gtk.Label(label="minutes")),
@@ -2167,7 +2187,13 @@ class ItemEditor(Gtk.Dialog):
                     raise ValueError("no lock password was set")
                 kinds.append({"type": "password", "new_password": pw})
             elif kid == "code":
-                kinds.append({"type": "code", "length": int(self.code_len.get_value())})
+                old_k = old_kinds.get("code")
+                if old_k and int(self.code_len.get_value()) == self._code_init:
+                    kinds.append(old_k)  # unchanged: keep it exactly
+                else:
+                    kinds.append({"type": "code", "length": int(self.code_len.get_value())})
+            elif kid == "cooldown" and old_kinds.get("cooldown") and int(self.wait.get_value()) == self._wait_init:
+                kinds.append(old_kinds["cooldown"])  # unchanged: keep it exactly (seconds, days)
             elif kid == "cooldown":
                 k = {"type": "cooldown", "wait_secs": int(self.wait.get_value()) * 60}
                 old_c = old_kinds.get("cooldown")

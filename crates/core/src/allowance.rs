@@ -600,8 +600,16 @@ impl UsageLedger {
             st.ends.push(last);
             st.open = None;
         }
+        // Keep ends for the per-day count (48 h) and for as long as any of
+        // them can still hold the rule back: a long wait (up to 7 days,
+        // plus what each entry adds) must not end early because its entry
+        // was forgotten.
+        let longest = item.reentry.as_ref().map_or(0, |r| {
+            r.wait_after(u32::try_from(st.ends.len() + 1).unwrap_or(u32::MAX))
+        });
+        let keep_secs = (REENTRY_KEEP_HOURS * 3600).max(longest);
         let keep_from = now
-            .checked_sub(SignedDuration::from_hours(REENTRY_KEEP_HOURS))
+            .checked_sub(SignedDuration::from_secs(keep_secs))
             .unwrap_or(now);
         if let Some(t) = session
             && st.session_seen.is_none_or(|s| t > s)

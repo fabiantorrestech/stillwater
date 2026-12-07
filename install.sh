@@ -36,9 +36,15 @@ mv -f "$PREFIX/sbin/stillwaterd.new" "$PREFIX/sbin/stillwaterd"
 install -m 755 -o root -g root target/release/stillwaterctl "$PREFIX/bin/stillwaterctl"
 
 echo "Installing the window and panel icon"
-rm -rf "$PREFIX/lib/stillwater/ui"
-install -d -m 755 "$PREFIX/lib/stillwater/ui/stillwater_ui"
-install -m 644 ui/stillwater_ui/*.py "$PREFIX/lib/stillwater/ui/stillwater_ui/"
+# Into a new folder, then swapped in at once: the panel icon restarts
+# itself when the files change and must never see half of them.
+rm -rf "$PREFIX/lib/stillwater/ui.new"
+install -d -m 755 "$PREFIX/lib/stillwater/ui.new/stillwater_ui"
+install -m 644 ui/stillwater_ui/*.py "$PREFIX/lib/stillwater/ui.new/stillwater_ui/"
+rm -rf "$PREFIX/lib/stillwater/ui.old"
+[ -d "$PREFIX/lib/stillwater/ui" ] && mv "$PREFIX/lib/stillwater/ui" "$PREFIX/lib/stillwater/ui.old"
+mv "$PREFIX/lib/stillwater/ui.new" "$PREFIX/lib/stillwater/ui"
+rm -rf "$PREFIX/lib/stillwater/ui.old"
 install -m 755 ui/stillwater-ui "$PREFIX/bin/stillwater-ui"
 install -m 755 ui/stillwater-writer "$PREFIX/bin/stillwater-writer"
 install -d -m 755 "$PREFIX/share/applications" "$PREFIX/share/icons/hicolor/scalable/apps" /etc/xdg/autostart
