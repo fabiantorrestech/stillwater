@@ -137,6 +137,17 @@ pub enum Request {
     NuclearRelease {
         password: String,
     },
+    /// Device block: keep the screen locked, keep you logged out, or keep
+    /// the computer off for `minutes` (the first time: a 5-minute trial; at
+    /// most 24 h). Can only be extended, never shortened.
+    Device {
+        action: DeviceAction,
+        minutes: u32,
+    },
+    /// End a device block early: needs the friend password.
+    DeviceRelease {
+        password: String,
+    },
     /// All settings and blocks as a [`Backup`].
     Export,
     /// Restore a [`Backup`]. Blocks are added as new ones; with `replace`,
@@ -252,6 +263,27 @@ pub struct StatusView {
     /// The 5-minute nuclear trial has been completed.
     #[serde(default)]
     pub nuclear_trial_done: bool,
+    /// A device block in force.
+    #[serde(default)]
+    pub device: Option<DeviceView>,
+    /// The 5-minute device-block trial has been completed.
+    #[serde(default)]
+    pub device_trial_done: bool,
+}
+
+/// What a device block does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAction {
+    LockScreen,
+    LogOut,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceView {
+    pub action: DeviceAction,
+    pub until: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +327,10 @@ pub enum Reply {
         reason: Option<String>,
     },
     Nuclear {
+        until: Timestamp,
+        trial: bool,
+    },
+    Device {
         until: Timestamp,
         trial: bool,
     },

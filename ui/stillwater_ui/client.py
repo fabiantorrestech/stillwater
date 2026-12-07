@@ -106,6 +106,12 @@ class Client:
     def nuclear_release(self, password: str) -> None:
         self.call({"op": "nuclear_release", "password": password})
 
+    def device(self, action: str, minutes: int) -> dict[str, Any]:
+        return self.call({"op": "device", "action": action, "minutes": minutes})
+
+    def device_release(self, password: str) -> None:
+        self.call({"op": "device_release", "password": password})
+
     def friend_status(self) -> dict[str, Any]:
         return self.call({"op": "friend_status"})
 

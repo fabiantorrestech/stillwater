@@ -846,6 +846,34 @@ class MainWindow(Gtk.ApplicationWindow):
         b.connect("clicked", self._nuclear_release)
         box.add(b)
 
+        box.add(section("Device block"))
+        box.add(
+            dim(
+                "Keeps the screen locked, keeps you logged out, or keeps the computer off for a while (at most 24 hours). "
+                "The first time is a 5-minute trial. Only the friend password ends it early — from a text console "
+                "(Ctrl+Alt+F3): stillwaterctl device release."
+            )
+        )
+        self.d_label = Gtk.Label(xalign=0)
+        box.add(self.d_label)
+        row = Gtk.Box(spacing=8)
+        self.d_action = Gtk.ComboBoxText()
+        self.d_action.append("lock_screen", "Lock the screen")
+        self.d_action.append("log_out", "Log out")
+        self.d_action.append("shutdown", "Shut down")
+        self.d_action.set_active_id("lock_screen")
+        row.add(self.d_action)
+        row.add(Gtk.Label(label="for"))
+        self.d_minutes = Gtk.SpinButton.new_with_range(5, 1440, 5)
+        self.d_minutes.set_value(30)
+        row.add(self.d_minutes)
+        row.add(Gtk.Label(label="minutes"))
+        b = Gtk.Button(label="Start device block…")
+        b.get_style_context().add_class("destructive-action")
+        b.connect("clicked", self._device)
+        row.pack_end(b, False, False, 0)
+        box.add(row)
+
         box.add(section("Emergency stop"))
         box.add(dim("Turns every block off at once. It needs every lock open — or the friend password, if it is a master key."))
         row = Gtk.Box(spacing=8)
@@ -942,6 +970,12 @@ class MainWindow(Gtk.ApplicationWindow):
             self.n_label.set_markup(f"<b>On until {GLib.markup_escape_text(model.fmt_clock(model.parse_time(nu), now()))}</b>: no admin rights.")
         else:
             self.n_label.set_text("Off." + ("" if st.get("nuclear_trial_done") else " The first start is a 5-minute trial."))
+        dv = st.get("device")
+        if dv:
+            what = {"lock_screen": "screen locked", "log_out": "logged out", "shutdown": "computer off"}.get(dv["action"], dv["action"])
+            self.d_label.set_markup(f"<b>On until {GLib.markup_escape_text(model.fmt_clock(model.parse_time(dv['until']), now()))}</b>: {what}.")
+        else:
+            self.d_label.set_text("Off." + ("" if st.get("device_trial_done") else " The first start is a 5-minute trial."))
         self.if_key_label.set_text("An API key is stored." if st.get("vision_key_set") else "No API key stored.")
         self.s_friend.set_text("A friend password is set." if st.get("friend_password_set") else "No friend password yet.")
         self.s_lock_label.set_text(model.lock_text(s.get("protection_lock")) if s.get("protection_lock") else "Settings are not locked.")
@@ -1266,6 +1300,32 @@ class MainWindow(Gtk.ApplicationWindow):
         else:
             dialogs.message(self, "Nuclear mode is on", f"Admin rights are off until {until}.")
         self.refresh(True)
+
+    def _device(self, _b: Gtk.Button) -> None:
+        action = self.d_action.get_active_id() or "lock_screen"
+        minutes = int(self.d_minutes.get_value())
+        what = {
+            "lock_screen": "keep the screen locked",
+            "log_out": "log you out now and keep you logged out (save your work first)",
+            "shutdown": "shut the computer down in one minute and keep it off",
+        }[action]
+        if not dialogs.confirm(
+            self,
+            "Start a device block?",
+            f"This will {what} for {minutes} minutes (5 minutes if this is your first time). It can't be shortened "
+            "except with the friend password.",
+            "Start",
+        ):
+            return
+        try:
+            r = self.client.device(action, minutes)
+        except DaemonError as e:
+            dialogs.error(self, e)
+            return
+        self.refresh(True)
+        if r.get("trial"):
+            until = model.fmt_clock(model.parse_time(r["until"]), now())
+            dialogs.message(self, "Trial started", f"The device block lasts until {until}.")
 
     def _nuclear_release(self, _b: Gtk.Button) -> None:
         pw = dialogs.ask_secret(self, "Friend password", "Ending nuclear mode early needs the friend password.")

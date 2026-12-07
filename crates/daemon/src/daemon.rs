@@ -134,6 +134,9 @@ pub struct Daemon {
     protect_warned: BTreeSet<String>,
     /// Apps with a web engine seen lately, for the UI.
     web_apps_seen: BTreeSet<String>,
+    /// When a shutdown device block powers the computer off (not kept:
+    /// after a boot the grace period starts again).
+    poweroff_at: Option<Timestamp>,
     /// Apps paused behind a gentle prompt, by item.
     held: BTreeMap<ItemId, HeldApps>,
 }
@@ -193,6 +196,7 @@ fn locked(what: &str) -> (ErrorCode, String) {
 
 /// Notification key shared by the "allow in private windows" notes.
 const INCOGNITO_NOTE: &str = "incognito";
+const DEVICE_NOTE: &str = "device";
 
 fn from_secret(e: &SecretError) -> (ErrorCode, String) {
     match e {
@@ -269,6 +273,7 @@ impl Daemon {
             web_engines: std::collections::HashMap::new(),
             protect_warned: BTreeSet::new(),
             web_apps_seen: BTreeSet::new(),
+            poweroff_at: None,
             boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .ok()
                 .map(|s| s.trim().to_owned()),
@@ -412,6 +417,19 @@ impl Daemon {
                 minutes,
                 harden_boot,
             } => self.nuclear(minutes, harden_boot, now),
+            Request::Device { action, minutes } => self.start_device(action, minutes, now),
+            Request::DeviceRelease { password } => {
+                self.friend
+                    .verify(&password, now)
+                    .map_err(|e| from_secret(&e))?;
+                if self.runtime.device.take().is_none() {
+                    return Err(bad("no device block is running"));
+                }
+                self.poweroff_at = None;
+                self.save_runtime(now);
+                warn!("device block released with the friend password");
+                Ok(Reply::Done)
+            }
             Request::NuclearRelease { password } => {
                 self.friend
                     .verify(&password, now)
@@ -792,6 +810,159 @@ impl Daemon {
                 .sysconf
                 .as_ref()
                 .is_some_and(|s| crate::nuclear::trial_done(&s.files)),
+            device: self
+                .runtime
+                .device
+                .as_ref()
+                .filter(|d| d.active(now))
+                .map(|d| stillwater_proto::DeviceView {
+                    action: d.action,
+                    until: d.until,
+                }),
+            device_trial_done: self.runtime.device_trial_done,
+        }
+    }
+
+    fn start_device(
+        &mut self,
+        action: crate::device::DeviceAction,
+        minutes: u32,
+        now: Timestamp,
+    ) -> Res {
+        use crate::device as dv;
+        if self.backends.sysconf.is_none() {
+            return Err(bad("not available in this mode"));
+        }
+        let trial = !self.runtime.device_trial_done;
+        let current = self.runtime.device.clone().filter(|d| d.active(now));
+        if trial && current.is_some() {
+            return Err(bad("the device-block trial is running; wait for it to end"));
+        }
+        let end = crate::nuclear::end_time(now, dv::effective_minutes(minutes, !trial));
+        let block = match current {
+            Some(c) => {
+                if c.action != action {
+                    return Err((
+                        ErrorCode::Locked,
+                        "a different device block is running; it can't be changed".into(),
+                    ));
+                }
+                if end <= c.until {
+                    return Err((
+                        ErrorCode::Locked,
+                        "a device block can only be extended, not shortened".into(),
+                    ));
+                }
+                dv::DeviceBlock { until: end, ..c }
+            }
+            None => dv::DeviceBlock {
+                action,
+                started: now,
+                until: end,
+            },
+        };
+        if action == dv::DeviceAction::Shutdown && self.poweroff_at.is_none() {
+            self.poweroff_at = now
+                .checked_add(SignedDuration::from_secs(dv::SHUTDOWN_NOTICE_SECS))
+                .ok();
+        }
+        info!(?action, until = %block.until, trial, "device block started");
+        self.runtime.device = Some(block);
+        self.save_runtime(now);
+        Ok(Reply::Device { until: end, trial })
+    }
+
+    /// Keep a device block in force; called every tick.
+    fn enforce_device(&mut self, now: Timestamp) {
+        use crate::device as dv;
+        let Some(block) = self.runtime.device.clone() else {
+            return;
+        };
+        if !block.active(now) {
+            info!("device block over");
+            self.runtime.device = None;
+            self.poweroff_at = None;
+            if !self.runtime.device_trial_done {
+                self.runtime.device_trial_done = true;
+            }
+            self.save_runtime(now);
+            self.backends.notifier.notify(
+                "Device block over",
+                "You can use the computer again.",
+                false,
+            );
+            return;
+        }
+        let Some(sc) = self.backends.sysconf.as_mut() else {
+            return;
+        };
+        match block.action {
+            dv::DeviceAction::Shutdown => {
+                let at = *self.poweroff_at.get_or_insert_with(|| {
+                    // Daemon (re)started during the block: after a boot.
+                    now.checked_add(SignedDuration::from_secs(dv::SHUTDOWN_BOOT_GRACE_SECS))
+                        .unwrap_or(now)
+                });
+                if self.sysconf_ticks % 30 == 0 && at > now {
+                    let secs = (at - now).get_seconds();
+                    let until = block
+                        .until
+                        .to_zoned(self.tz.clone())
+                        .strftime(self.state.settings.time_pattern())
+                        .to_string();
+                    self.backends.notifier.notify_replacing(
+                        DEVICE_NOTE,
+                        "The computer shuts down soon",
+                        &format!(
+                            "A device block is in force until {until}. Shutting down in {secs} s."
+                        ),
+                        true,
+                    );
+                }
+                if now >= at {
+                    warn!("device block: powering off");
+                    if let Err(e) = sc.runner.run("systemctl", &["poweroff"], None) {
+                        warn!(error = %e, "poweroff failed");
+                    }
+                    // Try again in a minute if it did not happen.
+                    self.poweroff_at = now.checked_add(SignedDuration::from_secs(60)).ok();
+                }
+            }
+            action => {
+                if self.sysconf_ticks % 3 != 0 {
+                    return;
+                }
+                let ids = sc
+                    .runner
+                    .run("loginctl", &["list-sessions", "-o", "json"], None)
+                    .map(|j| dv::parse_sessions(&j))
+                    .unwrap_or_default();
+                let sessions: Vec<dv::Session> = ids
+                    .into_iter()
+                    .filter(|(_, uid)| *uid == self.owner_uid)
+                    .filter_map(|(id, uid)| {
+                        let kind = sc
+                            .runner
+                            .run(
+                                "loginctl",
+                                &["show-session", &id, "-p", "Type", "--value"],
+                                None,
+                            )
+                            .ok()?;
+                        Some(dv::Session {
+                            id,
+                            uid,
+                            kind: kind.trim().to_owned(),
+                        })
+                    })
+                    .collect();
+                for args in dv::session_commands(action, self.owner_uid, &sessions) {
+                    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+                    if let Err(e) = sc.runner.run("loginctl", &a, None) {
+                        warn!(error = %e, ?a, "device block: loginctl failed");
+                    }
+                }
+            }
         }
     }
 
@@ -1405,6 +1576,9 @@ impl Daemon {
         {
             return Some("the protection lock is closed".into());
         }
+        if self.runtime.device.as_ref().is_some_and(|d| d.active(now)) {
+            return Some("a device block is running".into());
+        }
         let locked: Vec<String> = self
             .state
             .items
@@ -1439,6 +1613,8 @@ impl Daemon {
         }
 
         self.sync_hosts(&eval);
+
+        self.enforce_device(now);
 
         // Apps.
         self.protect(now);

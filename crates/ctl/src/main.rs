@@ -207,6 +207,10 @@ enum Cmd {
     /// Nuclear mode: no admin rights (sudo, su, password prompts) for a while.
     #[command(subcommand)]
     Nuclear(NuclearCmd),
+    /// Device block: keep the screen locked, keep you logged out, or keep
+    /// the computer off for a while.
+    #[command(subcommand)]
+    Device(DeviceCmd),
     /// The AI image blur filter.
     ImageFilter {
         #[arg(long, conflicts_with = "off")]
@@ -253,6 +257,25 @@ enum NuclearCmd {
     },
     Status,
     /// End early with the friend password.
+    Release,
+}
+
+#[derive(Debug, Subcommand)]
+enum DeviceCmd {
+    /// Start, e.g. `device start lock 30m`. The first time is a 5-minute
+    /// trial; at most 24 h. Can be extended but not shortened.
+    Start {
+        /// lock | logout | shutdown
+        #[arg(value_parser = ["lock", "logout", "shutdown"])]
+        action: String,
+        duration: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    Status,
+    /// End early with the friend password (works from a text console:
+    /// Ctrl+Alt+F3).
     Release,
 }
 
@@ -1456,6 +1479,75 @@ fn run() -> Result<()> {
                 let password = prompt_secret("Friend password: ")?;
                 c.call(&Request::NuclearRelease { password })?;
                 println!("Nuclear mode ended; admin rights are back.");
+            }
+        },
+        Cmd::Device(cmd) => match cmd {
+            DeviceCmd::Start {
+                action,
+                duration,
+                yes,
+            } => {
+                let action = match action.as_str() {
+                    "lock" => stillwater_proto::DeviceAction::LockScreen,
+                    "logout" => stillwater_proto::DeviceAction::LogOut,
+                    _ => stillwater_proto::DeviceAction::Shutdown,
+                };
+                let minutes =
+                    u32::try_from(parse_duration(&duration)?.as_mins()).unwrap_or(u32::MAX);
+                if !yes {
+                    let what = match action {
+                        stillwater_proto::DeviceAction::LockScreen => "keep the screen locked",
+                        stillwater_proto::DeviceAction::LogOut => {
+                            "keep you logged out (save your work first)"
+                        }
+                        stillwater_proto::DeviceAction::Shutdown => {
+                            "shut the computer down in a minute and keep it off"
+                        }
+                    };
+                    eprint!(
+                        "This will {what} for {duration} (the first time: 5 minutes). Only the friend password ends it early. Type yes to go on: "
+                    );
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    if line.trim() != "yes" {
+                        bail!("cancelled");
+                    }
+                }
+                let Reply::Device { until, trial } =
+                    c.call(&Request::Device { action, minutes })?
+                else {
+                    bail!("unexpected reply")
+                };
+                println!(
+                    "Device block until {}{}",
+                    fmt_time(until),
+                    if trial {
+                        " (first time: a 5-minute trial)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            DeviceCmd::Status => {
+                let Reply::Status(s) = c.call(&Request::Status)? else {
+                    bail!("unexpected reply")
+                };
+                match s.device {
+                    Some(d) => println!("{:?} until {}", d.action, fmt_time(d.until)),
+                    None => println!(
+                        "No device block{}",
+                        if s.device_trial_done {
+                            ""
+                        } else {
+                            " (the first start is a 5-minute trial)"
+                        }
+                    ),
+                }
+            }
+            DeviceCmd::Release => {
+                let password = prompt_secret("Friend password: ")?;
+                c.call(&Request::DeviceRelease { password })?;
+                println!("Device block ended.");
             }
         },
         Cmd::ImageFilter {

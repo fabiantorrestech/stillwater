@@ -26,6 +26,12 @@ pub struct Runtime {
     /// The sign-in (X cookie file and its time) autostarts last ran for.
     #[serde(default)]
     pub signin_key: Option<String>,
+    /// A device block (kept across restarts: a shutdown block must hold
+    /// after the next boot).
+    #[serde(default)]
+    pub device: Option<crate::device::DeviceBlock>,
+    #[serde(default)]
+    pub device_trial_done: bool,
 }
 
 #[derive(Debug, Clone)]

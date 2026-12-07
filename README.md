@@ -18,6 +18,7 @@ The enforcement runs as a root service. While a block is locked, the account you
 - **YouTube:** block channels (`yt:@name`), or allow only some (`yt+:@name`: any other channel's videos are blocked). Packs hide recommendations, Shorts, comments and live chat, or the sidebars.
 - **Reddit:** packs hide the home feed, or NSFW posts and 18+ subreddits.
 - **Image blur per block:** set the AI image filter to work "only while a block with Blur images is in force", and tick Blur images on, say, your adult block (`--blur`).
+- **Device blocks** (Focus page, or `stillwaterctl device start lock|logout|shutdown 30m`): keep the screen locked, keep you logged out, or keep the computer off for a while, at most 24 hours. The first one is a 5-minute trial; it can be extended but not shortened; only the friend password ends it early (`stillwaterctl device release` works from a text console, Ctrl+Alt+F3, which is never touched). A shutdown block waits a minute (two after a boot) with a notice.
 - **Protection levels** (Settings → Protection): None, Basic, Standard, Maximum set a group of protections at once. Extra options:
   - *Tamper tools:* while any lock is closed, Date & Time and Users settings, Timeshift and System Monitor are closed (`block_tamper_tools`).
   - *Other apps that can browse the web:* apps with their own web engine (Qt WebEngine, CEF, WebKitGTK, Gecko) that aren't a supported browser can be left alone, warned about or closed, with a list of exceptions (`web_apps`, `web_app_exceptions`).

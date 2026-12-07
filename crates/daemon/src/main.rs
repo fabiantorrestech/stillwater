@@ -2,6 +2,7 @@
 
 mod browsers;
 mod daemon;
+mod device;
 mod guard;
 mod lists;
 mod nuclear;
