@@ -666,52 +666,33 @@ class AppPicker(Gtk.Dialog):
         return out
 
 
-class TimePicker(Gtk.Box):
-    """A time of day: hour, minute and (in 12-hour style) AM/PM."""
+class TimePicker(Gtk.ComboBoxText):
+    """A time of day in the clock style from Settings: pick one from the
+    list (every half hour) or type any time ("11:59 PM", "21:30", "9pm")."""
 
     def __init__(self, minutes: int) -> None:
-        super().__init__(spacing=2)
-        self.h24 = model.CLOCK_24H
-        self.hour = Gtk.SpinButton.new_with_range(0 if self.h24 else 1, 23 if self.h24 else 12, 1)
-        self.hour.set_wrap(True)
-        self.hour.set_width_chars(2)
-        self.minute = Gtk.SpinButton.new_with_range(0, 59, 5)
-        self.minute.set_wrap(True)
-        self.minute.set_width_chars(2)
-        self.minute.connect("output", self._two_digits)
-        if self.h24:
-            self.hour.connect("output", self._two_digits)
-        self.add(self.hour)
-        self.add(Gtk.Label(label=":"))
-        self.add(self.minute)
-        self.ampm = Gtk.ComboBoxText()
-        self.ampm.append("am", "AM")
-        self.ampm.append("pm", "PM")
-        if not self.h24:
-            self.add(self.ampm)
+        super().__init__(has_entry=True)
+        for m in range(0, 1440, 30):
+            self.append_text(model.fmt_hm(m))
+        entry = self.get_child()
+        entry.set_width_chars(8)
+        entry.connect("changed", lambda _e: self._check())
         self.set_minutes(minutes)
 
-    @staticmethod
-    def _two_digits(spin: Gtk.SpinButton) -> bool:
-        spin.set_text(f"{int(spin.get_value()):02d}")
-        return True
+    def _check(self) -> None:
+        ok = model.parse_time_text(self.get_child().get_text()) is not None
+        ctx = self.get_child().get_style_context()
+        (ctx.remove_class if ok else ctx.add_class)("error")
 
     def set_minutes(self, minutes: int) -> None:
-        h, m = divmod(int(minutes) % 1440, 60)
-        self.minute.set_value(m)
-        if self.h24:
-            self.hour.set_value(h)
-        else:
-            self.hour.set_value(h % 12 or 12)
-            self.ampm.set_active_id("am" if h < 12 else "pm")
+        self.get_child().set_text(model.fmt_hm(minutes))
 
     def get_minutes(self) -> int:
-        for s in (self.hour, self.minute):
-            s.update()
-        h, m = int(self.hour.get_value()), int(self.minute.get_value())
-        if not self.h24:
-            h = h % 12 + (12 if self.ampm.get_active_id() == "pm" else 0)
-        return h * 60 + m
+        text = self.get_child().get_text()
+        m = model.parse_time_text(text)
+        if m is None:
+            raise ValueError(f"“{text}” isn't a time; write it like {model.fmt_hm(21 * 60 + 30)}")
+        return m
 
 
 class WeekEditor(Gtk.Grid):
