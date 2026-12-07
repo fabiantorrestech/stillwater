@@ -57,10 +57,11 @@ class StatsPage(Gtk.Box):
             b = Gtk.RadioButton.new_with_label_from_widget(first, text)
             b.set_mode(False)
             first = first or b
-            b.connect("toggled", lambda w, n=n: w.get_active() and self.load(n))
             bar.add(b)
             self.range_btns[n] = b
         self.range_btns[7].set_active(True)
+        for n, b in self.range_btns.items():
+            b.connect("toggled", lambda w, n=n: w.get_active() and self.load(n))
         head = Gtk.Box(spacing=8)
         head.add(bar)
         self.total = Gtk.Label(xalign=0)
