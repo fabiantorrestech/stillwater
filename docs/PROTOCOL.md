@@ -54,7 +54,9 @@ Only root and the owner uid may connect (`SO_PEERCRED`).
  "ends_at":"2026-12-07T11:30:00Z",
  "lock":{"kinds":[{"type":"code","length":32}],"kind":{"type":"code","length":32}},
  "reminders":["Go for a walk"],
- "places":{"mode":"only","networks":["net-ba45f97d26849cfe"]}}
+ "places":{"mode":"only","networks":["net-ba45f97d26849cfe"]},
+ "reentry":{"wait_secs":1800,"add_secs":900,"reset":"day"},
+ "reenable":{"days":[0,1,2,3,4,5,6],"times":[0]}}
 ```
 
 Allowances:
@@ -77,6 +79,46 @@ Allowance at some times only ("Allow 20 minutes a day, only 13:00–17:00"):
 - Needs an `allowance` other than `none` and at least one range (in the weekdays or a date); otherwise `bad_request`. At most 48 ranges a day and 366 dates. Dates older than yesterday are dropped like a schedule's.
 - On a locked rule only fewer covered times are allowed (the new times within the old, judged like a schedule but the other way round, date-aware from now on): adding `allowance_during` where there was none, taking times or dates away, or listing a date as `[]` (no allowance that day) tighten; removing it (= all times), adding times, or giving a date more time loosen (`locked`). This comes on top of the allowance's own rule: both must not loosen. When either side's allowance is `none`, only the allowance change counts.
 
+Re-entry wait ("Prevent re-entry for 30 min from the last entry window; until the day is finished, each re-entry adds 15 min to the wait"):
+
+```json
+"allowance":{"type":"unlimited"},
+"reentry":{"wait_secs":1800,"add_secs":900,"reset":"day"}
+```
+
+- `reentry` (optional, left out when off): `wait_secs` 1 s to 7 days (604800); `add_secs` 0 (none) to 24 h (86400), default 0; `reset` `"day"` (default) or `"slots"`. Needs an `allowance` other than `none` (else `bad_request`, like `allowance_during`).
+- **An entry** is, with a `prompt`: one prompt session (from start to its end, early or on time). Without a prompt and a `rotate` allowance: one allowed phase, ending when its allowed minutes are used up. Otherwise: a stretch of counted use (time actually on a matching page or app, as for allowances; with `unlimited` and no prompt, use is counted only for this). A stretch starts with the first counted use and ends after 60 s without any (`STRETCH_IDLE_SECS`); its end is the last use. So without a prompt a wait shorter than a minute changes nothing: coming back within the minute continues the same stretch.
+- **The wait.** After an entry ends at `E`, the rule blocks until `E + wait_secs + n × add_secs`, `n` = the entries that ended before it in the same reset period (first wait `wait_secs`, second `wait_secs + add_secs`, …). The block is a full one (hosts file, network rules, apps closed), status `blocking {until}`. A wait running past the end of its period keeps its end; only the count starts again. Waits are judged with the rule's current settings, so making them stricter applies at once.
+- **Reset period.** `day`: the local calendar day. `slots`: the in-force stretch of the rule's schedule the entry ended in (a contiguous run of covered time, or a Pomodoro work phase), also cut at local midnight so a slot count is never more than the day's; an `always` schedule counts per day; an entry that ended while the rule was out of force counts 0.
+- **With a prompt**, the wait between visits is the longer of the prompt's `cooldown_secs` and the re-entry wait; `blocking.until` is the later end. An open session is never cut short. If the allowance is also used up, `until` is the later of the wait's end and the allowance's renewal.
+- With `allowance_during`, outside those times the rule blocks anyway; inside them the wait applies as above. Out of the rule's schedule (or paused, elsewhere, switched off) nothing blocks.
+- **Persistence.** Entries are kept in `runtime.json` (`usage.reentry`, by item id: `ends` (recent entry ends, two days), `open` (a stretch's first and last use), `session_seen`); a stretch's last use is saved with each usage report (every 5 s while in use), so a restart can't shorten a wait. Entries count from when the wait was added (a prompt session that already ended counts too).
+- **Locked rules.** Adding a wait, a longer `wait_secs`, a bigger `add_secs`, or `slots` → `day` tighten; removing it, shorter, smaller, `day` → `slots` loosen (`locked`); a mix loosens. Only judged when both sides have an allowance (dropping the allowance to `none` tightens, wait or not).
+
+Item views (`get_item`, `status`) carry, for rules with a wait:
+
+```json
+"reentry":{"entries_today":2,"next_wait_secs":3600,"blocked_until":"2027-01-15T10:31:00Z","entry_open":false}
+```
+
+- `entries_today`: entries ended in the current reset period (the day, or the current slot; 0 while out of force with `slots`).
+- `next_wait_secs`: the wait after the next entry ends (`wait_secs + entries_today × add_secs`).
+- `blocked_until`: present while the wait holds the rule back (the same time as `blocking.until`, unless a prompt cooldown or a used-up allowance ends later).
+- `entry_open`: a prompt session or a stretch of use is under way.
+
+Turning a switched-off rule back on at set times (the UI's default: every day at midnight):
+
+```json
+"reenable":{"days":[0,1,2,3,4,5,6],"times":[0]}
+```
+
+- `reenable` (optional, left out when off): `days` 0 = Monday … 6 = Sunday (1 to 7 of them), `times` minutes after local midnight (1 to 48 of them, 0–1439). The daemon stores both sorted, without repeats.
+- When the rule is switched off (`enabled` false), it is turned on again (`enabled` true; logged, and a notification "“name” was turned back on.") at the first listed day and time after the moment it was switched off. Times are on the local wall clock: a time skipped by a clock change counts as the moment right after the gap, a repeated one as its first occurrence. A time missed while the computer was off or asleep counts: the rule is turned on at the first tick after it. When it was switched off is kept in `runtime.json` (`switched_off`); a rule found off without a record (just created off, `reenable` added later, or the file lost) counts from then.
+- A pause is not switching off; finished rules (past `ends_at`) are not turned on.
+- Not with `autostart` (`bad_request`: such a rule is off between its runs by design).
+- Locked rules: adding it, or more days and times (a superset of both), tighten; removing it, fewer, or any other change loosen. Switching a locked rule off is guarded by its lock as before.
+- Export and import keep `reentry` and `reenable` like any other field.
+
 Weekly schedules:
 
 ```json
@@ -96,6 +138,7 @@ Weekly schedules:
 
 - `unlimited`: in force with an unlimited allowance and no prompt; nothing is blocked or counted.
 - With an unlimited allowance and a prompt, the status is `gated` with `remaining_secs: null` until a visit starts, then `allowed` with `remaining_secs` = seconds left in the visit.
+- During a prompt's cooldown or a re-entry wait: `blocking {until}` with the later of their ends (see "Re-entry wait").
 
 ### Locks
 
@@ -281,6 +324,8 @@ The `Origin` must be `chrome-extension://…` or `moz-extension://…`.
 |---|---|
 | Extension → watcher | `hello`, `check {req,url,title,channel}`, `active {url,title,audible,focused,incognito_allowed}`, `image {req,data}`, `pong` |
 | Watcher → extension | `verdict {req,block,page}`, `rules {rev,rules,fail_closed}`, `recheck`, `features {safe_search,block_file_urls,packs,image_filter}`, `image_verdict {req,verdict}`, `ping {nonce}` |
+
+The block page (`page` in `verdict`): `{item, name, reminders, until, overlay, prompt?, break_minutes?, reason?}`. `until` (RFC 3339 or null) is when the block ends, if known. `reason` is `"reentry"` while a re-entry wait holds the rule back (then `until` is when you may come back) and absent otherwise; older extensions ignore it. The daemon's snapshot to the watcher carries `reentry` (item id → until) for this.
 
 ## Vision socket: `/run/stillwater-vision/vision.sock`
 

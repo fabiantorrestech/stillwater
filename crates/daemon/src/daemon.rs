@@ -753,6 +753,7 @@ impl Daemon {
                 _ => None,
             },
             places: self.item_places_view(item, now),
+            reentry: usage.reentry_info(item, &self.zoned(now)),
         }
     }
 
@@ -1268,6 +1269,9 @@ impl Daemon {
 
     fn create_item(&mut self, mut item: BlockItem, now: Timestamp) -> Res {
         item.prune_dates_before(self.dates_kept_from(now));
+        if let Some(r) = &mut item.reenable {
+            r.normalize();
+        }
         item.validate().map_err(|e| bad(e.to_string()))?;
         self.check_places(&mut item)?;
         if item.ends_at.is_some_and(|e| e <= now) {
@@ -1304,6 +1308,9 @@ impl Daemon {
 
     fn update_item(&mut self, mut new: BlockItem, now: Timestamp) -> Res {
         new.prune_dates_before(self.dates_kept_from(now));
+        if let Some(r) = &mut new.reenable {
+            r.normalize();
+        }
         new.validate().map_err(|e| bad(e.to_string()))?;
         self.check_places(&mut new)?;
         self.check_presets(&new)?;
@@ -1325,10 +1332,17 @@ impl Daemon {
             return Err(locked(&format!("rule {} ({})", old.id, old.name)));
         }
         info!(id = %old.id, ?change, "item updated");
+        // Turning back on counts from the moment it was switched off.
+        if new.enabled {
+            self.runtime.switched_off.remove(&new.id);
+        } else if old.enabled {
+            self.runtime.switched_off.insert(new.id, now);
+        }
         if let Some(slot) = self.state.item_mut(new.id) {
             *slot = new;
         }
         self.persist()?;
+        self.save_runtime(now);
         Ok(Reply::Done)
     }
 
@@ -1340,6 +1354,7 @@ impl Daemon {
         }
         self.state.items.retain(|i| i.id != id);
         self.runtime.usage.retain(|i| i != id);
+        self.runtime.switched_off.remove(&id);
         self.pending_codes.remove(&LockTarget::Item(id));
         info!(%id, "item deleted");
         self.persist()?;
@@ -1593,6 +1608,74 @@ impl Daemon {
             self.backends
                 .notifier
                 .notify("Block started", &notes.join("\n"), false);
+        }
+    }
+
+    /// Turn switched-off items back on when one of their set times has
+    /// come since they were switched off (also a time missed while the
+    /// computer was off or asleep).
+    fn reenable(&mut self, now: Timestamp) {
+        let off: BTreeSet<ItemId> = self
+            .state
+            .items
+            .iter()
+            .filter(|i| !i.enabled && i.reenable.is_some())
+            .map(|i| i.id)
+            .collect();
+        let before = self.runtime.switched_off.len();
+        self.runtime.switched_off.retain(|id, _| off.contains(id));
+        let mut changed = self.runtime.switched_off.len() != before;
+        let mut fire = Vec::new();
+        for item in &self.state.items {
+            let Some(r) = item.reenable.as_ref().filter(|_| !item.enabled) else {
+                continue;
+            };
+            let since = *self.runtime.switched_off.entry(item.id).or_insert_with(|| {
+                changed = true;
+                now
+            });
+            if item.is_finished(now) {
+                continue;
+            }
+            if r.next_after(since, &self.tz).is_some_and(|at| at <= now) {
+                fire.push(item.id);
+            }
+        }
+        let mut names = Vec::new();
+        for id in fire {
+            if let Some(item) = self.state.item_mut(id) {
+                item.enabled = true;
+                info!(%id, name = %item.name, "switched-off rule turned back on");
+                names.push(item.name.clone());
+            }
+            self.runtime.switched_off.remove(&id);
+            changed = true;
+        }
+        if !names.is_empty() {
+            if let Err(e) = self.persist() {
+                warn!(error = ?e, "could not save a rule turned back on");
+            }
+            for name in names {
+                self.backends.notifier.notify(
+                    "Rule turned back on",
+                    &format!("“{name}” was turned back on."),
+                    false,
+                );
+            }
+        }
+        if changed {
+            self.save_runtime(now);
+        }
+    }
+
+    /// Re-entry waits: record entries that ended by themselves.
+    fn settle_reentry(&mut self, now: Timestamp) {
+        let mut changed = false;
+        for item in &self.state.items {
+            changed |= self.runtime.usage.settle_reentry(item, now);
+        }
+        if changed {
+            self.save_runtime(now);
         }
     }
 
@@ -2226,8 +2309,10 @@ impl Daemon {
         let now = self.now();
         self.note_boot();
         self.autostart(now);
+        self.reenable(now);
         self.extend_waiting_cycles(now);
         self.observe_network(now);
+        self.settle_reentry(now);
         let eval = self.evaluation(now);
 
         // Website lists: start due downloads every 10 minutes (or at once
@@ -2251,7 +2336,7 @@ impl Daemon {
         self.count_in_force(&eval, now);
 
         // Watcher: policy snapshot and display.
-        self.push_watch(&eval);
+        self.push_watch(&eval, now);
 
         self.announce(&eval, now);
 
@@ -2977,7 +3062,25 @@ impl Daemon {
         }
     }
 
-    fn push_watch(&mut self, eval: &Evaluation) {
+    /// Items blocking because of a re-entry wait right now, and until when.
+    fn reentry_holds(&self, eval: &Evaluation, now: Timestamp) -> BTreeMap<ItemId, Timestamp> {
+        let z = self.zoned(now);
+        self.state
+            .items
+            .iter()
+            .filter(|i| {
+                eval.status
+                    .get(&i.id)
+                    .is_some_and(stillwater_core::ItemStatus::is_blocking)
+            })
+            .filter_map(|i| {
+                let u = self.runtime.usage.reentry_until(i, &z)?;
+                (u > now).then_some((i.id, u))
+            })
+            .collect()
+    }
+
+    fn push_watch(&mut self, eval: &Evaluation, now: Timestamp) {
         let Some(tx) = self.watch.tx.clone() else {
             return;
         };
@@ -3013,6 +3116,7 @@ impl Daemon {
             state: self.state.clone(),
             status: eval.status.clone(),
             presets_rev: self.presets_rev,
+            reentry: self.reentry_holds(eval, now),
         }));
         msgs.push(match &self.watch.display {
             Some(d) => ToWatch::Display {
@@ -3052,11 +3156,16 @@ impl Daemon {
             FromWatch::Usage { items } => {
                 let now = self.now();
                 let z = self.zoned(now);
+                let mut entries = false;
                 for (id, secs) in items {
                     if let Some(i) = self.state.item(id) {
-                        let allowance = i.allowance.clone();
-                        self.runtime.usage.record(id, &allowance, secs.min(60), &z);
+                        entries |= self.runtime.usage.record_item(i, secs.min(60), &z);
                     }
+                }
+                // A re-entry wait must not get shorter by a restart: keep
+                // the last use on disk.
+                if entries {
+                    self.save_runtime(now);
                 }
                 None
             }
@@ -4903,6 +5012,197 @@ mod tests {
             list: vec![report(false)],
         });
         assert_eq!(notes.0.lock().map_or(0, |v| v.len()), 2);
+    }
+
+    /// The daemon stops and starts again on the same state directory.
+    fn restart(r: &mut Rig) {
+        let backends = Backends {
+            hosts: Box::new(r.hosts.clone()),
+            procs: Box::new(r.procs.clone()),
+            clock: Box::new(r.clock.clone()),
+            notifier: Box::new(stillwater_sys::notify::LogNotifier::default()),
+            sysconf: None,
+            net: Box::new(stillwater_sys::netid::FakeNetwork::default()),
+        };
+        r.d.save_runtime(r.now());
+        let store = r.d.store.clone();
+        r.d = Daemon::new(store, PresetLibrary::new(), 1000, backends)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        r.d.tz = TimeZone::UTC;
+    }
+
+    #[test]
+    fn reentry_wait_holds_across_a_restart() {
+        use stillwater_core::allowance::{Allowance, Period};
+        use stillwater_core::item::{Reentry, ReentryReset};
+        let mut r = Rig::new();
+        let mut i = item("yt", &["youtube.com"]);
+        i.allowance = Allowance::Daily {
+            minutes: 60,
+            period: Period::Day,
+        };
+        i.reentry = Some(Reentry {
+            wait_secs: 600,
+            add_secs: 300,
+            reset: ReentryReset::Day,
+        });
+        let id = r.create(i);
+        r.d.tick();
+        let used = |r: &mut Rig, secs: u64| {
+            r.d.handle_watch(FromWatch::Usage {
+                items: vec![(id, secs)],
+            });
+        };
+        // 30 seconds of use, then the daemon restarts before the stretch
+        // is over (the last use was saved at once).
+        used(&mut r, 5);
+        r.advance(5);
+        used(&mut r, 5);
+        let last = r.now();
+        // Nothing saved this but the use itself.
+        let runtime = Store {
+            dir: r.d.store.dir.clone(),
+        }
+        .load_runtime();
+        assert_eq!(
+            runtime
+                .usage
+                .reentry
+                .get(&id)
+                .and_then(|s| s.open)
+                .map(|o| o.1),
+            Some(last)
+        );
+        restart(&mut r);
+        r.advance(30);
+        assert!(matches!(r.get(id).status, ItemStatus::Allowed { .. }));
+        r.advance(30);
+        let until = last
+            .checked_add(SignedDuration::from_secs(600))
+            .unwrap_or(last);
+        let v = r.get(id);
+        assert_eq!(v.status, ItemStatus::Blocking { until: Some(until) });
+        assert!(r.hosts().contains("youtube.com"));
+        let info = v.reentry.unwrap_or_else(|| unreachable!());
+        assert_eq!(info.entries_today, 1);
+        assert_eq!(info.next_wait_secs, 900);
+        assert_eq!(info.blocked_until, Some(until));
+        // The block page says why and until when.
+        let snap = r.d.reentry_holds(&r.d.evaluation(r.now()), r.now());
+        assert_eq!(snap.get(&id), Some(&until));
+        // Another restart while waiting: still waiting, same end.
+        restart(&mut r);
+        r.advance(60);
+        assert_eq!(
+            r.get(id).status,
+            ItemStatus::Blocking { until: Some(until) }
+        );
+        // Wait over: allowed; the view JSON carries the figures.
+        r.advance(600);
+        let v = r.get(id);
+        assert!(matches!(v.status, ItemStatus::Allowed { .. }));
+        let j = serde_json::to_value(&v).unwrap_or_default();
+        assert_eq!(
+            j["reentry"],
+            serde_json::json!({"entries_today":1,"next_wait_secs":900,"entry_open":false})
+        );
+        // Removing the wait is a loosening: refused while locked.
+        let mut locked_item = r.get(id).item;
+        locked_item.lock =
+            Some(Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}")));
+        r.ok(R::UpdateItem {
+            item: locked_item.clone(),
+        });
+        let mut looser = r.get(id).item;
+        looser.reentry = None;
+        assert_eq!(r.err(R::UpdateItem { item: looser }), ErrorCode::Locked);
+        let mut tighter = r.get(id).item;
+        tighter.reentry = tighter.reentry.map(|x| Reentry {
+            wait_secs: 1200,
+            ..x
+        });
+        r.ok(R::UpdateItem { item: tighter });
+        // Without an allowance it is refused.
+        let mut flat = item("flat", &["x.com"]);
+        flat.reentry = Some(Reentry {
+            wait_secs: 60,
+            add_secs: 0,
+            reset: ReentryReset::Day,
+        });
+        assert_eq!(r.err(R::CreateItem { item: flat }), ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn switched_off_rule_turns_back_on_at_midnight() {
+        use stillwater_core::item::{Autostart, Reenable};
+        let mut r = Rig::new();
+        let notes = Notes::default();
+        r.d.backends.notifier = Box::new(notes.clone());
+        let mut i = item("news", &["news.example"]);
+        i.reenable = Some(Reenable {
+            days: vec![6, 5, 4, 3, 2, 1, 0, 0],
+            times: vec![0],
+        });
+        let id = r.create(i);
+        // Stored sorted, without repeats.
+        assert_eq!(
+            r.get(id).item.reenable.map(|x| x.days),
+            Some(vec![0, 1, 2, 3, 4, 5, 6])
+        );
+        r.d.tick();
+        assert!(r.hosts().contains("news.example"));
+        // Switched off at 08:00 on Friday 2027-01-15.
+        let mut off = r.get(id).item;
+        off.enabled = false;
+        r.ok(R::UpdateItem { item: off });
+        r.advance(1);
+        assert_eq!(r.get(id).status, ItemStatus::Disabled);
+        assert!(!r.hosts().contains("news.example"));
+        // Still off just before midnight; on right after it.
+        r.advance(16 * 3600 - 2);
+        assert!(!r.get(id).item.enabled);
+        r.advance(1);
+        assert!(r.get(id).item.enabled);
+        assert!(r.hosts().contains("news.example"));
+        assert!(
+            notes
+                .0
+                .lock()
+                .is_ok_and(|v| v.iter().any(|(_, t)| t == "Rule turned back on"))
+        );
+        // Switched off again; the computer sleeps through the next
+        // midnight (and a restart): on at the first tick after waking.
+        let mut off = r.get(id).item;
+        off.enabled = false;
+        r.ok(R::UpdateItem { item: off });
+        r.advance(1);
+        restart(&mut r);
+        r.advance(3 * 86_400);
+        assert!(r.get(id).item.enabled);
+        // Switched off and on again by hand: nothing pending.
+        let mut off = r.get(id).item;
+        off.enabled = false;
+        r.ok(R::UpdateItem { item: off.clone() });
+        off.enabled = true;
+        r.ok(R::UpdateItem { item: off });
+        assert!(r.d.runtime.switched_off.is_empty());
+        // A pause is not switching off.
+        r.ok(R::Pause { id, minutes: 600 });
+        r.advance(86_400 / 2);
+        assert!(r.d.runtime.switched_off.is_empty());
+        // Not with autostart.
+        let mut auto = item("auto", &["x.com"]);
+        auto.autostart = vec![Autostart::SignIn { minutes: 30 }];
+        auto.reenable = Some(Reenable {
+            days: vec![0],
+            times: vec![0],
+        });
+        assert_eq!(r.err(R::CreateItem { item: auto }), ErrorCode::BadRequest);
+        // Export keeps it.
+        let Reply::Backup { backup } = r.ok(R::Export { password: None }) else {
+            unreachable!()
+        };
+        assert!(backup.items.iter().any(|i| i.reenable.is_some()));
     }
 
     #[test]

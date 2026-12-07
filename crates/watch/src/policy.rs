@@ -20,6 +20,8 @@ pub struct Policy {
     /// Version of the extension Stillwater installed; older copies in a
     /// browser ask the browser to update.
     pub extension_version: Option<String>,
+    /// Items held back by a re-entry wait, and until when.
+    pub reentry: std::collections::BTreeMap<ItemId, jiff::Timestamp>,
 }
 
 /// Rule priorities: a blocker's redirect beats a focus item's allow, which
@@ -35,6 +37,7 @@ impl Policy {
         self.rev = s.rev;
         self.state = s.state;
         self.eval = Evaluation { status: s.status };
+        self.reentry = s.reentry;
         self.have_snapshot = true;
     }
 
@@ -87,6 +90,10 @@ impl Policy {
             overlay: item.web_action == stillwater_core::item::WebAction::Overlay,
             prompt,
             break_minutes: item.breaks.map(|b| b.minutes),
+            reason: matches!(status, Some(stillwater_core::ItemStatus::Blocking { .. }))
+                .then(|| self.reentry.get(&id))
+                .flatten()
+                .map(|_| "reentry".to_owned()),
         })
     }
 
@@ -225,6 +232,7 @@ mod tests {
             state: s.clone(),
             status: status.clone(),
             presets_rev: 0,
+            reentry: std::collections::BTreeMap::new(),
         });
         assert!(!p.image_filter_on());
         status.insert(
@@ -236,9 +244,53 @@ mod tests {
             state: s,
             status,
             presets_rev: 0,
+            reentry: std::collections::BTreeMap::new(),
         });
         assert!(p.image_filter_on());
         assert_eq!(p.features()["image_filter"], true);
+    }
+
+    #[test]
+    fn block_page_says_when_a_reentry_wait_ends() {
+        let s = State {
+            items: vec![BlockItem::new(ItemId(1), "yt")],
+            ..State::default()
+        };
+        let until = jiff::Timestamp::from_second(1_800_000_600).unwrap_or_default();
+        let mut status = std::collections::BTreeMap::new();
+        status.insert(
+            ItemId(1),
+            stillwater_core::ItemStatus::Blocking { until: Some(until) },
+        );
+        let mut p = Policy::default();
+        p.apply(Snapshot {
+            rev: 1,
+            state: s.clone(),
+            status: status.clone(),
+            presets_rev: 0,
+            reentry: [(ItemId(1), until)].into(),
+        });
+        let page = p.block_page(ItemId(1)).unwrap_or_else(|| unreachable!());
+        assert_eq!(page.reason.as_deref(), Some("reentry"));
+        assert_eq!(page.until, Some(until.to_string()));
+        let j = serde_json::to_value(&page).unwrap_or_default();
+        assert_eq!(j["reason"], "reentry");
+        // Any other block: no reason (and none in the JSON).
+        p.apply(Snapshot {
+            rev: 2,
+            state: s,
+            status,
+            presets_rev: 0,
+            reentry: std::collections::BTreeMap::new(),
+        });
+        let page = p.block_page(ItemId(1)).unwrap_or_else(|| unreachable!());
+        assert!(page.reason.is_none());
+        assert!(
+            serde_json::to_value(&page)
+                .unwrap_or_default()
+                .get("reason")
+                .is_none()
+        );
     }
 
     #[test]
@@ -272,6 +324,7 @@ mod tests {
             state: s,
             status,
             presets_rev: 0,
+            reentry: std::collections::BTreeMap::new(),
         });
         let rules = p.dnr_rules();
         assert_eq!(rules.len(), 3);

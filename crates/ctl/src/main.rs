@@ -142,6 +142,31 @@ enum Cmd {
         /// seen. Without it, being on no known network ends it.
         #[arg(long, requires = "only_on")]
         hold_offline: bool,
+        /// Re-entry wait (needs an allowance): WAIT[+ADD][/day|/slots],
+        /// e.g. `30m+15m/day` = after each visit, no way back in for
+        /// 30 minutes, and each further visit that day adds 15 minutes.
+        /// `/slots` counts per time slot of the schedule instead.
+        #[arg(long)]
+        reentry: Option<String>,
+        /// Turn the rule back on at set times after you switch it off:
+        /// DAYS@HH:MM[,HH:MM…], e.g. `daily@00:00`, `mon,wed@00:00,13:00`.
+        #[arg(long, conflicts_with = "autostart")]
+        reenable: Option<String>,
+    },
+    /// Set or remove a rule's re-entry wait: `reentry 3 30m+15m/day`,
+    /// `reentry 3 off`. On a locked rule only a stricter wait works.
+    Reentry {
+        id: u64,
+        /// WAIT[+ADD][/day|/slots] or off
+        spec: String,
+    },
+    /// Turn a rule back on at set times after you switch it off:
+    /// `reenable 3 daily@00:00`, `reenable 3 mon,wed@00:00,13:00`,
+    /// `reenable 3 off`. On a locked rule only more times work.
+    Reenable {
+        id: u64,
+        /// DAYS@HH:MM[,HH:MM…] or off
+        spec: String,
     },
     /// Saved networks, for rules that depend on where you are.
     #[command(subcommand)]
@@ -790,6 +815,126 @@ fn parse_autostart(s: &str) -> Result<stillwater_core::item::Autostart> {
     })
 }
 
+/// `WAIT[+ADD][/day|/slots]` (e.g. `30m+15m/day`), or `off`.
+fn parse_reentry(s: &str) -> Result<Option<stillwater_core::item::Reentry>> {
+    use stillwater_core::item::{Reentry, ReentryReset};
+    let s = s.trim();
+    if s == "off" || s == "none" {
+        return Ok(None);
+    }
+    let (times, reset) = match s.rsplit_once('/') {
+        Some((t, "day")) => (t, ReentryReset::Day),
+        Some((t, "slots" | "slot")) => (t, ReentryReset::Slots),
+        Some((_, other)) => bail!("--reentry: /{other}? use /day or /slots"),
+        None => (s, ReentryReset::Day),
+    };
+    let (wait, add) = times.split_once('+').unwrap_or((times, "0s"));
+    let secs = |d: &str| -> Result<u32> {
+        u32::try_from(parse_duration(d.trim())?.as_secs()).map_err(|_| anyhow!("{d}: too long"))
+    };
+    Ok(Some(Reentry {
+        wait_secs: secs(wait)?,
+        add_secs: secs(add)?,
+        reset,
+    }))
+}
+
+/// `DAYS@HH:MM[,HH:MM…]` (e.g. `daily@00:00`, `mon,wed@00:00,13:00`), or
+/// `off`.
+fn parse_reenable(s: &str) -> Result<Option<stillwater_core::item::Reenable>> {
+    let s = s.trim();
+    if s == "off" || s == "none" {
+        return Ok(None);
+    }
+    let (days, times) = s
+        .split_once('@')
+        .ok_or_else(|| anyhow!("--reenable wants DAYS@HH:MM, e.g. daily@00:00"))?;
+    let mut out = Vec::new();
+    for t in times.split(',') {
+        let (h, m) = t
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| anyhow!("{t}: times are HH:MM"))?;
+        let (h, m): (u16, u16) = (h.parse()?, m.parse()?);
+        if h > 23 || m > 59 {
+            bail!("{t}: times are 00:00 to 23:59");
+        }
+        out.push(h * 60 + m);
+    }
+    let mut r = stillwater_core::item::Reenable {
+        days: parse_days(days)?
+            .into_iter()
+            .filter_map(|d| u8::try_from(d).ok())
+            .collect(),
+        times: out,
+    };
+    r.normalize();
+    Ok(Some(r))
+}
+
+/// Re-entry wait and turning back on, with where the wait stands.
+fn print_return(v: &ItemView) {
+    use std::fmt::Write as _;
+    if let Some(r) = &v.item.reentry {
+        let mut line = reentry_text(r);
+        if let Some(info) = &v.reentry {
+            let _ = write!(
+                line,
+                "; {} so far, next wait {}",
+                info.entries_today,
+                fmt_secs(u32::try_from(info.next_wait_secs).unwrap_or(u32::MAX))
+            );
+            if let Some(t) = info.blocked_until {
+                let _ = write!(line, "; back in at {}", fmt_time(t));
+            }
+        }
+        println!("    {line}");
+    }
+    if let Some(r) = &v.item.reenable {
+        println!("    {}", reenable_text(r));
+    }
+}
+
+/// A re-entry wait in words.
+fn reentry_text(r: &stillwater_core::item::Reentry) -> String {
+    let per = match r.reset {
+        stillwater_core::item::ReentryReset::Day => "the day",
+        stillwater_core::item::ReentryReset::Slots => "the time slot",
+    };
+    if r.add_secs > 0 {
+        format!(
+            "no re-entry for {} after each visit, +{} for each one before it in {per}",
+            fmt_secs(r.wait_secs),
+            fmt_secs(r.add_secs)
+        )
+    } else {
+        format!("no re-entry for {} after each visit", fmt_secs(r.wait_secs))
+    }
+}
+
+/// Turning back on, in words.
+fn reenable_text(r: &stillwater_core::item::Reenable) -> String {
+    const NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let days = if r.days.len() == 7 {
+        "daily".to_owned()
+    } else {
+        r.days
+            .iter()
+            .filter_map(|d| NAMES.get(usize::from(*d)).copied())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let times: Vec<String> = r
+        .times
+        .iter()
+        .map(|t| format!("{:02}:{:02}", t / 60, t % 60))
+        .collect();
+    format!(
+        "turned back on when switched off: {days} at {}",
+        times.join(", ")
+    )
+}
+
 fn parse_days(s: &str) -> Result<Vec<usize>> {
     const NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
     let idx = |n: &str| {
@@ -1253,6 +1398,7 @@ fn print_view(v: &ItemView) {
             }
         );
     }
+    print_return(v);
     if let Some(s) = &v.session {
         println!(
             "    session open until {}{}",
@@ -1850,6 +1996,8 @@ fn run() -> Result<()> {
             only_on,
             except_on,
             hold_offline,
+            reentry,
+            reenable,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
             if overlay {
@@ -1915,6 +2063,15 @@ fn run() -> Result<()> {
             if item.allowance_during.is_some() && item.allowance == Allowance::None {
                 bail!("--allow-during needs an allowance (--daily or --rotate)");
             }
+            item.reentry = reentry.as_deref().map(parse_reentry).transpose()?.flatten();
+            if item.reentry.is_some() && item.allowance == Allowance::None {
+                bail!("--reentry needs an allowance (--daily or --rotate)");
+            }
+            item.reenable = reenable
+                .as_deref()
+                .map(parse_reenable)
+                .transpose()?
+                .flatten();
             if let Some(s) = schedule_with_dates(schedule.as_deref(), &off, &on)? {
                 item.schedule = s;
             }
@@ -2513,6 +2670,26 @@ fn run() -> Result<()> {
                 print_view(&c.item(id)?);
             }
         }
+        Cmd::Reentry { id, spec } => {
+            let r = parse_reentry(&spec)?;
+            update(&mut c, id, |i| {
+                i.reentry = r;
+                Ok(())
+            })?;
+            if !cli.json {
+                print_view(&c.item(id)?);
+            }
+        }
+        Cmd::Reenable { id, spec } => {
+            let r = parse_reenable(&spec)?;
+            update(&mut c, id, |i| {
+                i.reenable = r;
+                Ok(())
+            })?;
+            if !cli.json {
+                print_view(&c.item(id)?);
+            }
+        }
         Cmd::AllowDuring { id, times } => {
             let during = parse_allow_during(&times)?;
             update(&mut c, id, |i| {
@@ -2669,6 +2846,51 @@ mod tests {
             read_blocklist(t),
             vec!["ads.example.com", "reddit.com", "tiktok.com"]
         );
+    }
+
+    #[test]
+    fn reentry_and_reenable_specs() -> Result<()> {
+        use stillwater_core::item::{Reenable, Reentry, ReentryReset};
+        assert_eq!(
+            parse_reentry("30m+15m/day")?,
+            Some(Reentry {
+                wait_secs: 1800,
+                add_secs: 900,
+                reset: ReentryReset::Day
+            })
+        );
+        assert_eq!(
+            parse_reentry("2h/slots")?,
+            Some(Reentry {
+                wait_secs: 7200,
+                add_secs: 0,
+                reset: ReentryReset::Slots
+            })
+        );
+        assert_eq!(
+            parse_reentry("45s")?.map(|r| (r.wait_secs, r.reset)),
+            Some((45, ReentryReset::Day))
+        );
+        assert_eq!(parse_reentry("off")?, None);
+        assert!(parse_reentry("30m/week").is_err());
+        assert_eq!(
+            parse_reenable("daily@00:00")?,
+            Some(Reenable {
+                days: (0..7).collect(),
+                times: vec![0]
+            })
+        );
+        assert_eq!(
+            parse_reenable("wed,mon@13:00,00:00")?,
+            Some(Reenable {
+                days: vec![0, 2],
+                times: vec![0, 780]
+            })
+        );
+        assert!(parse_reenable("daily").is_err());
+        assert!(parse_reenable("daily@24:00").is_err());
+        assert_eq!(parse_reenable("off")?, None);
+        Ok(())
     }
 
     #[test]

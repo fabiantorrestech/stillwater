@@ -315,6 +315,10 @@ pub struct ItemView {
     /// force here. Absent for items in force anywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub places: Option<ItemPlacesView>,
+    /// Items with a re-entry wait: entries in the current reset period,
+    /// the next wait, and until when it holds the item back now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reentry: Option<stillwater_core::allowance::ReentryInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,6 +837,10 @@ pub mod watch {
         /// Bumped when website lists change on disk: reload them.
         #[serde(default)]
         pub presets_rev: u64,
+        /// Items held back by a re-entry wait right now, and until when
+        /// (the block page says when you may come back).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub reentry: BTreeMap<ItemId, jiff::Timestamp>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1060,6 +1068,11 @@ pub mod ext {
         /// Minutes per break, when the block allows breaks.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub break_minutes: Option<u32>,
+        /// Why it blocks, when there is something particular to say:
+        /// `"reentry"` while a re-entry wait holds it back (`until` is
+        /// when you may come back). Absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<String>,
     }
 }
 

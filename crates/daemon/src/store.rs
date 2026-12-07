@@ -39,6 +39,10 @@ pub struct Runtime {
     /// Breaks taken per item on a local day.
     #[serde(default)]
     pub breaks: std::collections::BTreeMap<stillwater_core::item::ItemId, (jiff::civil::Date, u32)>,
+    /// Switched-off items that turn back on at set times: when each was
+    /// switched off (or first seen off).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub switched_off: std::collections::BTreeMap<stillwater_core::item::ItemId, jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone)]

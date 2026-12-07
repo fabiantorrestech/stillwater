@@ -1222,6 +1222,160 @@
     "per_day": 0,
     "cooldown_secs": 0
    }
+  },
+  {
+   "name": "Test: re-entry wait behind a prompt",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-video.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "unlimited"
+   },
+   "reminders": [],
+   "prompt": {
+    "wait_secs": 10,
+    "ask_intent": true,
+    "max_minutes": 10,
+    "per_day": 0,
+    "cooldown_secs": 300
+   },
+   "reentry": {
+    "wait_secs": 1800,
+    "add_secs": 0,
+    "reset": "day"
+   }
+  },
+  {
+   "name": "Test: re-entry wait without a prompt, longer each visit",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-social.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "daily",
+    "minutes": 60,
+    "period": "day"
+   },
+   "reminders": [],
+   "reentry": {
+    "wait_secs": 900,
+    "add_secs": 600,
+    "reset": "day"
+   }
+  },
+  {
+   "name": "Test: re-entry after each rotating turn, counted per time slot",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-chat.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "weekly",
+    "mon": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "tue": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "wed": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "thu": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "fri": [
+     "09:00-12:00",
+     "13:00-17:00"
+    ],
+    "sat": [],
+    "sun": []
+   },
+   "allowance": {
+    "type": "rotate",
+    "allowed_minutes": 10,
+    "blocked_minutes": 20
+   },
+   "reminders": [],
+   "reentry": {
+    "wait_secs": 3600,
+    "add_secs": 1800,
+    "reset": "slots"
+   }
+  },
+  {
+   "name": "Test: turned back on at midnight after switching it off",
+   "kind": "blocker",
+   "enabled": true,
+   "web": {
+    "block": [
+     "example-news.test"
+    ],
+    "allow": [],
+    "keywords": [],
+    "presets": [],
+    "youtube_channels": [],
+    "youtube_allow": []
+   },
+   "apps": [],
+   "schedule": {
+    "type": "always"
+   },
+   "allowance": {
+    "type": "none"
+   },
+   "reminders": [],
+   "reenable": {
+    "days": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "times": [
+     0
+    ]
+   }
   }
  ]
 }

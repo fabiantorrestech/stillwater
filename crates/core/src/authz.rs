@@ -139,6 +139,54 @@ fn allowance_during_change(old: &BlockItem, new: &BlockItem, now: &jiff::Zoned) 
     }
 }
 
+/// Re-entry waits: adding one, a longer wait, a bigger increment, or
+/// counting per day instead of per time slot tighten; anything else that
+/// changes them loosens. Only judged when both sides have an allowance (a
+/// change to or from no allowance is judged by the allowance itself).
+fn reentry_change(old: &BlockItem, new: &BlockItem) -> Change {
+    use crate::allowance::Allowance;
+    if old.allowance == Allowance::None || new.allowance == Allowance::None {
+        return Change::Neutral;
+    }
+    match (&old.reentry, &new.reentry) {
+        (None, None) => Change::Neutral,
+        (Some(a), Some(b)) if a == b => Change::Neutral,
+        (None, Some(_)) => Change::Tighten,
+        (Some(_), None) => Change::Loosen,
+        (Some(a), Some(b)) => {
+            if b.is_at_least(a) {
+                Change::Tighten
+            } else {
+                Change::Loosen
+            }
+        }
+    }
+}
+
+/// Turning a switched-off item back on: adding it, or more days and times,
+/// tighten; removing it, fewer, or other changes loosen.
+fn reenable_change(old: &BlockItem, new: &BlockItem) -> Change {
+    let norm = |r: &Option<crate::item::Reenable>| {
+        r.clone().map(|mut r| {
+            r.normalize();
+            r
+        })
+    };
+    match (norm(&old.reenable), norm(&new.reenable)) {
+        (None, None) => Change::Neutral,
+        (Some(a), Some(b)) if a == b => Change::Neutral,
+        (None, Some(_)) => Change::Tighten,
+        (Some(_), None) => Change::Loosen,
+        (Some(a), Some(b)) => {
+            if b.covers(&a) {
+                Change::Tighten
+            } else {
+                Change::Loosen
+            }
+        }
+    }
+}
+
 /// Apps: a blocklist, except on a Monk-mode focus item where they are an
 /// allowlist.
 fn apps_change(old: &BlockItem, new: &BlockItem) -> Change {
@@ -258,6 +306,8 @@ pub fn classify_item_update(
         .join(schedule)
         .join(allowance)
         .join(allowance_during_change(old, new, &now.to_zoned(tz.clone())))
+        .join(reentry_change(old, new))
+        .join(reenable_change(old, new))
         .join(opt_time_later_is_tighter(old.ends_at, new.ends_at))
         .join(paused)
         .join(lock_change(old.lock.as_ref(), new.lock.as_ref()))
@@ -1410,6 +1460,198 @@ mod tests {
             if c != Change::Loosen {
                 let before = blocked_instants(&old, used);
                 let after = blocked_instants(&new, used);
+                prop_assert!(before.is_subset(&after), "classified {:?} but unblocked at {:?}", c, before.difference(&after).take(3).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    // ---- Re-entry waits and turning back on.
+
+    fn reentry(wait: u32, add: u32, reset: crate::item::ReentryReset) -> crate::item::Reentry {
+        crate::item::Reentry {
+            wait_secs: wait,
+            add_secs: add,
+            reset,
+        }
+    }
+
+    #[test]
+    fn reentry_and_reenable_strictness() {
+        use crate::item::{Reenable, ReentryReset as Rs};
+        let (ts, tz) = (now(), TimeZone::UTC);
+        let mut base = BlockItem::new(ItemId(1), "a");
+        base.web.block.insert(wp("youtube.com"));
+        base.allowance = Allowance::Unlimited;
+        let with = |r: Option<crate::item::Reentry>| {
+            let mut i = base.clone();
+            i.reentry = r;
+            i
+        };
+        let c = |a: &BlockItem, b: &BlockItem| classify_item_update(a, b, ts, &tz);
+        let none = with(None);
+        let mid = with(Some(reentry(1800, 600, Rs::Slots)));
+        assert_eq!(c(&none, &mid), Change::Tighten);
+        assert_eq!(c(&mid, &none), Change::Loosen);
+        assert_eq!(c(&mid, &mid.clone()), Change::Neutral);
+        for (tighter, looser) in [
+            (reentry(3600, 600, Rs::Slots), reentry(60, 600, Rs::Slots)),
+            (reentry(1800, 900, Rs::Slots), reentry(1800, 0, Rs::Slots)),
+            (reentry(1800, 600, Rs::Day), reentry(1800, 300, Rs::Slots)),
+        ] {
+            assert_eq!(
+                c(&mid, &with(Some(tighter))),
+                Change::Tighten,
+                "{tighter:?}"
+            );
+            assert_eq!(c(&mid, &with(Some(looser))), Change::Loosen, "{looser:?}");
+        }
+        // Per day back to per time slot loosens.
+        let day = with(Some(reentry(1800, 600, Rs::Day)));
+        assert_eq!(c(&day, &mid), Change::Loosen);
+        assert_eq!(c(&mid, &day), Change::Tighten);
+        // Mixed: longer wait but smaller increment.
+        assert_eq!(
+            c(&mid, &with(Some(reentry(7200, 0, Rs::Day)))),
+            Change::Loosen
+        );
+        // Dropping the allowance altogether (and with it the wait)
+        // tightens.
+        let mut flat = none.clone();
+        flat.allowance = Allowance::None;
+        assert_eq!(c(&mid, &flat), Change::Tighten);
+
+        let re = |days: Vec<u8>, times: Vec<u16>| {
+            let mut i = base.clone();
+            i.reenable = Some(Reenable { days, times });
+            i
+        };
+        let daily = re((0..7).collect(), vec![0]);
+        assert_eq!(c(&none, &daily), Change::Tighten);
+        assert_eq!(c(&daily, &none), Change::Loosen);
+        assert_eq!(
+            c(&daily, &re((0..7).collect(), vec![0, 780])),
+            Change::Tighten
+        );
+        assert_eq!(c(&daily, &re(vec![0, 2], vec![0])), Change::Loosen);
+        assert_eq!(c(&daily, &re((0..7).collect(), vec![60])), Change::Loosen);
+        // The same in another order is no change.
+        assert_eq!(
+            c(&re(vec![2, 0], vec![780, 0]), &re(vec![0, 2], vec![0, 780])),
+            Change::Neutral
+        );
+    }
+
+    fn arb_reentry_item() -> impl Strategy<Value = BlockItem> {
+        use crate::item::ReentryReset as Rs;
+        (
+            0u8..3,
+            0u8..4,
+            any::<bool>(),
+            prop::option::of((
+                prop::sample::select(vec![60u32, 600, 1800, 3600]),
+                prop::sample::select(vec![0u32, 300, 1800]),
+                any::<bool>(),
+            )),
+        )
+            .prop_map(|(sched, allowance, prompt, r)| {
+                let mut i = match sched {
+                    0 => with_dates(&[0, 1, 2, 3, 4], &["09:00-12:00", "13:00-17:00"], &[]),
+                    1 => with_dates(&[0, 1, 2, 3, 4, 5, 6], &["22:00-02:00"], &[]),
+                    _ => {
+                        let mut i = with_dates(&[], &[], &[]);
+                        i.schedule = Schedule::Always;
+                        i
+                    }
+                };
+                i.allowance = match allowance {
+                    0 => Allowance::None,
+                    1 => Allowance::Daily {
+                        minutes: 30,
+                        period: crate::allowance::Period::Day,
+                    },
+                    2 => Allowance::Rotate {
+                        allowed_minutes: 10,
+                        blocked_minutes: 20,
+                    },
+                    _ => Allowance::Unlimited,
+                };
+                if prompt {
+                    i.prompt = Some(crate::item::Prompt {
+                        wait_secs: 0,
+                        ask_intent: false,
+                        max_minutes: 15,
+                        per_day: 0,
+                        cooldown_secs: 0,
+                    });
+                }
+                if i.allowance != Allowance::None {
+                    i.reentry =
+                        r.map(|(w, a, day)| reentry(w, a, if day { Rs::Day } else { Rs::Slots }));
+                }
+                i
+            })
+    }
+
+    /// Instants every 5 minutes over two days from `dates_now()` at which
+    /// `item` blocks reddit, with the entries in `ledger`.
+    fn blocked_with(item: &BlockItem, ledger: &UsageLedger) -> BTreeSet<i64> {
+        let mut state = State::default();
+        state.items.push(item.clone());
+        let lib = PresetLibrary::new();
+        let page = Page::parse("https://reddit.com/", None).unwrap_or_else(|| unreachable!());
+        (0..(2 * 288))
+            .filter(|step| {
+                let z = dates_now()
+                    .checked_add(jiff::SignedDuration::from_mins(step * 5))
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+                let eval = evaluate(&state, ledger, &z);
+                matches!(
+                    page_verdict(&state, &eval, &lib, &page),
+                    PageVerdict::Block { .. }
+                )
+            })
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        /// A change classed as not loosening never unblocks reddit at any
+        /// sampled instant, over sampled traces of entries (ends of
+        /// stretches, sessions or phases, and a stretch still open).
+        #[test]
+        fn tightening_reentry_never_unblocks(
+            old in arb_reentry_item(),
+            other in arb_reentry_item(),
+            edit in 0u8..6,
+            ends in prop::collection::vec(0i64..(2 * 24 * 60), 0..8),
+            open in prop::option::of(0i64..(2 * 24 * 60)),
+        ) {
+            use crate::item::ReentryReset as Rs;
+            let mut new = old.clone();
+            match edit {
+                0 => new = other,
+                1 => new.reentry = new.reentry.map(|r| reentry(r.wait_secs * 2, r.add_secs, r.reset)),
+                2 => new.reentry = new.reentry.map(|r| reentry(r.wait_secs, r.add_secs + 600, Rs::Day)),
+                3 => new.reentry = new.reentry.map(|r| reentry(r.wait_secs / 2 + 1, r.add_secs, r.reset)),
+                4 => new.reentry = other.reentry,
+                _ => {
+                    new.allowance = other.allowance;
+                    new.reentry = if new.allowance == Allowance::None { None } else { old.reentry };
+                }
+            }
+            let at = |m: i64| dates_now().timestamp().checked_add(jiff::SignedDuration::from_mins(m)).unwrap_or(Timestamp::UNIX_EPOCH);
+            let mut ledger = UsageLedger::default();
+            let mut st = crate::allowance::ReentryState {
+                ends: ends.iter().map(|m| at(*m)).collect(),
+                ..Default::default()
+            };
+            st.ends.sort_unstable();
+            st.open = open.map(|m| (at(m), at(m)));
+            ledger.reentry.insert(ItemId(1), st);
+            let c = classify_item_update(&old, &new, dates_now().timestamp(), dates_now().time_zone());
+            if c != Change::Loosen && new.validate().is_ok() {
+                let before = blocked_with(&old, &ledger);
+                let after = blocked_with(&new, &ledger);
                 prop_assert!(before.is_subset(&after), "classified {:?} but unblocked at {:?}", c, before.difference(&after).take(3).collect::<Vec<_>>());
             }
         }
