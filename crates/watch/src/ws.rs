@@ -328,6 +328,14 @@ fn on_message(id: u64, m: FromExt, hub: &SharedHub, policy: &SharedPolicy) -> Ve
             }
             vec![]
         }
+        FromExt::AskBreak { item } => {
+            if let Some(tx) = &h.daemon_tx {
+                let _ = tx.try_send(FromWatch::BreakAsked {
+                    item: stillwater_core::item::ItemId(item),
+                });
+            }
+            vec![]
+        }
         FromExt::StartSession {
             req,
             item,

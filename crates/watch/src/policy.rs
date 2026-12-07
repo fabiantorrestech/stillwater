@@ -86,6 +86,7 @@ impl Policy {
             until,
             overlay: item.web_action == stillwater_core::item::WebAction::Overlay,
             prompt,
+            break_minutes: item.breaks.map(|b| b.minutes),
         })
     }
 

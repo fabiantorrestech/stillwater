@@ -241,6 +241,7 @@ function blockPageUrl(url, page, overlay = false) {
     p.set("name", page.name);
     if (page.until) p.set("until", page.until);
     if (page.prompt) p.set("prompt", JSON.stringify(page.prompt));
+    if (page.break_minutes) p.set("break", String(page.break_minutes));
     for (const r of page.reminders ?? []) p.append("r", r);
   }
   return `${BLOCK_PAGE}?${p}`;
@@ -473,6 +474,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     });
     return true;
+  }
+  if (msg?.type === "ask-break") {
+    send({ type: "ask_break", item: Number(msg.item) });
+    return false;
   }
   if (msg?.type === "open-prompt") {
     send({ type: "open_prompt", item: Number(msg.item) });

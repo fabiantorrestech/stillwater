@@ -263,6 +263,9 @@ pub struct StatusView {
     /// Running apps with their own web engine (when that check is on).
     #[serde(default)]
     pub web_apps: Vec<String>,
+    /// Breaks asked for from a block page lately: (item, when).
+    #[serde(default)]
+    pub break_asks: Vec<(ItemId, Timestamp)>,
     pub hosts_entries: usize,
     pub friend_password_set: bool,
     pub version: String,
@@ -545,6 +548,10 @@ pub mod watch {
         PromptOpened {
             item: ItemId,
         },
+        /// A block page asked for a break.
+        BreakAsked {
+            item: ItemId,
+        },
         /// Open a gentle-prompt session (answered with `SessionResult`).
         StartSession {
             fid: u64,
@@ -610,6 +617,10 @@ pub mod ext {
         },
         /// A block page started a gentle prompt's wait.
         OpenPrompt {
+            item: u64,
+        },
+        /// "Take a break" on a block page: the tray asks for the code.
+        AskBreak {
             item: u64,
         },
         /// The prompt was answered: open a session.
@@ -690,6 +701,9 @@ pub mod ext {
         /// Gentle prompt: the page asks your intent and opens a session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub prompt: Option<PromptPage>,
+        /// Minutes per break, when the block allows breaks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub break_minutes: Option<u32>,
     }
 }
 

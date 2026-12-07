@@ -45,6 +45,17 @@ if (q.get("offline")) {
   }
 }
 
+// Breaks the block allows: the Stillwater tray asks for the code.
+const breakMinutes = Number(q.get("break") ?? 0);
+if (breakMinutes > 0 && !q.get("offline") && !q.get("prompt")) {
+  $("break-box").hidden = false;
+  $("take-break").textContent = `Take a ${breakMinutes}-minute break…`;
+  $("take-break").addEventListener("click", () => {
+    api.runtime.sendMessage({ type: "ask-break", item: q.get("item") }).catch(() => {});
+    $("break-note").hidden = false;
+  });
+}
+
 // Gentle prompt: wait, say why, choose how long, go in.
 const promptInfo = (() => {
   try {

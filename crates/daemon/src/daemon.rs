@@ -99,6 +99,8 @@ pub struct Daemon {
     tz: TimeZone,
     backends: Backends,
     pending_codes: BTreeMap<LockTarget, PendingCode>,
+    /// Breaks asked for from block pages, for the tray to pick up.
+    break_asks: BTreeMap<ItemId, Timestamp>,
     /// Password locks: no new guess before this time after a wrong one.
     password_wait: BTreeMap<LockTarget, Timestamp>,
     /// Codes handed out for breaks, by item.
@@ -262,6 +264,7 @@ impl Daemon {
             pending_codes: BTreeMap::new(),
             break_codes: BTreeMap::new(),
             password_wait: BTreeMap::new(),
+            break_asks: BTreeMap::new(),
             terminating: BTreeMap::new(),
             hosts_entries: 0,
             state_rev: 0,
@@ -803,6 +806,12 @@ impl Daemon {
                 .map(|i| self.view(i, &eval, now))
                 .collect(),
             web_apps: self.web_apps_seen.iter().cloned().collect(),
+            break_asks: self
+                .break_asks
+                .iter()
+                .filter(|(_, t)| now.duration_since(**t) < SignedDuration::from_secs(30))
+                .map(|(i, t)| (*i, *t))
+                .collect(),
             app_prompts: self
                 .held
                 .iter()
@@ -1226,6 +1235,7 @@ impl Daemon {
             }
         }
         self.break_codes.remove(&id);
+        self.break_asks.remove(&id);
         let today = self.zoned(now).date();
         let item = self.state.item_mut(id).ok_or_else(|| not_found(id))?;
         item.paused_until = now
@@ -2498,6 +2508,15 @@ impl Daemon {
                 self.watch.extensions_at = Some(self.now());
                 None
             }
+            FromWatch::BreakAsked { item } => {
+                let now = self.now();
+                self.break_asks
+                    .retain(|_, t| now.duration_since(*t) < SignedDuration::from_secs(60));
+                if self.state.item(item).is_some_and(|i| i.breaks.is_some()) {
+                    self.break_asks.insert(item, now);
+                }
+                None
+            }
             FromWatch::PromptOpened { item } => {
                 let now = self.now();
                 self.open_prompt(item, now);
@@ -3002,7 +3021,16 @@ mod tests {
             }),
             ErrorCode::BadRequest
         );
+        r.d.handle_watch(FromWatch::BreakAsked { item: id });
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        assert_eq!(st.break_asks.len(), 1);
         r.ok(R::TakeBreak { id, code });
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        assert_eq!(st.break_asks.len(), 0);
         assert!(r.d.state.item(id).is_some_and(|i| i.paused_until.is_some()));
         assert_eq!(
             r.err(R::RequestBreak { id }),

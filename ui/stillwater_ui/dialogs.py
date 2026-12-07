@@ -36,6 +36,8 @@ def confirm(parent: Gtk.Window | None, title: str, text: str, ok: str = "Continu
     d.format_secondary_text(text)
     d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, ok, Gtk.ResponseType.OK)
     d.set_default_response(Gtk.ResponseType.CANCEL)
+    if parent is None:
+        d.set_keep_above(True)
     r = d.run()
     d.destroy()
     return r == Gtk.ResponseType.OK
@@ -374,6 +376,8 @@ def take_break(parent: Gtk.Window | None, client: Client, item: dict[str, Any]) 
 def type_code(parent: Gtk.Window | None, code: str, text: str, ok_label: str, submit: Callable[[str], Any]) -> bool:
     d = Gtk.Dialog(title="Type the code", transient_for=parent, modal=True)
     d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, ok_label, Gtk.ResponseType.OK)
+    if parent is None:
+        d.set_keep_above(True)
     box = d.get_content_area()
     box.set_spacing(10)
     box.set_border_width(14)

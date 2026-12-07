@@ -1552,6 +1552,20 @@ class StillwaterApp(Gtk.Application):
             v["item"].get("writer") and model.is_active(v["status"]) for v in views.values()
         ) and not writer_running():
             launch_writer(resume=True)
+        # "Take a break" pressed on a block page.
+        seen = getattr(self, "_break_seen", set())
+        self._break_seen = seen
+        for item_id, at in st.get("break_asks", []):
+            view = views.get(item_id)
+            if view is None or (item_id, at) in seen:
+                continue
+            seen.add((item_id, at))
+            self.asking.add(-item_id)
+            try:
+                dialogs.take_break(None, self.client, view["item"])
+            finally:
+                self.asking.discard(-item_id)
+            return True
         for p in st.get("app_prompts", []):
             view = views.get(p["item"])
             if view is None or p["item"] in self.asking:
