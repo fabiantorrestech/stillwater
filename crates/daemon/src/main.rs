@@ -103,6 +103,28 @@ fn main() -> Result<()> {
     rt.block_on(run(args))
 }
 
+/// The OS access the daemon uses; a sandbox never signals a process.
+fn backends(args: &Args) -> Backends {
+    Backends {
+        hosts: Box::new(HostsFile {
+            path: args.hosts.clone(),
+        }),
+        procs: if args.sandbox {
+            Box::new(stillwater_sys::procs::FakeProcs::default())
+        } else {
+            Box::new(LinuxProcs::default())
+        },
+        clock: Box::new(SystemClock),
+        notifier: if args.sandbox {
+            Box::new(stillwater_sys::notify::LogNotifier::default())
+        } else {
+            Box::new(stillwater_sys::notify::SessionNotifier::new(args.owner_uid))
+        },
+        sysconf: (!args.no_system_config)
+            .then(|| crate::sysconfig::SystemConfig::new("/".into(), Box::new(SystemRunner))),
+    }
+}
+
 async fn run(args: Args) -> Result<()> {
     if args.remove_system_config {
         let mut sc = crate::sysconfig::SystemConfig::new("/".into(), Box::new(SystemRunner));
@@ -130,24 +152,7 @@ async fn run(args: Args) -> Result<()> {
     for (name, p) in &presets {
         info!(name, entries = p.len(), "preset loaded");
     }
-    let backends = Backends {
-        hosts: Box::new(HostsFile {
-            path: args.hosts.clone(),
-        }),
-        procs: if args.sandbox {
-            Box::new(stillwater_sys::procs::FakeProcs::default())
-        } else {
-            Box::new(LinuxProcs::default())
-        },
-        clock: Box::new(SystemClock),
-        notifier: if args.sandbox {
-            Box::new(stillwater_sys::notify::LogNotifier::default())
-        } else {
-            Box::new(stillwater_sys::notify::SessionNotifier::new(args.owner_uid))
-        },
-        sysconf: (!args.no_system_config)
-            .then(|| crate::sysconfig::SystemConfig::new("/".into(), Box::new(SystemRunner))),
-    };
+    let backends = backends(&args);
     let mut daemon = Daemon::new(store, presets, args.owner_uid, backends)
         .context("loading state (refusing to start rather than lift blocks)")?;
     if !args.no_downloads {
