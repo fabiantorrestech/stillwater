@@ -8,6 +8,11 @@
 //!   for `relock_secs`, then closes again (so you must actually use it).
 //! - `Until`: closed until a fixed time, then open for good.
 //! - `Friend`: enter the friend password; opens for a short window.
+//! - `Restart`: opens once the computer has been restarted since it locked.
+//! - `OutsideSchedule`: opens only while the item's schedule is not active.
+//!
+//! Any lock can also refuse to open while its item is in force
+//! (`hold_while_active`).
 //!
 //! Secrets (the friend password hash, pending codes) live in the daemon; this
 //! module only models time and state.
@@ -39,6 +44,8 @@ pub enum LockKind {
         at: Timestamp,
     },
     Friend,
+    Restart,
+    OutsideSchedule,
 }
 
 fn default_relock() -> u64 {
@@ -52,6 +59,12 @@ pub struct LockState {
     pub open_until: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_started: Option<Timestamp>,
+    /// Restart locks: the boot this lock was closed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    /// Restart locks: the computer has restarted since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,17 +72,32 @@ pub struct Lock {
     pub kind: LockKind,
     #[serde(default)]
     pub state: LockState,
+    /// Never opens while its item is blocking or scheduled to block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_while_active: bool,
 }
 
 /// What a closed lock needs before it opens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LockNeeds {
-    Open { until: Option<Timestamp> },
-    Code { length: u16 },
+    Open {
+        until: Option<Timestamp>,
+    },
+    Code {
+        length: u16,
+    },
     Friend,
-    StartCooldown { wait_secs: u64 },
-    Wait { until: Timestamp },
+    StartCooldown {
+        wait_secs: u64,
+    },
+    Wait {
+        until: Timestamp,
+    },
+    /// Restart the computer, then it opens.
+    Restart,
+    /// Opens when the item's schedule is not active.
+    OutsideSchedule,
 }
 
 fn secs(n: u64) -> SignedDuration {
@@ -98,6 +126,7 @@ impl Lock {
         Ok(Self {
             kind,
             state: LockState::default(),
+            hold_while_active: false,
         })
     }
 
@@ -146,6 +175,35 @@ impl Lock {
             },
             LockKind::Code { length } => LockNeeds::Code { length: *length },
             LockKind::Friend => LockNeeds::Friend,
+            LockKind::Restart => {
+                if self.state.restarted {
+                    LockNeeds::Open { until: None }
+                } else {
+                    LockNeeds::Restart
+                }
+            }
+            // The item decides (see `BlockItem::lock_needs`); on its own it
+            // stays closed.
+            LockKind::OutsideSchedule => LockNeeds::OutsideSchedule,
+        }
+    }
+
+    /// Restart locks: remember the boot they closed in, and open once the
+    /// boot changes.
+    pub fn note_boot(&mut self, boot: &str) -> bool {
+        if self.kind != LockKind::Restart || self.state.restarted {
+            return false;
+        }
+        match &self.state.boot_id {
+            None => {
+                self.state.boot_id = Some(boot.to_owned());
+                true
+            }
+            Some(b) if b != boot => {
+                self.state.restarted = true;
+                true
+            }
+            Some(_) => false,
         }
     }
 
@@ -192,6 +250,12 @@ impl Lock {
             _ => false,
         }
     }
+
+    /// Replacing `old` by `new` keeps it at least as strong, flags included.
+    pub fn stronger_or_equal(new: &Self, old: &Self) -> bool {
+        Self::is_at_least_as_strong(&new.kind, &old.kind)
+            && (new.hold_while_active || !old.hold_while_active)
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +301,20 @@ mod tests {
         assert!(l.is_open(t(UNLOCK_WINDOW_SECS - 1)));
         assert!(!l.is_open(t(UNLOCK_WINDOW_SECS)));
         assert!(Lock::new(LockKind::Code { length: 2 }).is_err());
+    }
+
+    #[test]
+    fn restart_lock() {
+        let mut l = Lock::new(LockKind::Restart).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(l.needs(t(0)), LockNeeds::Restart);
+        assert!(l.note_boot("a"));
+        assert!(!l.note_boot("a"));
+        assert!(!l.is_open(t(0)));
+        assert!(l.note_boot("b"));
+        assert!(l.is_open(t(0)));
+        l.relock();
+        assert!(l.note_boot("b"));
+        assert!(!l.is_open(t(0)));
     }
 
     #[test]

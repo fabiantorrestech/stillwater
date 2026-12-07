@@ -15,6 +15,17 @@ pub struct Runtime {
     pub clock_high_water: Option<jiff::Timestamp>,
     #[serde(default)]
     pub usage: UsageLedger,
+    /// Pauses taken on `pause_day` (local date), for the daily limit.
+    #[serde(default)]
+    pub pause_day: Option<jiff::civil::Date>,
+    #[serde(default)]
+    pub pauses: u32,
+    /// When each item last turned itself on (autostart).
+    #[serde(default)]
+    pub autostarted: std::collections::BTreeMap<stillwater_core::item::ItemId, jiff::Timestamp>,
+    /// The sign-in (X cookie file and its time) autostarts last ran for.
+    #[serde(default)]
+    pub signin_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]

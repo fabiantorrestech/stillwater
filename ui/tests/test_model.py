@@ -76,6 +76,14 @@ class Display(unittest.TestCase):
         self.assertEqual(model.exceptions_text({"web": {"allow": ["a.com", "b.com"]}}), "a.com\nb.com")
         self.assertEqual(model.exceptions_text({"kind": "focus", "web": {"allow": ["a.com"]}}), "")
 
+    def test_week_intervals_autostart(self):
+        from datetime import datetime
+        start = datetime(2026, 12, 7).astimezone()  # a Monday, local
+        item = {"enabled": False, "schedule": {"type": "always"}, "autostart": [{"type": "daily", "time": 23 * 60, "days": [0], "minutes": 120}]}
+        self.assertEqual(model.week_intervals(item, start), [(0, 1380, 1440), (1, 0, 60)])
+        self.assertEqual(model.parse_hhmm("09:30"), 570)
+        self.assertIsNone(model.parse_hhmm("25:00"))
+
     def test_week_intervals(self):
         from datetime import datetime
         start = datetime(2026, 12, 7).astimezone()  # a Monday, local

@@ -172,6 +172,7 @@ pub fn item_status(item: &BlockItem, usage: &UsageLedger, now: &Zoned) -> ItemSt
     }
     if let Some(p) = item.paused_until
         && ts < p
+        && item.pause_from.is_none_or(|f| f <= ts)
     {
         return ItemStatus::Paused { until: p };
     }

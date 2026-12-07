@@ -12,6 +12,16 @@ from pathlib import Path
 from typing import Any
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def parse_hhmm(text: str) -> int | None:
+    """"09:30" -> 570 minutes after midnight; None if not a time."""
+    try:
+        h, m = text.strip().split(":")
+        hh, mm = int(h), int(m)
+    except ValueError:
+        return None
+    return hh * 60 + mm if 0 <= hh < 24 and 0 <= mm < 60 else None
 APP_PREFIXES = ("exe:", "app:", "flatpak:", "class:", "title:")
 
 
@@ -188,6 +198,8 @@ def lock_kind(kind: str, *, length: int = 32, wait_minutes: int = 30, relock_min
         return {"kind": {"type": "until", "at": iso(until)}}
     if kind == "friend":
         return {"kind": {"type": "friend"}}
+    if kind in ("restart", "outside_schedule"):
+        return {"kind": {"type": kind}}
     raise ValueError(f"unknown lock {kind!r}")
 
 
@@ -373,15 +385,22 @@ def lock_text(lock: dict[str, Any] | None) -> str:
         return "No lock"
     k = lock["kind"]
     t = k["type"]
+    hold = ", never while in force" if lock.get("hold_while_active") else ""
     if t == "code":
-        return f"Random code ({k['length']} characters)"
+        return f"Random code ({k['length']} characters){hold}"
     if t == "cooldown":
-        return f"Cooldown ({fmt_minutes(k['wait_secs'] // 60)} wait)"
+        return f"Cooldown ({fmt_minutes(k['wait_secs'] // 60)} wait){hold}"
     if t == "until":
         return f"Locked until {fmt_clock(parse_time(k['at']), datetime.now(timezone.utc))}"
     if t == "friend":
-        return "Friend password"
-    return t
+        text = "Friend password"
+    elif t == "restart":
+        text = "Restart the computer"
+    elif t == "outside_schedule":
+        text = "Only outside its schedule"
+    else:
+        text = t
+    return text + (", never while in force" if lock.get("hold_while_active") else "")
 
 
 def cycle_phase(item: dict[str, Any], now: datetime) -> str | None:
@@ -608,10 +627,29 @@ def week_start(now: datetime) -> datetime:
 def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int, int]]:
     """When `item` is in force during the week beginning `start` (local
     Monday midnight): (day 0–6, start minute, end minute) pieces, split at
-    midnight. Turned-off and finished items are never in force."""
-    if not item.get("enabled", True):
-        return []
+    midnight. Turned-off and finished items are only in force during their
+    autostart times."""
     week_end = start + timedelta(days=7)
+    on: list[tuple[datetime, datetime]] = []
+    if item.get("enabled", True):
+        lo, hi = start, week_end
+        if item.get("ends_at"):
+            hi = min(hi, parse_time(item["ends_at"]).astimezone())
+            if item.get("created_at"):
+                lo = max(lo, parse_time(item["created_at"]).astimezone())
+        on.append((lo, hi))
+    for r in item.get("autostart", []):
+        if r.get("type") == "daily":
+            for d in range(-1, 7):
+                day = start + timedelta(days=d)
+                if d % 7 in r.get("days", []):
+                    t0 = day + timedelta(minutes=int(r["time"]))
+                    on.append((t0, t0 + timedelta(minutes=int(r["minutes"]))))
+        elif r.get("type") == "once":
+            t0 = parse_time(r["at"]).astimezone()
+            on.append((t0, t0 + timedelta(minutes=int(r["minutes"]))))
+    if not on:
+        return []
     raw: list[tuple[datetime, datetime]] = []
     s = item.get("schedule", {"type": "always"})
     if s.get("type") == "weekly":
@@ -630,14 +668,9 @@ def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int
             t += work + brk
     else:
         raw.append((start, week_end))
-    lo, hi = start, week_end
-    if item.get("ends_at"):
-        hi = min(hi, parse_time(item["ends_at"]).astimezone())
-        if item.get("created_at"):
-            lo = max(lo, parse_time(item["created_at"]).astimezone())
+    pieces = [(max(a, lo, start), min(b, hi, week_end)) for a, b in raw for lo, hi in on]
     out: list[tuple[int, int, int]] = []
-    for t0, t1 in raw:
-        t0, t1 = max(t0, lo), min(t1, hi)
+    for t0, t1 in pieces:
         while t0 < t1:
             day = (t0 - start).days
             midnight = start + timedelta(days=day + 1)
@@ -648,7 +681,7 @@ def week_intervals(item: dict[str, Any], start: datetime) -> list[tuple[int, int
             if 0 <= day < 7 and b > a:
                 out.append((day, a, b))
             t0 = piece_end
-    return sorted(out)
+    return sorted(set(out))
 
 
 def week_kind(item: dict[str, Any]) -> str:

@@ -117,7 +117,12 @@ class ItemRow(Gtk.ListBoxRow):
     def update(self, view: dict[str, Any]) -> None:
         self.view = view
         st = view["status"]
-        self.status.set_text(model.status_text(st, now()))
+        text = model.status_text(st, now())
+        pf = view["item"].get("pause_from")
+        if pf and model.parse_time(pf) > now() and st["type"] != "paused":
+            secs = int((model.parse_time(pf) - now()).total_seconds())
+            text += f" — pause starts in {model.fmt_secs(max(1, secs))}"
+        self.status.set_text(text)
         if getattr(self, "visit", None) is not None:
             self.visit.set_tooltip_text("End this visit" if view.get("session") else "Let me in (gentle prompt)")
             self.visit.set_sensitive(bool(view.get("session")) or st["type"] == "gated")
@@ -466,6 +471,25 @@ class MainWindow(Gtk.ApplicationWindow):
         box.add(row)
         box.add(dim("Lowering it needs the settings lock open."))
 
+        box.add(section("Pauses"))
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="At most"))
+        pl = Gtk.SpinButton.new_with_range(0, 50, 1)
+        pl.connect("value-changed", lambda w: self._apply_setting("pause_limit_per_day", int(w.get_value())))
+        self.s_widgets["pause_limit_per_day"] = pl
+        row.add(pl)
+        row.add(Gtk.Label(label="pauses a day (0 = no limit)"))
+        box.add(row)
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="A pause starts"))
+        pd = Gtk.SpinButton.new_with_range(0, 60, 1)
+        pd.connect("value-changed", lambda w: self._apply_setting("pause_delay_secs", int(w.get_value()) * 60))
+        self.s_widgets["pause_delay_secs"] = pd
+        row.add(pd)
+        row.add(Gtk.Label(label="minutes after you ask for it"))
+        box.add(row)
+        box.add(dim("Fewer pauses or a longer delay can be set any time; the other way needs the settings lock open."))
+
         box.add(section("Protection"))
         for key, text in (
             ("extension_enforcement", "Close browsers without the Stillwater extension"),
@@ -596,6 +620,7 @@ class MainWindow(Gtk.ApplicationWindow):
             ("cooldown", "Cooldown (wait before unlocking)"),
             ("code", "Random code to type"),
             ("friend", "Friend password"),
+            ("restart", "Restart the computer to unlock"),
         ):
             self.s_lock_kind.append(k, t)
         self.s_lock_kind.set_active_id("until")
@@ -761,7 +786,12 @@ class MainWindow(Gtk.ApplicationWindow):
             elif isinstance(w, Gtk.ComboBoxText):
                 w.set_active_id(s.get(k, "disabled"))
             elif isinstance(w, Gtk.SpinButton):
-                w.set_value(s.get(k, 40 if k == "min_intent_chars" else 5))
+                if k == "pause_delay_secs":
+                    w.set_value(int(s.get(k, 0)) // 60)
+                elif k == "pause_limit_per_day":
+                    w.set_value(int(s.get(k, 0)))
+                else:
+                    w.set_value(s.get(k, 40 if k == "min_intent_chars" else 5))
         for pid, cb in self.pack_checks.items():
             cb.set_active(pid in s.get("packs", []))
         f = s.get("image_filter", {})

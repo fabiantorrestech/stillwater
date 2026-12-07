@@ -124,6 +124,8 @@ pub struct Daemon {
     preset_dirs: Vec<std::path::PathBuf>,
     /// Bumped whenever presets are reloaded; sent to the watcher.
     presets_rev: u64,
+    /// This boot's id (`/proc/sys/kernel/random/boot_id`), for restart locks.
+    pub boot_id: Option<String>,
     /// Apps paused behind a gentle prompt, by item.
     held: BTreeMap<ItemId, HeldApps>,
 }
@@ -255,6 +257,9 @@ impl Daemon {
             lists: crate::lists::Lists::disabled(),
             preset_dirs: Vec::new(),
             presets_rev: 0,
+            boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .ok()
+                .map(|s| s.trim().to_owned()),
             held: BTreeMap::new(),
         })
     }
@@ -476,7 +481,7 @@ impl Daemon {
                 .get(&item.id)
                 .cloned()
                 .unwrap_or(stillwater_core::ItemStatus::Disabled),
-            locked: item.is_locked(now),
+            locked: item.is_locked(now, &self.tz),
             used_secs: usage.used(item.id, &item.allowance, &self.zoned(now)),
             session: usage
                 .sessions
@@ -584,6 +589,7 @@ impl Daemon {
             .map(|mut i| {
                 strip(&mut i.lock);
                 i.paused_until = None;
+                i.pause_from = None;
                 i.created_at = None;
                 i
             })
@@ -784,7 +790,8 @@ impl Daemon {
 
     fn check_new_lock(item: &mut BlockItem, now: Timestamp) -> Result<(), (ErrorCode, String)> {
         if let Some(l) = &item.lock {
-            let fresh = Lock::new(l.kind.clone()).map_err(|e| bad(e.to_string()))?;
+            let mut fresh = Lock::new(l.kind.clone()).map_err(|e| bad(e.to_string()))?;
+            fresh.hold_while_active = l.hold_while_active;
             if let LockKind::Until { at } = fresh.kind
                 && at <= now
             {
@@ -803,6 +810,7 @@ impl Daemon {
         Self::check_new_lock(&mut item, now)?;
         self.check_presets(&item)?;
         item.paused_until = None;
+        item.pause_from = None;
         item.created_at = Some(now);
         item.id = self.state.alloc_id();
         let id = item.id;
@@ -844,7 +852,7 @@ impl Daemon {
             _ => {}
         }
         let change = classify_item_update(&old, &new, now);
-        if change == Change::Loosen && old.is_locked(now) {
+        if change == Change::Loosen && old.is_locked(now, &self.tz) {
             return Err(locked(&format!("item {} ({})", old.id, old.name)));
         }
         info!(id = %old.id, ?change, "item updated");
@@ -857,7 +865,7 @@ impl Daemon {
 
     fn delete_item(&mut self, id: ItemId, now: Timestamp) -> Res {
         let item = self.state.item(id).ok_or_else(|| not_found(id))?;
-        if item.enabled && item.is_locked(now) {
+        if item.enabled && item.is_locked(now, &self.tz) {
             return Err(locked(&format!("item {id} ({})", item.name)));
         }
         self.state.items.retain(|i| i.id != id);
@@ -872,16 +880,153 @@ impl Daemon {
         if minutes == 0 || minutes > MAX_PAUSE_MINUTES {
             return Err(bad(format!("pause must be 1–{MAX_PAUSE_MINUTES} minutes")));
         }
+        let limit = self.state.settings.pause_limit_per_day;
+        let delay = i64::from(self.state.settings.pause_delay_secs);
+        let today = self.zoned(now).date();
+        let taken = if self.runtime.pause_day == Some(today) {
+            self.runtime.pauses
+        } else {
+            0
+        };
         let item = self.state.item_mut(id).ok_or_else(|| not_found(id))?;
-        if item.is_locked(now) {
+        if item.is_locked(now, &self.tz) {
             return Err(locked(&format!("item {id} ({})", item.name)));
         }
-        item.paused_until = now
+        if limit > 0 && taken >= limit {
+            return Err(bad(format!(
+                "no pauses left today (the limit is {limit} a day)"
+            )));
+        }
+        let from = now
+            .checked_add(SignedDuration::from_secs(delay))
+            .unwrap_or(now);
+        item.paused_until = from
             .checked_add(SignedDuration::from_mins(i64::from(minutes)))
             .ok();
-        info!(%id, minutes, "item paused");
+        item.pause_from = (delay > 0).then_some(from);
+        info!(%id, minutes, delay, "item paused");
         self.persist()?;
+        self.runtime.pause_day = Some(today);
+        self.runtime.pauses = taken + 1;
+        self.save_runtime(now);
         Ok(Reply::Done)
+    }
+
+    /// Turn items on whose autostart time has come (or whose sign-in rule
+    /// sees a new sign-in).
+    fn autostart(&mut self, now: Timestamp) {
+        let zoned = self.zoned(now);
+        let signin = self.watch.display.as_ref().and_then(|d| {
+            let m = std::fs::metadata(&d.xauthority).ok()?.modified().ok()?;
+            let secs = m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Some(format!("{}@{secs}", d.xauthority.display()))
+        });
+        let new_signin = signin.is_some() && signin != self.runtime.signin_key;
+        let mut fire: Vec<(ItemId, Timestamp, &'static str)> = Vec::new();
+        for item in &self.state.items {
+            let last = self.runtime.autostarted.get(&item.id).copied();
+            for a in &item.autostart {
+                let due = match a {
+                    stillwater_core::item::Autostart::SignIn { minutes } => new_signin
+                        .then(|| {
+                            now.checked_add(SignedDuration::from_mins(i64::from(*minutes)))
+                                .ok()
+                        })
+                        .flatten()
+                        .map(|end| (end, "at sign-in")),
+                    other => other.due(&zoned, last).map(|(_, end)| (end, "on schedule")),
+                };
+                if let Some((end, why)) = due {
+                    fire.push((item.id, end, why));
+                    break;
+                }
+            }
+        }
+        if new_signin {
+            self.runtime.signin_key = signin;
+        }
+        if fire.is_empty() {
+            if new_signin {
+                self.save_runtime(now);
+            }
+            return;
+        }
+        let tz = self.tz.clone();
+        let mut notes = Vec::new();
+        for (id, end, why) in fire {
+            self.runtime.autostarted.insert(id, now);
+            let Some(item) = self.state.item_mut(id) else {
+                continue;
+            };
+            let running = item.enabled && !item.is_finished(now);
+            if running && item.ends_at.is_none() {
+                continue; // already on for good
+            }
+            let end = if running {
+                item.ends_at.map_or(end, |e| e.max(end))
+            } else {
+                end
+            };
+            item.enabled = true;
+            item.ends_at = Some(end);
+            if !running {
+                item.created_at = Some(now);
+                item.paused_until = None;
+                item.pause_from = None;
+            }
+            info!(%id, %end, why, "autostart");
+            let until = end.to_zoned(tz.clone()).strftime("%H:%M").to_string();
+            notes.push(format!("“{}” is on until {until} ({why}).", item.name));
+        }
+        if let Err(e) = self.persist() {
+            warn!(error = ?e, "could not save autostart");
+        }
+        self.save_runtime(now);
+        if !notes.is_empty() {
+            self.backends
+                .notifier
+                .notify("Block started", &notes.join("\n"), false);
+        }
+    }
+
+    /// Restart locks learn the current boot, and open after a reboot.
+    fn note_boot(&mut self) {
+        let Some(boot) = self.boot_id.clone() else {
+            return;
+        };
+        let mut changed = false;
+        for i in &mut self.state.items {
+            if let Some(l) = &mut i.lock {
+                changed |= l.note_boot(&boot);
+            }
+        }
+        if let Some(l) = &mut self.state.settings.protection_lock {
+            changed |= l.note_boot(&boot);
+        }
+        if changed && let Err(e) = self.persist() {
+            warn!(error = ?e, "could not save restart-lock state");
+        }
+    }
+
+    /// What a target's lock needs, with the item's schedule in mind.
+    fn needs_of(
+        &self,
+        target: LockTarget,
+        now: Timestamp,
+    ) -> Result<Option<LockNeeds>, (ErrorCode, String)> {
+        match target {
+            LockTarget::Item(id) => Ok(self
+                .state
+                .item(id)
+                .ok_or_else(|| not_found(id))?
+                .lock_needs(now, &self.tz)),
+            LockTarget::Protection => Ok(self
+                .state
+                .settings
+                .protection_lock
+                .as_ref()
+                .map(|l| l.needs(now))),
+        }
     }
 
     fn lock_ref(&self, target: LockTarget) -> Result<Option<&Lock>, (ErrorCode, String)> {
@@ -909,12 +1054,12 @@ impl Daemon {
     }
 
     fn request_unlock(&mut self, target: LockTarget, now: Timestamp) -> Res {
-        let Some(lock) = self.lock_ref(target)? else {
+        let Some(needs) = self.needs_of(target, now)? else {
             return Ok(Reply::Unlock(UnlockInfo::Needs {
                 needs: LockNeeds::Open { until: None },
             }));
         };
-        match lock.needs(now) {
+        match needs {
             LockNeeds::Code { length } => {
                 let mut rng = rand::rng();
                 let code: String = (0..length)
@@ -956,8 +1101,12 @@ impl Daemon {
             .lock_ref(target)?
             .cloned()
             .ok_or_else(|| bad("there is no lock to open"))?;
-        if lock.is_open(now) {
-            return Ok(Reply::Done);
+        match self.needs_of(target, now)? {
+            Some(LockNeeds::Open { .. }) | None => return Ok(Reply::Done),
+            Some(LockNeeds::OutsideSchedule) => {
+                return Err(locked("this block while it is in force"));
+            }
+            _ => {}
         }
         match proof {
             Proof::Code { code } => {
@@ -1003,8 +1152,19 @@ impl Daemon {
         let old = self.state.settings.clone();
         match (&old.protection_lock, &mut new.protection_lock) {
             (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
-            (_, Some(n)) => *n = Lock::new(n.kind.clone()).map_err(|e| bad(e.to_string()))?,
+            (_, Some(n)) => {
+                let hold = n.hold_while_active;
+                *n = Lock::new(n.kind.clone()).map_err(|e| bad(e.to_string()))?;
+                n.hold_while_active = hold;
+            }
             _ => {}
+        }
+        if new
+            .protection_lock
+            .as_ref()
+            .is_some_and(|l| l.kind == LockKind::OutsideSchedule)
+        {
+            return Err(bad("the settings lock has no schedule; pick another kind"));
         }
         let change = classify_settings_update(&old, &new);
         let protection_closed = old
@@ -1019,6 +1179,9 @@ impl Daemon {
         }
         for l in &new.custom_lists {
             l.validate().map_err(|e| bad(e.to_string()))?;
+        }
+        if new.pause_delay_secs > stillwater_core::item::MAX_PAUSE_DELAY_SECS {
+            return Err(bad("the pause delay can be at most 1 hour"));
         }
         if new.min_intent_chars > stillwater_core::item::MAX_INTENT_CHARS {
             return Err(bad(format!(
@@ -1059,7 +1222,7 @@ impl Daemon {
                 .state
                 .items
                 .iter()
-                .filter(|i| i.enabled && i.is_locked(now))
+                .filter(|i| i.enabled && i.is_locked(now, &self.tz))
                 .map(|i| format!("{} ({})", i.id, i.name))
                 .collect();
             if !still_locked.is_empty() {
@@ -1125,7 +1288,7 @@ impl Daemon {
             .state
             .items
             .iter()
-            .filter(|i| i.enabled && i.is_locked(now))
+            .filter(|i| i.enabled && i.is_locked(now, &self.tz))
             .map(|i| i.name.clone())
             .collect();
         if !locked.is_empty() {
@@ -1139,6 +1302,8 @@ impl Daemon {
     /// One enforcement pass. Called every second.
     pub fn tick(&mut self) {
         let now = self.now();
+        self.note_boot();
+        self.autostart(now);
         let zoned = self.zoned(now);
         let eval = engine::evaluate(&self.state, &self.runtime.usage, &zoned);
 
@@ -2004,6 +2169,7 @@ mod tests {
         i.lock = Some(Lock {
             kind: LockKind::Until { at: until },
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         let id = r.create(i);
         let mut v = r.get(id).item;
@@ -2024,6 +2190,7 @@ mod tests {
         weaker.lock = Some(Lock {
             kind: LockKind::Code { length: 8 },
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         assert_eq!(r.err(R::UpdateItem { item: weaker }), ErrorCode::Locked);
         // Setting the clock back does not help.
@@ -2051,6 +2218,7 @@ mod tests {
         i.lock = Some(Lock {
             kind: LockKind::Code { length: 16 },
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         let id = r.create(i);
         let t = LockTarget::Item(id);
@@ -2098,6 +2266,87 @@ mod tests {
     }
 
     #[test]
+    fn restart_and_schedule_locks() {
+        let mut r = Rig::new();
+        r.d.boot_id = Some("boot-a".into());
+        let mut i = item("restart", &["x.com"]);
+        i.lock = Some(Lock::new(LockKind::Restart).unwrap_or_else(|e| unreachable!("{e}")));
+        let id = r.create(i);
+        r.advance(1);
+        assert_eq!(r.err(R::Pause { id, minutes: 5 }), ErrorCode::Locked);
+        // A reboot opens it.
+        r.d.boot_id = Some("boot-b".into());
+        r.advance(1);
+        r.ok(R::Pause { id, minutes: 5 });
+
+        let start = r.d.now();
+        let mut i = item("sched", &["y.com"]);
+        i.schedule = stillwater_core::Schedule::Cycle(stillwater_core::schedule::Cycle {
+            start,
+            work_minutes: 10,
+            break_minutes: 10,
+            rounds: 1,
+        });
+        let mut lock =
+            Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}"));
+        lock.hold_while_active = true;
+        i.lock = Some(lock);
+        let id = r.create(i);
+        let t = LockTarget::Item(id);
+        assert!(matches!(
+            r.ok(R::RequestUnlock { target: t }),
+            Reply::Unlock(UnlockInfo::Needs {
+                needs: LockNeeds::OutsideSchedule
+            })
+        ));
+        r.advance(11 * 60);
+        assert!(matches!(
+            r.ok(R::RequestUnlock { target: t }),
+            Reply::Unlock(UnlockInfo::Code { .. })
+        ));
+    }
+
+    #[test]
+    fn autostart_turns_an_item_on() {
+        let mut r = Rig::new();
+        // The rig starts on Friday 2027-01-15 08:00 UTC.
+        let mut i = item("morning", &["x.com"]);
+        i.enabled = false;
+        i.autostart = vec![stillwater_core::item::Autostart::Daily {
+            time: 8 * 60 + 5,
+            days: vec![4],
+            minutes: 30,
+        }];
+        let id = r.create(i);
+        r.advance(60);
+        assert!(matches!(r.get(id).status, ItemStatus::Disabled));
+        r.advance(4 * 60 + 1);
+        assert!(r.get(id).status.is_blocking());
+        assert!(r.get(id).item.ends_at.is_some());
+        r.advance(31 * 60);
+        assert!(matches!(r.get(id).status, ItemStatus::Finished));
+    }
+
+    #[test]
+    fn pause_limit_and_delay() {
+        let mut r = Rig::new();
+        let id = r.create(item("p", &["x.com"]));
+        let Reply::Settings { mut settings } = r.ok(R::GetSettings) else {
+            unreachable!()
+        };
+        settings.pause_limit_per_day = 2;
+        settings.pause_delay_secs = 60;
+        r.ok(R::UpdateSettings { settings });
+        r.ok(R::Pause { id, minutes: 5 });
+        // Still blocking during the delay, paused after it.
+        assert!(r.get(id).status.is_blocking());
+        r.advance(61);
+        assert!(matches!(r.get(id).status, ItemStatus::Paused { .. }));
+        r.ok(R::Pause { id, minutes: 5 });
+        assert_eq!(r.err(R::Pause { id, minutes: 5 }), ErrorCode::BadRequest);
+    }
+
+    #[test]
     fn cooldown_lock_flow() {
         let mut r = Rig::new();
         let mut i = item("cool", &["x.com"]);
@@ -2107,6 +2356,7 @@ mod tests {
                 relock_secs: 60,
             },
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         let id = r.create(i);
         let t = LockTarget::Item(id);
@@ -2143,6 +2393,7 @@ mod tests {
         i.lock = Some(Lock {
             kind: LockKind::Friend,
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         let id = r.create(i);
         // In use: cannot be replaced without the current password.
@@ -2180,6 +2431,7 @@ mod tests {
                     .unwrap_or(r.now()),
             },
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         let jd = r.create(j);
         let tj = LockTarget::Item(jd);
@@ -2342,6 +2594,7 @@ mod tests {
                     .unwrap_or(r.now()),
             },
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         r.create(i);
         r.create(item("free", &["y.com"]));
@@ -2366,6 +2619,7 @@ mod tests {
             protection_lock: Some(Lock {
                 kind: LockKind::Code { length: 8 },
                 state: stillwater_core::LockState::default(),
+                hold_while_active: false,
             }),
             ..Settings::default()
         };
@@ -2531,6 +2785,7 @@ mod tests {
         locked.lock = Some(Lock {
             kind: LockKind::Code { length: 8 },
             state: stillwater_core::LockState::default(),
+            hold_while_active: false,
         });
         let lid = r.create(locked);
         r.create(item("free", &["x.com"]));
@@ -2561,6 +2816,7 @@ mod tests {
             protection_lock: Some(Lock {
                 kind: LockKind::Code { length: 8 },
                 state: stillwater_core::LockState::default(),
+                hold_while_active: false,
             }),
             ..Settings::default()
         };

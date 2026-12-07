@@ -12,9 +12,10 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V1 | Exceptions for normal blocks in the editor; app picker (installed / running); export a block's list | Cold Turkey, DigitalZen |
 | V1 | Per-block action: redirect or overlay for sites, close or minimise for apps | DigitalZen |
 | V1.5 | Adult lists in two strengths (everyday `preset:adult`, complete `preset:adult-mega` from StevenBlack/hosts, refreshed weekly) and your own web blocklists (`preset:custom-NAME`) | Cold Turkey, DigitalZen |
-| V2 | Locks: restart lock, your-own-password lock, schedule lock, "no unlocking during active hours" | Cold Turkey, DigitalZen |
-| V2 | Pause friction: daily pause limit and a delay before a pause starts | DigitalZen |
-| V2 | Autostart: at sign-in / wake, once at a set time, daily at a time on chosen days | Cold Turkey 4.6 |
+| V2 ✅ | Locks: restart lock, schedule lock, "never unlock while in force" (your-own-password lock still to do) | Cold Turkey, DigitalZen |
+| V2 ✅ | Pause friction: daily pause limit and a delay before a pause starts | DigitalZen |
+| V2 ✅ | Autostart: at sign-in, daily at a time on chosen days, once (CLI); wake still to do | Cold Turkey 4.6 |
+| V3 ✅ | Gentle prompts for apps: the app is paused and the prompt pops up over it | Curbox |
 | V3 ✅ | Allowances in minutes or hours per day, week or month | Cold Turkey 4.6 |
 | V3 ✅ | Gentle prompts in front of an allowance: wait (seconds to days), state your intent (40 characters by default), visit length, visits per day, wait between visits; a full block wins over a prompt | Curbox |
 | V3 ✅ | Week view of all blocks | Cold Turkey |

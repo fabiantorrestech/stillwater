@@ -257,6 +257,12 @@ def run_unlock(parent: Gtk.Window | None, client: Client, target: dict[str, Any]
     if t == "start_cooldown":
         message(parent, "Cooldown started", f"This lock opens in {model.fmt_minutes(needs['wait_secs'] // 60)}. Come back then.")
         return False
+    if t == "restart":
+        message(parent, "Restart to unlock", "This lock opens after the computer has been restarted. Restart, then try again.")
+        return False
+    if t == "outside_schedule":
+        message(parent, "Not while it is in force", "This lock only opens when the block's schedule is not active. Try again after it ends.")
+        return False
     if t == "wait":
         until = model.parse_time(needs["until"])
         message(parent, "Still cooling down", f"This lock opens at {model.fmt_clock(until, datetime.now(timezone.utc))}.")
@@ -704,11 +710,64 @@ class ItemEditor(Gtk.Dialog):
         g.attach(pbox, 1, row, 1, 1)
         row += 1
 
+        # Autostart
+        rules = list((item or {}).get("autostart", []))
+        signin = next((r for r in rules if r["type"] == "sign_in"), None)
+        daily = next((r for r in rules if r["type"] == "daily"), None)
+        self._other_autostart = [r for r in rules if r is not signin and r is not daily]
+        abox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        r1 = Gtk.Box(spacing=6)
+        self.as_signin = Gtk.CheckButton(label="When I sign in, for", active=signin is not None)
+        self.as_signin_min = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.as_signin_min.set_value(signin["minutes"] if signin else 60)
+        for w in (self.as_signin, self.as_signin_min, Gtk.Label(label="minutes")):
+            r1.add(w)
+        abox.add(r1)
+        r2 = Gtk.Box(spacing=6)
+        self.as_daily = Gtk.CheckButton(label="Every", active=daily is not None)
+        r2.add(self.as_daily)
+        days_box = Gtk.Box(spacing=0)
+        days_box.get_style_context().add_class("linked")
+        self.as_days: list[Gtk.ToggleButton] = []
+        on_days = set(daily["days"]) if daily else {0, 1, 2, 3, 4}
+        for n, d in enumerate(model.DAYS):
+            b = Gtk.ToggleButton(label=d[:2].title(), active=n in on_days)
+            days_box.add(b)
+            self.as_days.append(b)
+        r2.add(days_box)
+        r2.add(Gtk.Label(label="at"))
+        t = daily["time"] if daily else 9 * 60
+        self.as_time = Gtk.Entry(text=f"{t // 60:02d}:{t % 60:02d}", width_chars=6, max_length=5)
+        r2.add(self.as_time)
+        r2.add(Gtk.Label(label="for"))
+        self.as_daily_min = Gtk.SpinButton.new_with_range(1, 1440, 15)
+        self.as_daily_min.set_value(daily["minutes"] if daily else 120)
+        r2.add(self.as_daily_min)
+        r2.add(Gtk.Label(label="minutes"))
+        abox.add(r2)
+        ah = Gtk.Label(
+            label="The block turns itself on at these times and off again afterwards. Leave it switched off in the list. "
+            "If the computer was off at the start time, it still turns on for what is left of the time.",
+            xalign=0, wrap=True, max_width_chars=60,
+        )
+        ah.get_style_context().add_class("dim-label")
+        abox.add(ah)
+        g.attach(label("Autostart"), 0, row, 1, 1)
+        g.attach(abox, 1, row, 1, 1)
+        row += 1
+
         # Lock
         lock = (item or {}).get("lock")
         kind = lock["kind"]["type"] if lock else "none"
         self.lock = Gtk.ComboBoxText()
-        for k, t in (("none", "No lock"), ("code", "Random code to type"), ("cooldown", "Cooldown (wait before unlocking)"), ("friend", "Friend password")):
+        for k, t in (
+            ("none", "No lock"),
+            ("code", "Random code to type"),
+            ("cooldown", "Cooldown (wait before unlocking)"),
+            ("friend", "Friend password"),
+            ("restart", "Restart the computer to unlock"),
+            ("outside_schedule", "Only unlocks outside its schedule"),
+        ):
             self.lock.append(k, t)
         if kind == "until":
             self.lock.append("until", model.lock_text(lock))
@@ -730,6 +789,10 @@ class ItemEditor(Gtk.Dialog):
         self.lock.connect("changed", lambda _w: self._lock_changed())
         g.attach(label("Lock"), 0, row, 1, 1)
         g.attach(lbox, 1, row, 1, 1)
+        row += 1
+        self.lock_hold = Gtk.CheckButton(label="Never unlock while this block is in force (only between its scheduled times)")
+        self.lock_hold.set_active(bool(lock and lock.get("hold_while_active")))
+        g.attach(self.lock_hold, 1, row, 1, 1)
         row += 1
         lh = Gtk.Label(
             label="A lock stops you loosening this block (removing sites, pausing, deleting) until it is opened. You can always add more.",
@@ -789,6 +852,8 @@ class ItemEditor(Gtk.Dialog):
         k = self.lock.get_active_id()
         self.code_box.set_visible(k == "code")
         self.wait_box.set_visible(k == "cooldown")
+        if hasattr(self, "lock_hold"):
+            self.lock_hold.set_sensitive(k not in ("none", "outside_schedule", "until"))
 
     def _import(self, _b: Gtk.Button) -> None:
         fc = Gtk.FileChooserNative.new("Import a blocklist", self, Gtk.FileChooserAction.OPEN, "Import", "Cancel")
@@ -856,10 +921,30 @@ class ItemEditor(Gtk.Dialog):
         else:
             lk = model.lock_kind(k, length=int(self.code_len.get_value()), wait_minutes=int(self.wait.get_value()))
             if old and lk and old["kind"] == lk["kind"]:
-                lk = old
+                lk = dict(old)
+            if lk is not None:
+                lk["hold_while_active"] = self.lock_hold.get_active() and k != "outside_schedule"
             if lk is None:
                 new.pop("lock", None)
             else:
                 new["lock"] = lk
         new["reminders"] = [r.strip() for r in self.reminders.get_text().split(";") if r.strip()]
+        rules = list(self._other_autostart)
+        if self.as_signin.get_active():
+            rules.append({"type": "sign_in", "minutes": int(self.as_signin_min.get_value())})
+        if self.as_daily.get_active():
+            days = [n for n, b in enumerate(self.as_days) if b.get_active()]
+            hm = model.parse_hhmm(self.as_time.get_text())
+            if not days:
+                raise ValueError("pick at least one day for the autostart")
+            if hm is None:
+                raise ValueError("the autostart time must look like 09:00")
+            if True:
+                rules.append({"type": "daily", "time": hm, "days": days, "minutes": int(self.as_daily_min.get_value())})
+        if rules:
+            new["autostart"] = rules
+            if not self.item:
+                new["enabled"] = False
+        else:
+            new.pop("autostart", None)
         return new

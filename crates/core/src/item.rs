@@ -123,6 +123,9 @@ pub struct BlockItem {
     pub ends_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_until: Option<Timestamp>,
+    /// A requested pause starts here (pause delay); blocks until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_from: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<Lock>,
     /// Shown on the block page ("Instead, try…").
@@ -139,6 +142,96 @@ pub struct BlockItem {
     /// came to do and let you in for a while.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompt>,
+    /// When the item turns itself on, and for how long.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autostart: Vec<Autostart>,
+}
+
+/// Turns an item on by itself for a while.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Autostart {
+    /// When you sign in.
+    SignIn { minutes: u32 },
+    /// At a time of day (minutes after midnight) on some weekdays
+    /// (0 = Monday). If the computer was off then, it still starts later
+    /// within the window.
+    Daily {
+        time: u16,
+        days: Vec<u8>,
+        minutes: u32,
+    },
+    /// Once, at a set time.
+    Once { at: Timestamp, minutes: u32 },
+}
+
+/// Longest autostart run.
+pub const MAX_AUTOSTART_MINUTES: u32 = 24 * 60;
+
+impl Autostart {
+    pub fn minutes(&self) -> u32 {
+        match self {
+            Self::SignIn { minutes } | Self::Daily { minutes, .. } | Self::Once { minutes, .. } => {
+                *minutes
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.minutes() == 0 || self.minutes() > MAX_AUTOSTART_MINUTES {
+            return Err(PolicyError::Item(
+                "an autostart runs for 1 minute to 24 hours".into(),
+            ));
+        }
+        if let Self::Daily { time, days, .. } = self
+            && (*time >= 24 * 60 || days.is_empty() || days.iter().any(|d| *d > 6))
+        {
+            return Err(PolicyError::Item(
+                "a daily autostart needs a time and at least one day".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// For timed rules: the window `[start, end)` that covers `now` and
+    /// started after `last` (the previous firing), if any.
+    pub fn due(
+        &self,
+        now: &jiff::Zoned,
+        last: Option<Timestamp>,
+    ) -> Option<(Timestamp, Timestamp)> {
+        let mins = jiff::SignedDuration::from_mins(i64::from(self.minutes()));
+        let ts = now.timestamp();
+        let fits = |start: Timestamp| {
+            let end = start.checked_add(mins).ok()?;
+            (start <= ts && ts < end && last.is_none_or(|l| l < start)).then_some((start, end))
+        };
+        match self {
+            Self::SignIn { .. } => None,
+            Self::Once { at, .. } => fits(*at),
+            Self::Daily { time, days, .. } => {
+                // Today's and yesterday's start (a window can cross midnight).
+                (0..2).find_map(|back| {
+                    let date = now.date().checked_sub(jiff::Span::new().days(back)).ok()?;
+                    let wd = u8::try_from(date.weekday().to_monday_zero_offset()).ok()?;
+                    if !days.contains(&wd) {
+                        return None;
+                    }
+                    let start = date
+                        .at(
+                            i8::try_from(time / 60).ok()?,
+                            i8::try_from(time % 60).ok()?,
+                            0,
+                            0,
+                        )
+                        .to_zoned(now.time_zone().clone())
+                        .ok()?
+                        .timestamp();
+                    fits(start)
+                })
+            }
+        }
+    }
 }
 
 /// A gentle prompt in front of an item's allowance.
@@ -220,12 +313,14 @@ impl BlockItem {
             allowance: Allowance::None,
             ends_at: None,
             paused_until: None,
+            pause_from: None,
             lock: None,
             reminders: Vec::new(),
             created_at: None,
             web_action: WebAction::Redirect,
             app_action: AppAction::Auto,
             prompt: None,
+            autostart: Vec::new(),
         }
     }
 
@@ -236,8 +331,38 @@ impl BlockItem {
     }
 
     /// Whether a lock currently prevents loosening this item.
-    pub fn is_locked(&self, now: Timestamp) -> bool {
-        !self.is_finished(now) && self.lock.as_ref().is_some_and(|l| !l.is_open(now))
+    pub fn is_locked(&self, now: Timestamp, tz: &jiff::tz::TimeZone) -> bool {
+        !self.is_finished(now)
+            && self
+                .lock_needs(now, tz)
+                .is_some_and(|n| !matches!(n, crate::lock::LockNeeds::Open { .. }))
+    }
+
+    /// What this item's lock needs to open, taking the schedule into
+    /// account. `None` without a lock.
+    pub fn lock_needs(
+        &self,
+        now: Timestamp,
+        tz: &jiff::tz::TimeZone,
+    ) -> Option<crate::lock::LockNeeds> {
+        use crate::lock::{LockKind, LockNeeds};
+        let lock = self.lock.as_ref()?;
+        let in_force = || {
+            self.enabled
+                && !self.is_finished(now)
+                && self.schedule.is_active(&now.to_zoned(tz.clone()))
+        };
+        if lock.kind == LockKind::OutsideSchedule {
+            return Some(if in_force() {
+                LockNeeds::OutsideSchedule
+            } else {
+                LockNeeds::Open { until: None }
+            });
+        }
+        if lock.hold_while_active && in_force() {
+            return Some(LockNeeds::OutsideSchedule);
+        }
+        Some(lock.needs(now))
     }
 
     pub fn validate(&self) -> Result<(), PolicyError> {
@@ -246,6 +371,12 @@ impl BlockItem {
         }
         if let Some(p) = &self.prompt {
             p.validate()?;
+        }
+        if self.autostart.len() > 16 {
+            return Err(PolicyError::Item("at most 16 autostart rules".into()));
+        }
+        for a in &self.autostart {
+            a.validate()?;
         }
         if let Some(k) = self
             .web
@@ -333,7 +464,16 @@ pub struct Settings {
     /// Each is used as `preset:custom-NAME`.
     #[serde(default)]
     pub custom_lists: BTreeSet<CustomList>,
+    /// Pauses allowed per day across all blocks; 0 = no limit.
+    #[serde(default)]
+    pub pause_limit_per_day: u32,
+    /// A pause starts this long after it is asked for.
+    #[serde(default)]
+    pub pause_delay_secs: u32,
 }
+
+/// Longest pause delay.
+pub const MAX_PAUSE_DELAY_SECS: u32 = 60 * 60;
 
 /// A blocklist from the web (plain domains or hosts-file format).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -467,6 +607,8 @@ impl Default for Settings {
             usage_hud: true,
             min_intent_chars: DEFAULT_MIN_INTENT_CHARS,
             custom_lists: BTreeSet::new(),
+            pause_limit_per_day: 0,
+            pause_delay_secs: 0,
         }
     }
 }
@@ -529,6 +671,43 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_windows() {
+        let z = |s: &str| -> jiff::Zoned {
+            format!("{s}[UTC]")
+                .parse()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        // Weekdays at 23:30 for 60 minutes.
+        let a = Autostart::Daily {
+            time: 23 * 60 + 30,
+            days: vec![0, 1, 2, 3, 4],
+            minutes: 60,
+        };
+        // 2027-01-15 is a Friday.
+        let (start, end) = a
+            .due(&z("2027-01-15T23:45"), None)
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(start, z("2027-01-15T23:30").timestamp());
+        assert_eq!(end, z("2027-01-16T00:30").timestamp());
+        // Past midnight, still yesterday's (Friday's) window.
+        assert!(a.due(&z("2027-01-16T00:10"), None).is_some());
+        // Already fired for it.
+        assert!(a.due(&z("2027-01-16T00:10"), Some(start)).is_none());
+        // Saturday's start does not count.
+        assert!(a.due(&z("2027-01-16T23:40"), None).is_none());
+        assert!(a.due(&z("2027-01-15T23:00"), None).is_none());
+        assert!(
+            Autostart::Daily {
+                time: 0,
+                days: vec![],
+                minutes: 5
+            }
+            .validate()
+            .is_err()
+        );
+    }
 
     #[test]
     fn v1_adult_preset_becomes_mega() {

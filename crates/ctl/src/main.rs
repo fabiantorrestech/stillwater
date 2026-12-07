@@ -54,7 +54,7 @@ enum Cmd {
         duration: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// none | until | code[:LEN] | cooldown:DURATION | friend. Timed blocks default to `until`.
+        /// none | until | code[:LEN] | cooldown:DURATION | friend | restart | schedule; add +hold to never open while the block is in force. Timed blocks default to `until`.
         #[arg(long)]
         lock: Option<String>,
         /// Allowed time before blocking, e.g. 30 (minutes), 45m, 2h. Per day
@@ -91,6 +91,10 @@ enum Cmd {
         /// What to do with blocked apps: auto | close | minimize.
         #[arg(long, value_parser = ["auto", "close", "minimize"])]
         apps: Option<String>,
+        /// Turn the block on by itself (it starts off): `signin/30m`,
+        /// `mon-fri@09:00/2h`. Repeat for several.
+        #[arg(long)]
+        autostart: Vec<String>,
     },
     /// Website lists downloaded from the web: the complete adult list and
     /// your own (use them as `preset:NAME`).
@@ -472,6 +476,9 @@ fn parse_duration(s: &str) -> Result<SignedDuration> {
 }
 
 fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
+    let (spec, hold) = spec
+        .strip_suffix("+hold")
+        .map_or((spec, false), |s| (s, true));
     let (kind, arg) = spec
         .split_once(':')
         .map_or((spec, None), |(k, a)| (k, Some(a)));
@@ -498,11 +505,44 @@ fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
             }
         }
         "friend" => LockKind::Friend,
+        "restart" => LockKind::Restart,
+        "schedule" => LockKind::OutsideSchedule,
         other => bail!(
-            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION or friend"
+            "unknown lock {other:?}; use none, until, code[:LEN], cooldown:DURATION, friend, restart or schedule (add +hold to never open while the block is in force)"
         ),
     };
-    Ok(Some(Lock::new(kind)?))
+    let mut lock = Lock::new(kind)?;
+    lock.hold_while_active = hold;
+    Ok(Some(lock))
+}
+
+fn parse_autostart(s: &str) -> Result<stillwater_core::item::Autostart> {
+    use stillwater_core::item::Autostart;
+    let (when, len) = s
+        .rsplit_once('/')
+        .ok_or_else(|| anyhow!("--autostart wants WHEN/LENGTH, e.g. signin/30m or mon-fri@09:00/2h"))?;
+    let minutes = u32::try_from(parse_duration(len)?.as_mins()).unwrap_or(0);
+    if when == "signin" {
+        return Ok(Autostart::SignIn { minutes });
+    }
+    let (days, time) = when
+        .split_once('@')
+        .ok_or_else(|| anyhow!("--autostart wants DAYS@HH:MM, e.g. mon-fri@09:00"))?;
+    let (h, m) = time
+        .split_once(':')
+        .ok_or_else(|| anyhow!("time must be HH:MM"))?;
+    let (h, m): (u16, u16) = (h.parse()?, m.parse()?);
+    if h > 23 || m > 59 {
+        bail!("time must be HH:MM");
+    }
+    Ok(Autostart::Daily {
+        time: h * 60 + m,
+        days: parse_days(days)?
+            .into_iter()
+            .filter_map(|d| u8::try_from(d).ok())
+            .collect(),
+        minutes,
+    })
 }
 
 fn parse_days(s: &str) -> Result<Vec<usize>> {
@@ -639,7 +679,7 @@ fn join(it: impl Iterator<Item = String>) -> String {
 }
 
 fn lock_text(l: Option<&Lock>) -> String {
-    match l.map(|l| &l.kind) {
+    let text: String = match l.map(|l| &l.kind) {
         None => "none".into(),
         Some(LockKind::Code { length }) => format!("code ({length} characters)"),
         Some(LockKind::Cooldown { wait_secs, .. }) => {
@@ -647,6 +687,13 @@ fn lock_text(l: Option<&Lock>) -> String {
         }
         Some(LockKind::Until { at }) => format!("until {}", fmt_time(*at)),
         Some(LockKind::Friend) => "friend password".into(),
+        Some(LockKind::Restart) => "restart the computer".into(),
+        Some(LockKind::OutsideSchedule) => "only outside its schedule".into(),
+    };
+    if l.is_some_and(|l| l.hold_while_active) {
+        format!("{text}, never while in force")
+    } else {
+        text
     }
 }
 
@@ -672,6 +719,29 @@ fn print_view(v: &ItemView) {
             ""
         },
     );
+    for a in &i.autostart {
+        use stillwater_core::item::Autostart;
+        let len = fmt_minutes(a.minutes() as usize);
+        match a {
+            Autostart::SignIn { .. } => println!("    autostart: at sign-in, for {len}"),
+            Autostart::Daily { time, days, .. } => {
+                const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+                let d: Vec<&str> = days
+                    .iter()
+                    .filter_map(|d| NAMES.get(usize::from(*d)).copied())
+                    .collect();
+                println!(
+                    "    autostart: {} at {:02}:{:02}, for {len}",
+                    d.join(" "),
+                    time / 60,
+                    time % 60
+                );
+            }
+            Autostart::Once { at, .. } => {
+                println!("    autostart: once at {}, for {len}", fmt_time(*at));
+            }
+        }
+    }
     let mut how = Vec::new();
     if i.web_action == stillwater_core::item::WebAction::Overlay {
         how.push("pages covered by an overlay");
@@ -829,6 +899,14 @@ fn unlock(c: &mut Client, target: LockTarget) -> Result<()> {
                 })?;
                 println!("Unlocked for 5 minutes.");
             }
+            LockNeeds::Restart => {
+                println!("Locked until the computer restarts. Restart, then try again.");
+            }
+            LockNeeds::OutsideSchedule => {
+                println!(
+                    "Locked while this block is in force. Try again once its schedule is over."
+                );
+            }
             LockNeeds::Code { .. } | LockNeeds::StartCooldown { .. } => {
                 bail!("unexpected lock state; try again")
             }
@@ -942,6 +1020,7 @@ fn run() -> Result<()> {
             pomodoro,
             overlay,
             apps,
+            autostart,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
             if overlay {
@@ -973,6 +1052,12 @@ fn run() -> Result<()> {
             }
             if let Some(p) = prompt {
                 item.prompt = Some(parse_prompt(&p, !no_intent)?);
+            }
+            for a in &autostart {
+                item.autostart.push(parse_autostart(a)?);
+            }
+            if !item.autostart.is_empty() {
+                item.enabled = false;
             }
             if let Some(r) = rotate {
                 let (a, b) = r

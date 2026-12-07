@@ -77,9 +77,9 @@ fn lock_change(old: Option<&Lock>, new: Option<&Lock>) -> Change {
         (None, Some(_)) => Change::Tighten,
         (Some(_), None) => Change::Loosen,
         (Some(a), Some(b)) => {
-            if a.kind == b.kind {
+            if a.kind == b.kind && a.hold_while_active == b.hold_while_active {
                 Change::Neutral
-            } else if Lock::is_at_least_as_strong(&b.kind, &a.kind) {
+            } else if Lock::stronger_or_equal(b, a) {
                 Change::Tighten
             } else {
                 Change::Loosen
@@ -175,6 +175,14 @@ pub fn classify_item_update(old: &BlockItem, new: &BlockItem, now: Timestamp) ->
         .join(opt_time_later_is_tighter(old.ends_at, new.ends_at))
         .join(paused)
         .join(lock_change(old.lock.as_ref(), new.lock.as_ref()))
+        // More ways to turn on only tighten; dropping one loosens.
+        .join(if old.autostart == new.autostart {
+            Change::Neutral
+        } else if old.autostart.iter().all(|a| new.autostart.contains(a)) {
+            Change::Tighten
+        } else {
+            Change::Loosen
+        })
 }
 
 fn image_filter_change(old: &crate::item::ImageFilter, new: &crate::item::ImageFilter) -> Change {
@@ -229,6 +237,11 @@ pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
         .join(grow_set(&old.custom_lists, &new.custom_lists))
         .join(image_filter_change(&old.image_filter, &new.image_filter))
         .join(warn)
+        .join(stricter_limit(
+            old.pause_limit_per_day,
+            new.pause_limit_per_day,
+        ))
+        .join(more(old.pause_delay_secs, new.pause_delay_secs))
         .join(if new.min_intent_chars >= old.min_intent_chars {
             if new.min_intent_chars == old.min_intent_chars {
                 Change::Neutral
@@ -240,9 +253,35 @@ pub fn classify_settings_update(old: &Settings, new: &Settings) -> Change {
         })
 }
 
+/// A higher number is stricter.
+fn more(old: u32, new: u32) -> Change {
+    match new.cmp(&old) {
+        std::cmp::Ordering::Equal => Change::Neutral,
+        std::cmp::Ordering::Greater => Change::Tighten,
+        std::cmp::Ordering::Less => Change::Loosen,
+    }
+}
+
+/// A limit where 0 means none: a lower non-zero number is stricter.
+fn stricter_limit(old: u32, new: u32) -> Change {
+    let key = |v: u32| if v == 0 { u32::MAX } else { v };
+    more(key(new), key(old))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_friction() {
+        assert_eq!(stricter_limit(0, 3), Change::Tighten);
+        assert_eq!(stricter_limit(3, 2), Change::Tighten);
+        assert_eq!(stricter_limit(3, 0), Change::Loosen);
+        assert_eq!(stricter_limit(3, 5), Change::Loosen);
+        assert_eq!(stricter_limit(0, 0), Change::Neutral);
+        assert_eq!(more(0, 60), Change::Tighten);
+        assert_eq!(more(60, 0), Change::Loosen);
+    }
     use crate::allowance::Allowance;
     use crate::engine::{PageVerdict, PresetLibrary, evaluate, page_verdict};
     use crate::item::{ItemId, State};

@@ -8,7 +8,7 @@ The enforcement runs as a root service. While a block is locked, the account you
 
 - **Websites:** domains, wildcards (`*.example.com`), path prefixes (`youtube.com/shorts`), regular expressions (`re:…`), keywords in the address or title (`kw:casino`), YouTube channels (`yt:@handle`) and preset lists (`preset:social`, `preset:gambling` and others).
 - **Adult content, two strengths:** `preset:adult` is the everyday list (about 100 of the biggest adult sites plus adult words in addresses, searches and titles); `preset:adult-mega` is everything in [StevenBlack/hosts' porn list](https://github.com/StevenBlack/hosts/blob/master/alternates/porn/readme.md) (tens of thousands of domains), downloaded by the daemon and refreshed weekly, plus the everyday list.
-- **Allowances and gentle prompts:** allow a block for so many minutes or hours a day, week or month (`--daily 2h --per week`). Put a gentle prompt in front of an allowance (`--daily 1h --prompt 30s/15m/3/2h`): the block page makes you wait (seconds to days; leave and come back, the wait keeps running), asks what you came to do (at least 40 characters by default, changeable in Settings), lets you in for up to the visit length, a set number of times a day, with a wait between visits. Only time actually on the site uses the allowance. A block set to "blocked the whole time" ignores its prompt: the stricter rule wins. Apps under a prompt are opened from the block's ▶ button or `stillwaterctl session start`.
+- **Allowances and gentle prompts:** allow a block for so many minutes or hours a day, week or month (`--daily 2h --per week`). Put a gentle prompt in front of an allowance (`--daily 1h --prompt 30s/15m/3/2h`): the block page makes you wait (seconds to days; leave and come back, the wait keeps running), asks what you came to do (at least 40 characters by default, changeable in Settings), lets you in for up to the visit length, a set number of times a day, with a wait between visits. Only time actually on the site uses the allowance. A block set to "blocked the whole time" ignores its prompt: the stricter rule wins. An app under a prompt is paused when you open it and the prompt pops up over it: answer and it carries on, or choose Never mind and it closes. (This needs the Stillwater tray running; waits over 5 minutes close the app and tell you how long is left.)
 - **Week view:** Blocks → Week shows when every block is in force this week (days across, hours down, like Cold Turkey; blocked, allowance, behind a prompt), with a line for now.
 - **On-screen readout:** a see-through, click-through panel with time used and left and the intent you typed. Hold Ctrl+Shift to drag it; font, sizes, colours, width and alignment are in Settings → Readout appearance.
 - **Your own blocklists:** add any https list of domains or hosts file (`stillwaterctl lists add NAME URL`, or Settings → Blocklists from the web) and use it as `preset:custom-NAME`. It is kept up to date weekly; removing one needs the settings lock open.
@@ -26,6 +26,8 @@ The enforcement runs as a root service. While a block is locked, the account you
 - **When a block applies:** always; on a weekly schedule; with a daily allowance ("30 minutes a day, then block"); or rotating ("10 minutes on, 50 off").
   - Allowance is only counted while you are actually using the site or app.
   - It is not counted while you are idle, unless audio is playing.
+- **Autostart:** a block can turn itself on at sign-in or every chosen weekday at a set time, for a set length (`--autostart signin/30m --autostart mon-fri@09:00/2h`). If the computer was off at the start time, it still turns on for what is left.
+- **Pause limits:** Settings → Pauses caps pauses per day and can make a pause start only after a delay.
 - **Focus sessions:** block for N minutes, Pomodoro (blocked while you work, open during breaks), and a stopwatch. You get a warning before a scheduled block starts.
 - **Locks:**
 
@@ -35,6 +37,10 @@ The enforcement runs as a root service. While a block is locked, the account you
   | Cooldown | After a wait you choose |
   | Until | Not before a set time |
   | Friend password | Someone you trust types it in |
+  | Restart | Only after the computer has been restarted |
+  | Outside schedule | Only while the block's schedule is not active |
+
+  - Any lock can also be set to never open while its block is in force (`--lock code:32+hold`).
 
   - The friend password is either your own (17 characters or more) or a generated one of 32, 64 or 128 characters, shown once.
   - The friend password can optionally open every lock.
