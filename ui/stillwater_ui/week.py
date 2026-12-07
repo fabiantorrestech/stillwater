@@ -50,7 +50,13 @@ class WeekView(Gtk.Box):
         self.area.set_has_tooltip(True)
         self.area.connect("query-tooltip", self._tooltip)
         self.add(self.area)
-        key = Gtk.Box(spacing=14)
+        key = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=5, column_spacing=14)
+        renew = Gtk.Box(spacing=6)
+        rl = Gtk.DrawingArea()
+        rl.set_size_request(4, 14)
+        rl.connect("draw", lambda _w, cr: (cr.set_source_rgb(0.88, 0.55, 0.2), cr.paint()))
+        renew.add(rl)
+        renew.add(Gtk.Label(label="Weekly allowances renew", xalign=0))
         for k in ("blocked", "allowance", "prompt", "open"):
             box = Gtk.Box(spacing=6)
             sw = Gtk.DrawingArea()
@@ -59,6 +65,7 @@ class WeekView(Gtk.Box):
             box.add(sw)
             box.add(Gtk.Label(label=model.WEEK_KIND_TEXT[k], xalign=0))
             key.add(box)
+        key.add(renew)
         self.add(key)
         self.legend = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=2, column_spacing=12)
         self.add(self.legend)
@@ -193,6 +200,20 @@ class WeekView(Gtk.Box):
                 else:
                     label = f"{h % 12 or 12} {'AM' if h < 12 else 'PM'}"
                 text(4, y - 6, label, 0.6)
+        # Where weekly allowances renew (Settings > Display), if not the
+        # first column's edge.
+        for d in range(7):
+            day = start + timedelta(days=d)
+            # During a change of day the current week is stretched: no
+            # renewal before it ends.
+            if day.weekday() == model.RENEW_DAY and not (model.RENEW_AFTER and day.date().isoformat() < model.RENEW_AFTER):
+                x = LABEL_W + d * col_w
+                cr.set_source_rgba(0.88, 0.55, 0.2, 0.95)
+                cr.set_line_width(3 if d else 2)
+                cr.move_to(x + (1.5 if d == 0 else 0), HEADER_H - 2)
+                cr.line_to(x + (1.5 if d == 0 else 0), HEADER_H + grid_h)
+                cr.stroke()
+                self.renew_x = x
         # Lane numbers (as in the list below) under each day, when they fit.
         if lane_w >= 10 and len(self.items) > 1:
             layout.set_font_description(Pango.FontDescription("Sans 6"))

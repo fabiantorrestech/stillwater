@@ -1291,6 +1291,134 @@ class AllowanceTimes(Gtk.Box):
         return sched
 
 
+class ReentryBox(Gtk.Box):
+    """Waits between entries: "Prevent re-entry for X from the last entry",
+    and optionally "each re-entry adds Y to the wait" until the day or the
+    current time slot is over."""
+
+    def __init__(self, reentry: dict[str, Any] | None) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=24)
+        r = reentry or {}
+        self.on = Gtk.CheckButton(label="Prevent re-entry for", active=bool(reentry))
+        n, unit = model.split_secs(int(r.get("wait_secs", 1800)), ("sec", "min", "hours", "days"))
+        self.wait = Gtk.SpinButton.new_with_range(1, model.MAX_PROMPT_WAIT_SECS, 1)
+        self.wait.set_value(n)
+        self.wait_unit = Gtk.ComboBoxText()
+        for u in ("sec", "min", "hours", "days"):
+            self.wait_unit.append(u, model.SECS_UNIT_NAMES[u])
+        self.wait_unit.set_active_id(unit)
+        row1 = Gtk.Box(spacing=6)
+        for w in (self.on, self.wait, self.wait_unit, Gtk.Label(label="from the last entry")):
+            row1.add(w)
+        self.add(row1)
+        self.add_on = Gtk.CheckButton(label="Until", active=bool(r.get("add_secs")))
+        self.reset = Gtk.ComboBoxText()
+        self.reset.append("day", "the day is")
+        self.reset.append("slots", "these time slots are")
+        self.reset.set_active_id(r.get("reset", "day"))
+        n2, unit2 = model.split_secs(int(r.get("add_secs") or 900), ("sec", "min", "hours"))
+        self.add_n = Gtk.SpinButton.new_with_range(1, 86400, 1)
+        self.add_n.set_value(n2)
+        self.add_unit = Gtk.ComboBoxText()
+        for u in ("sec", "min", "hours"):
+            self.add_unit.append(u, model.SECS_UNIT_NAMES[u])
+        self.add_unit.set_active_id(unit2)
+        row2 = Gtk.Box(spacing=6, margin_start=24)
+        for w in (self.add_on, self.reset, Gtk.Label(label="finished, each re-entry adds"), self.add_n, self.add_unit,
+                  Gtk.Label(label="to the wait")):
+            row2.add(w)
+        self.add(row2)
+        self.row2 = row2
+        hint = Gtk.Label(
+            label="An entry is a visit through the prompt, a stretch of use (it ends after a minute without using it), "
+            "or an allowed round of Rotate. With +Y, the waits grow: X, X+Y, X+2Y…",
+            xalign=0, wrap=True, max_width_chars=60, margin_start=24,
+        )
+        hint.get_style_context().add_class("dim-label")
+        self.add(hint)
+        for w in (self.on, self.add_on):
+            w.connect("toggled", lambda _w: self._sync())
+        self._sync()
+
+    def _sync(self) -> None:
+        on = self.on.get_active()
+        for w in (self.wait, self.wait_unit):
+            w.set_sensitive(on)
+        self.row2.set_sensitive(on)
+        for w in (self.reset, self.add_n, self.add_unit):
+            w.set_sensitive(on and self.add_on.get_active())
+
+    def result(self) -> dict[str, Any] | None:
+        if not self.on.get_active():
+            return None
+        wait = model.join_secs(int(self.wait.get_value()), self.wait_unit.get_active_id() or "min")
+        if not 1 <= wait <= model.MAX_PROMPT_WAIT_SECS:
+            raise ValueError("the re-entry wait can be at most 7 days")
+        out: dict[str, Any] = {"wait_secs": wait, "add_secs": 0, "reset": self.reset.get_active_id() or "day"}
+        if self.add_on.get_active():
+            add = model.join_secs(int(self.add_n.get_value()), self.add_unit.get_active_id() or "min")
+            if add > 86400:
+                raise ValueError("each re-entry can add at most 24 hours")
+            out["add_secs"] = add
+        return out
+
+
+class ReenableBox(Gtk.Box):
+    """"If I switch this rule off, turn it back on" at set times."""
+
+    def __init__(self, reenable: dict[str, Any] | None) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        r = reenable or {"days": list(range(7)), "times": [0]}
+        self.on = Gtk.CheckButton(label="If I switch this rule off, turn it back on", active=bool(reenable))
+        self.add(self.on)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=24)
+        days_box = Gtk.Box(spacing=0)
+        days_box.get_style_context().add_class("linked")
+        self.days = [Gtk.ToggleButton(label=d[:2].title(), active=n in r["days"]) for n, d in enumerate(model.DAYS)]
+        for d in model.days_in_order():
+            days_box.add(self.days[model.DAYS.index(d)])
+        row = Gtk.Box(spacing=6)
+        row.add(Gtk.Label(label="on"))
+        row.add(days_box)
+        row.add(Gtk.Label(label="at"))
+        self.times = Gtk.Box(spacing=6)
+        row.add(self.times)
+        more = Gtk.Button(label="Add a time")
+        more.connect("clicked", lambda _b: self._add_time(12 * 60))
+        row.add(more)
+        self.body.add(row)
+        self.note = Gtk.Label(label="Rules that start themselves (Autostart) are off between runs, so this isn't for them.",
+                              xalign=0, wrap=True, max_width_chars=60)
+        self.note.get_style_context().add_class("dim-label")
+        self.body.add(self.note)
+        self.add(self.body)
+        for t in r["times"]:
+            self._add_time(int(t))
+        self.on.connect("toggled", lambda _w: self.body.set_sensitive(self.on.get_active()))
+        self.body.set_sensitive(self.on.get_active())
+
+    def _add_time(self, minutes: int) -> None:
+        box = Gtk.Box(spacing=2)
+        p = TimePicker(minutes)
+        box.picker = p  # type: ignore[attr-defined]
+        box.add(p)
+        x = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        x.set_relief(Gtk.ReliefStyle.NONE)
+        x.connect("clicked", lambda _b: box.destroy() if len(self.times.get_children()) > 1 else None)
+        box.add(x)
+        self.times.add(box)
+        box.show_all()
+
+    def result(self) -> dict[str, Any] | None:
+        if not self.on.get_active():
+            return None
+        days = [n for n, b in enumerate(self.days) if b.get_active()]
+        if not days:
+            raise ValueError("pick at least one day to turn the rule back on")
+        times = sorted({b.picker.get_minutes() for b in self.times.get_children()})  # type: ignore[attr-defined]
+        return {"days": days, "times": times}
+
+
 class ItemEditor(Gtk.Dialog):
     """Create or edit a block. `result()` gives the item to send."""
 
@@ -1528,6 +1656,11 @@ class ItemEditor(Gtk.Dialog):
         self.a_times = AllowanceTimes((item or {}).get("allowance_during"))
         self.a_times.set_no_show_all(True)
         abox.add(self.a_times)
+        self.reentry = ReentryBox((item or {}).get("reentry"))
+        self.reentry.set_no_show_all(True)
+        abox.add(self.reentry)
+        self._abox = abox
+        self._a_rows = {"unlimited": self.a_unlimited, "daily": r1, "rotate": r2}
         for w in (self.a_none, self.a_unlimited, self.a_daily, self.a_rot):
             w.connect("toggled", lambda _w: self._allowance_times_visible())
         gap()
@@ -1649,6 +1782,12 @@ class ItemEditor(Gtk.Dialog):
         g.attach(label("Autostart"), 0, row, 1, 1)
         g.attach(abox, 1, row, 1, 1)
         row += 1
+        self.reenable = ReenableBox((item or {}).get("reenable"))
+        g.attach(label("Turn back on"), 0, row, 1, 1)
+        g.attach(self.reenable, 1, row, 1, 1)
+        row += 1
+        for w in (self.as_signin, self.as_wake, self.as_daily):
+            w.connect("toggled", lambda _w: self._reenable_allowed())
 
         # Lock: one kind or several together (all must be done to open it).
         lock = (item or {}).get("lock")
@@ -1738,6 +1877,7 @@ class ItemEditor(Gtk.Dialog):
         self._prompt_sensitive()
         # Closing without saving asks first if anything was changed.
         self._allowance_times_visible()
+        self._reenable_allowed()
         self._refresh_slots()
         self._start_state = self._fingerprint()
         self.connect("response", self._on_response)
@@ -1836,12 +1976,29 @@ class ItemEditor(Gtk.Dialog):
             d["enabled"] = False
         return d
 
+    def _reenable_allowed(self) -> None:
+        auto = self.as_signin.get_active() or self.as_wake.get_active() or self.as_daily.get_active() or bool(self._other_autostart)
+        self.reenable.set_sensitive(not auto)
+        if auto:
+            self.reenable.on.set_active(False)
+
     def _allowance_times_visible(self) -> None:
+        """The "in…" choice and the re-entry lines sit under the selected
+        allowance option, and only there."""
         on = not self.a_none.get_active()
-        self.a_times.set_visible(on)
-        if on:
-            model.reveal(self.a_times)
-            self.a_times._sync()
+        for w in (self.a_times, self.reentry):
+            w.set_visible(on)
+        if not on:
+            return
+        sel = "unlimited" if self.a_unlimited.get_active() else ("daily" if self.a_daily.get_active() else "rotate")
+        kids = self._abox.get_children()
+        at = kids.index(self._a_rows[sel]) + 1
+        for n, w in enumerate((self.a_times, self.reentry)):
+            self._abox.reorder_child(w, at + n)
+        model.reveal(self.a_times)
+        model.reveal(self.reentry)
+        self.a_times._sync()
+        self.reentry._sync()
 
     def _refresh_slots(self) -> None:
         """Keep the allowance's slot list in step with When."""
@@ -1978,6 +2135,11 @@ class ItemEditor(Gtk.Dialog):
             new.pop("allowance_during", None)
         else:
             new["allowance_during"] = during
+        reentry = None if self.a_none.get_active() else self.reentry.result()
+        if reentry is None:
+            new.pop("reentry", None)
+        else:
+            new["reentry"] = reentry
         if self.p_on.get_active():
             new["prompt"] = {
                 "wait_secs": model.join_secs(int(self.p_wait.get_value()), self.p_wait_unit.get_active_id() or "sec"),
@@ -2061,6 +2223,11 @@ class ItemEditor(Gtk.Dialog):
             if not days:
                 raise ValueError("pick at least one day for the autostart")
             rules.append({"type": "daily", "time": hm, "days": days, "minutes": int(self.as_daily_min.get_value())})
+        reenable = self.reenable.result()
+        if reenable is None:
+            new.pop("reenable", None)
+        else:
+            new["reenable"] = reenable
         if rules:
             new["autostart"] = rules
             if not self.item:

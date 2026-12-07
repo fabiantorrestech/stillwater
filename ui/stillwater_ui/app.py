@@ -683,7 +683,21 @@ class MainWindow(Gtk.ApplicationWindow):
         first.connect("changed", lambda w: self._set_week_start(int(w.get_active_id() or 0)))
         row.add(first)
         box.add(row)
-        box.add(dim("Used by the week views and the day lists in the rule editor. Weekly allowances still renew on Monday."))
+        box.add(dim("Used by the week views and the day lists in the rule editor."))
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Weekly allowances renew on:"))
+        self.s_renew = Gtk.ComboBoxText()
+        for n, name in enumerate(model.WEEKDAY_NAMES):
+            self.s_renew.append(str(n), name)
+        self.s_renew.set_active_id("0")
+        self.s_renew.connect("changed", lambda w: self._apply_setting("week_starts_on", int(w.get_active_id() or 0)))
+        row.add(self.s_renew)
+        box.add(row)
+        self.s_renew_note = dim(
+            "When “10 hours a week” and other weekly allowances start again; shown in the week views as an orange line. "
+            "A change never renews early: the current week runs on to the new day. It counts as loosening (settings lock)."
+        )
+        box.add(self.s_renew_note)
         ws = Gtk.CheckButton(label="Show Writer in the sidebar", active=bool(model.load_prefs().get("writer_in_sidebar", True)))
         ws.connect("toggled", lambda w: (model.save_prefs(writer_in_sidebar=w.get_active()), self._show_writer_nav(w.get_active())))
         box.add(ws)
@@ -1127,6 +1141,15 @@ class MainWindow(Gtk.ApplicationWindow):
         self._updating_settings = True
         model.CLOCK_24H = bool(s.get("clock_24h"))
         self.s_clock.set_active_id("24" if model.CLOCK_24H else "12")
+        model.RENEW_DAY = int(s.get("week_starts_on", 0)) % 7
+        self.s_renew.set_active_id(str(model.RENEW_DAY))
+        tr = s.get("week_transition")
+        model.RENEW_AFTER = tr["until"] if tr else None
+        if tr:
+            self.s_renew_note.set_text(
+                f"This week runs from {model.fmt_date(tr['from'])} until {model.fmt_date(tr['until'])}, then weeks start on "
+                f"{model.WEEKDAY_NAMES[model.RENEW_DAY]}."
+            )
         for k, w in self.s_widgets.items():
             if isinstance(w, Gtk.CheckButton):
                 w.set_active(bool(s.get(k)))

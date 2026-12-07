@@ -15,6 +15,12 @@ DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 # First day of the week for display (0 = Monday … 6 = Sunday), from
 # Settings > Display.
 WEEK_START = 0
+# The day weekly allowances renew (the daemon's `week_starts_on`).
+RENEW_DAY = 0
+# While the renewal day is being changed: the stretched week's last day
+# (ISO), before which no renewal happens.
+RENEW_AFTER: str | None = None
+WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
 def days_in_order() -> list[str]:
