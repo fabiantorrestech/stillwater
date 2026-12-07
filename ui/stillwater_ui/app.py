@@ -103,11 +103,6 @@ class ItemRow(Gtk.ListBoxRow):
         self.brk.connect("clicked", self._break)
         self.brk.set_no_show_all(True)
         buttons.add(self.brk)
-        if item.get("prompt"):
-            self.visit = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
-            self.visit.set_relief(Gtk.ReliefStyle.NONE)
-            self.visit.connect("clicked", self._visit)
-            buttons.add(self.visit)
         for icon, tip, cb in (
             ("document-edit-symbolic", "Edit", self._edit),
             ("media-playback-pause-symbolic", "Pause", self._pause),
@@ -132,9 +127,6 @@ class ItemRow(Gtk.ListBoxRow):
             secs = int((model.parse_time(pf) - now()).total_seconds())
             text += f" — pause starts in {model.fmt_secs(max(1, secs))}"
         self.status.set_text(text)
-        if getattr(self, "visit", None) is not None:
-            self.visit.set_tooltip_text("End this visit" if view.get("session") else "Let me in (gentle prompt)")
-            self.visit.set_sensitive(bool(view.get("session")) or st["type"] == "gated")
         ctx = self.status.get_style_context()
         for c in ("sw-status-blocking", "sw-status-allowed", "sw-status-idle"):
             ctx.remove_class(c)
@@ -160,16 +152,6 @@ class ItemRow(Gtk.ListBoxRow):
 
     def _break(self, _b: Gtk.Button) -> None:
         dialogs.take_break(self.win, self.win.client, self.view["item"])
-        self.win.refresh(True)
-
-    def _visit(self, _b: Gtk.Button) -> None:
-        if self.view.get("session"):
-            try:
-                self.win.client.end_session(self.item_id)
-            except DaemonError as e:
-                dialogs.error(self.win, e)
-        else:
-            dialogs.gentle_prompt(self.win, self.win.client, self.view)
         self.win.refresh(True)
 
     def _toggle(self, _sw: Gtk.Switch, state: bool) -> bool:

@@ -10,7 +10,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, GdkX11, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 from .client import Client, DaemonError  # noqa: E402
@@ -147,6 +147,52 @@ def ask_list(parent: Gtk.Window | None) -> tuple[str, str] | None:
     return out
 
 
+def app_display_name(app: str) -> str:
+    """A friendly name for a process name from the daemon ("gnome-calculato",
+    cut to 15 characters by the kernel, becomes "Calculator")."""
+    want = app.lower()
+    for info in Gio.AppInfo.get_all():
+        ids = [Path(info.get_executable() or "").name.lower()]
+        app_id = (info.get_id() or "").removesuffix(".desktop").lower()
+        ids.append(app_id.rsplit(".", 1)[-1])
+        if any(i and (i == want or (len(want) >= 15 and i.startswith(want))) for i in ids):
+            return info.get_display_name() or app
+    return app
+
+
+def _stopped(pid: int) -> bool:
+    """True if the process is stopped (how Stillwater holds an app)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat[stat.rfind(")") + 2 :].startswith(("T", "t"))
+
+
+def held_windows() -> list[Any]:
+    """Windows of apps Stillwater is holding behind a gentle prompt."""
+    try:
+        gi.require_version("Wnck", "3.0")
+        from gi.repository import Wnck
+    except (ImportError, ValueError):
+        return []
+    screen = Wnck.Screen.get_default()
+    if screen is None:
+        return []
+    screen.force_update()
+    return [w for w in screen.get_windows() if w.get_pid() > 0 and _stopped(w.get_pid())]
+
+
+def hide_held_windows() -> list[Any]:
+    """Minimise the windows of held apps, so nothing of them shows until the
+    prompt is answered. Returns the windows hidden."""
+    wins = held_windows()
+    for w in wins:
+        if not w.is_minimized():
+            w.minimize()
+    return wins
+
+
 def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any], app: str | None = None) -> bool:
     """Let yourself in through a block's gentle prompt. With `app`, the
     question is about an app Stillwater is holding paused. True if a
@@ -158,6 +204,8 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
     except DaemonError as e:
         error(parent, e)
         return False
+    if app:
+        app = app_display_name(app)
     title = f"{app} is paused by Stillwater" if app else f"“{item['name']}”: are you sure?"
     d = Gtk.Dialog(title=title, transient_for=parent, modal=parent is not None)
     if app:
@@ -232,10 +280,19 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
             return True
 
         watch[0] = GLib.timeout_add(2000, still_held)
+    hidden: list[Any] = []
+    if app:
+        hidden = hide_held_windows()
+
+        def keep_hidden() -> bool:
+            hidden.extend(w for w in hide_held_windows() if w not in hidden)
+            return True
+
+        hider = GLib.timeout_add(500, keep_hidden)
     d.show_all()
     d.present()
     started = False
-    while d.run() == Gtk.ResponseType.OK:
+    while (answer := d.run()) == Gtk.ResponseType.OK:
         try:
             client.start_session(item["id"], int(minutes.get_value()), intent.get_text().strip())
             started = True
@@ -246,7 +303,22 @@ def gentle_prompt(parent: Gtk.Window | None, client: Client, view: dict[str, Any
         GLib.source_remove(timer)
     if watch[0]:
         GLib.source_remove(watch[0])
+    if app:
+        GLib.source_remove(hider)
     d.destroy()
+    # Let in here, or the question closed because the app was let go some
+    # other way (the block page, the command line): show it again.
+    if hidden and (started or answer == Gtk.ResponseType.CLOSE):
+        # Bring the app back once the daemon has let it carry on.
+        def restore() -> bool:
+            for w in hidden:
+                try:
+                    w.unminimize(GdkX11.x11_get_server_time(Gdk.get_default_root_window()))
+                except Exception:  # noqa: BLE001 - the window may be gone
+                    pass
+            return False
+
+        GLib.timeout_add(1500, restore)
     return started
 
 
