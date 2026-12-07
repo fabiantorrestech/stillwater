@@ -790,7 +790,7 @@ mod tests {
         let code = |n| LockKind::Code { length: n };
         let one = with(vec![LockKind::Friend], false);
         let two = with(vec![LockKind::Friend, cd(1800)], false);
-        let c = |a: &BlockItem, b: &BlockItem| classify_item_update(a, b, now());
+        let c = |a: &BlockItem, b: &BlockItem| classify_item_update(a, b, now(), &jiff::tz::TimeZone::UTC);
         // Adding a kind tightens, removing one loosens.
         assert_eq!(c(&one, &two), Change::Tighten);
         assert_eq!(c(&two, &one), Change::Loosen);
