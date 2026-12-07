@@ -94,6 +94,11 @@ class ItemRow(Gtk.ListBoxRow):
         self.switch = Gtk.Switch(active=item.get("enabled", True), valign=Gtk.Align.CENTER, tooltip_text="On / off")
         self.switch.connect("state-set", self._toggle)
         buttons.add(self.switch)
+        self.start_round = Gtk.Button(label="Start", tooltip_text="Start the next focus round")
+        self.start_round.get_style_context().add_class("suggested-action")
+        self.start_round.connect("clicked", self._start_round)
+        self.start_round.set_no_show_all(True)
+        buttons.add(self.start_round)
         if item.get("prompt"):
             self.visit = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON)
             self.visit.set_relief(Gtk.ReliefStyle.NONE)
@@ -130,7 +135,9 @@ class ItemRow(Gtk.ListBoxRow):
         for c in ("sw-status-blocking", "sw-status-allowed", "sw-status-idle"):
             ctx.remove_class(c)
         ctx.add_class({"blocking": "sw-status-blocking", "gated": "sw-status-blocking", "allowed": "sw-status-allowed"}.get(st["type"], "sw-status-idle"))
-        phase = model.cycle_phase(view["item"], now()) or model.elapsed_text(view["item"], now()) or ""
+        cycle = view.get("cycle")
+        self.start_round.set_visible(bool(cycle and cycle["phase"] == "waiting"))
+        phase = model.cycle_text(cycle) or model.elapsed_text(view["item"], now()) or ""
         self.phase.set_text(phase)
         self.phase.set_visible(bool(phase))
 
@@ -138,6 +145,13 @@ class ItemRow(Gtk.ListBoxRow):
 
     def _target(self) -> dict[str, Any]:
         return item_target(self.item_id)
+
+    def _start_round(self, _b: Gtk.Button) -> None:
+        try:
+            self.win.client.start_round(self.item_id)
+        except DaemonError as e:
+            dialogs.error(self.win, e)
+        self.win.refresh(True)
 
     def _visit(self, _b: Gtk.Button) -> None:
         if self.view.get("session"):
@@ -368,6 +382,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.f_targets.set_sensitive(default == "custom")
         self.f_lock = Gtk.CheckButton(label="Lock it until the session ends (no way to stop early)", active=True)
         box.add(self.f_lock)
+        self.f_dnd = Gtk.CheckButton(label="Do Not Disturb while I focus (notifications are held back)", active=True)
+        box.add(self.f_dnd)
 
         box.add(section("Block for a while"))
         row = Gtk.Box(spacing=8)
@@ -399,7 +415,34 @@ class MainWindow(Gtk.ApplicationWindow):
         b.connect("clicked", lambda _b: self.start_session("pomodoro"))
         row.pack_end(b, False, False, 0)
         box.add(row)
+        row = Gtk.Box(spacing=8)
+        self.p_long_on = Gtk.CheckButton(label="Long break of")
+        self.p_long = Gtk.SpinButton.new_with_range(1, 600, 5)
+        self.p_long.set_value(15)
+        self.p_every = Gtk.SpinButton.new_with_range(2, 48, 1)
+        self.p_every.set_value(4)
+        for w in (self.p_long_on, self.p_long, Gtk.Label(label="min after every"), self.p_every, Gtk.Label(label="rounds")):
+            row.add(w)
+        box.add(row)
+        self.p_manual = Gtk.CheckButton(label="I start each focus round myself (breaks last until I press Start)")
+        box.add(self.p_manual)
+        prefs = model.load_prefs()
+        self.p_sounds = Gtk.CheckButton(label="Play a sound at each change", active=bool(prefs.get("sounds", True)))
+        self.p_sounds.connect("toggled", lambda w: model.save_prefs(sounds=w.get_active()))
+        box.add(self.p_sounds)
         box.add(dim("Blocked while you focus, open during breaks. You get a notification at each change."))
+
+        box.add(section("Saved sessions"))
+        row = Gtk.Box(spacing=8)
+        self.saved_combo = Gtk.ComboBoxText(hexpand=True)
+        row.add(self.saved_combo)
+        for label, cb in (("Load", self._load_saved), ("Save as…", self._save_session), ("Delete", self._delete_saved)):
+            b = Gtk.Button(label=label)
+            b.connect("clicked", lambda _b, cb=cb: cb())
+            row.add(b)
+        box.add(row)
+        box.add(dim("Keep what to block and your timer or Pomodoro settings, to fill this page in again later."))
+        self._fill_saved()
 
         box.add(section("Stopwatch"))
         row = Gtk.Box(spacing=8)
@@ -409,6 +452,67 @@ class MainWindow(Gtk.ApplicationWindow):
         row.pack_end(b, False, False, 0)
         box.add(row)
         return box
+
+    # saved focus sessions -------------------------------------------------
+
+    def _session_form(self) -> dict[str, Any]:
+        return {
+            "template": self.f_template.get_active_id() or "custom",
+            "targets": self.f_targets.get_text(),
+            "lock": self.f_lock.get_active(),
+            "minutes": int(self.f_minutes.get_value()),
+            "work": int(self.p_work.get_value()),
+            "break": int(self.p_break.get_value()),
+            "rounds": int(self.p_rounds.get_value()),
+            "long_on": self.p_long_on.get_active(),
+            "long": int(self.p_long.get_value()),
+            "every": int(self.p_every.get_value()),
+            "manual": self.p_manual.get_active(),
+            "dnd": self.f_dnd.get_active(),
+        }
+
+    def _fill_saved(self, select: str | None = None) -> None:
+        self.saved_combo.remove_all()
+        for s in model.load_prefs().get("saved_sessions", []):
+            self.saved_combo.append(s["name"], s["name"])
+        if select:
+            self.saved_combo.set_active_id(select)
+        else:
+            self.saved_combo.set_active(0)
+
+    def _save_session(self) -> None:
+        name = dialogs.ask_text(self, "Save session", "A name for these settings:", self.saved_combo.get_active_id() or "")
+        if not name:
+            return
+        saved = [s for s in model.load_prefs().get("saved_sessions", []) if s["name"] != name]
+        saved.append({"name": name, **self._session_form()})
+        model.save_prefs(saved_sessions=sorted(saved, key=lambda s: s["name"].lower()))
+        self._fill_saved(name)
+
+    def _load_saved(self) -> None:
+        name = self.saved_combo.get_active_id()
+        s = next((s for s in model.load_prefs().get("saved_sessions", []) if s["name"] == name), None)
+        if not s:
+            return
+        self.f_template.set_active_id(s.get("template", "custom")) or self.f_template.set_active_id("custom")
+        self.f_targets.set_text(s.get("targets", ""))
+        self.f_lock.set_active(bool(s.get("lock", True)))
+        self.f_minutes.set_value(s.get("minutes", 60))
+        self.p_work.set_value(s.get("work", 25))
+        self.p_break.set_value(s.get("break", 5))
+        self.p_rounds.set_value(s.get("rounds", 4))
+        self.p_long_on.set_active(bool(s.get("long_on")))
+        self.p_long.set_value(s.get("long", 15))
+        self.p_every.set_value(s.get("every", 4))
+        self.p_manual.set_active(bool(s.get("manual")))
+        self.f_dnd.set_active(bool(s.get("dnd", True)))
+
+    def _delete_saved(self) -> None:
+        name = self.saved_combo.get_active_id()
+        if not name:
+            return
+        model.save_prefs(saved_sessions=[s for s in model.load_prefs().get("saved_sessions", []) if s["name"] != name])
+        self._fill_saved()
 
     def _browsers_page(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16)
@@ -1157,9 +1261,14 @@ class MainWindow(Gtk.ApplicationWindow):
                     int(self.p_rounds.get_value()),
                     now(),
                     locked=self.f_lock.get_active(),
+                    long_break=int(self.p_long.get_value()) if self.p_long_on.get_active() else 0,
+                    long_every=int(self.p_every.get_value()) if self.p_long_on.get_active() else 0,
+                    auto_start=not self.p_manual.get_active(),
                 )
             else:
                 item = model.new_item(f"Stopwatch: {name}", targets, focus=focus)
+            if self.f_dnd.get_active():
+                item["dnd"] = True
             self.client.create_item(item)
         except (DaemonError, ValueError) as e:
             dialogs.error(self, e)
@@ -1197,6 +1306,9 @@ class StillwaterApp(Gtk.Application):
             self.hold()
         self.asking: set[int] = set()
         GLib.timeout_add(1000, self._check_app_prompts)
+        from .helper import SessionHelper
+
+        self.helper = SessionHelper(self.client)
         try:
             from .hud import Hud
 

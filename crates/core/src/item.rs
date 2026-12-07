@@ -145,6 +145,10 @@ pub struct BlockItem {
     /// When the item turns itself on, and for how long.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub autostart: Vec<Autostart>,
+    /// Hold back desktop notifications while this item is in force
+    /// (applied by the tray in your session; display only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dnd: bool,
 }
 
 /// Turns an item on by itself for a while.
@@ -321,6 +325,7 @@ impl BlockItem {
             app_action: AppAction::Auto,
             prompt: None,
             autostart: Vec::new(),
+            dnd: false,
         }
     }
 

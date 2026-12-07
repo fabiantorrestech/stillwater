@@ -41,6 +41,23 @@ def confirm(parent: Gtk.Window | None, title: str, text: str, ok: str = "Continu
     return r == Gtk.ResponseType.OK
 
 
+def ask_text(parent: Gtk.Window | None, title: str, prompt: str, text: str = "") -> str | None:
+    d = Gtk.Dialog(title=title, transient_for=parent, modal=True)
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    box = d.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(12)
+    box.add(Gtk.Label(label=prompt, xalign=0, wrap=True))
+    e = Gtk.Entry(text=text, activates_default=True, width_chars=40, max_length=60)
+    box.add(e)
+    d.show_all()
+    r = d.run()
+    out = e.get_text().strip()
+    d.destroy()
+    return out if r == Gtk.ResponseType.OK and out else None
+
+
 def ask_secret(parent: Gtk.Window | None, title: str, prompt: str) -> str | None:
     d = Gtk.Dialog(title=title, transient_for=parent, modal=True)
     d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
@@ -807,6 +824,9 @@ class ItemEditor(Gtk.Dialog):
         self.reminders = Gtk.Entry(hexpand=True, placeholder_text="e.g. Read a chapter; Go for a walk", text="; ".join((item or {}).get("reminders", [])))
         g.attach(label("Block page"), 0, row, 1, 1)
         g.attach(self.reminders, 1, row, 1, 1)
+        row += 1
+        self.dnd = Gtk.CheckButton(label="Do Not Disturb while this block is in force", active=bool((item or {}).get("dnd")))
+        g.attach(self.dnd, 1, row, 1, 1)
         self.show_all()
         self._lock_changed()
         self._kind_changed()
@@ -929,6 +949,10 @@ class ItemEditor(Gtk.Dialog):
             else:
                 new["lock"] = lk
         new["reminders"] = [r.strip() for r in self.reminders.get_text().split(";") if r.strip()]
+        if self.dnd.get_active():
+            new["dnd"] = True
+        else:
+            new.pop("dnd", None)
         rules = list(self._other_autostart)
         if self.as_signin.get_active():
             rules.append({"type": "sign_in", "minutes": int(self.as_signin_min.get_value())})

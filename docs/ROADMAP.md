@@ -21,9 +21,9 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V3 ✅ | Week view of all blocks | Cold Turkey |
 | V3 | More break types: typed code, earned reward, rolling allowance | Cold Turkey 4.6 |
 | V4 ✅ | On-screen readout of time used / left and your intent: see-through, click-through, Ctrl+Shift to drag, adjustable font, sizes, colours, width, alignment | Curbox |
-| V4 | Do Not Disturb settings: silence notifications during focus sessions and chosen blocks | DigitalZen |
-| V4 | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |
-| V4 | Optional on-screen countdown widget | DigitalZen |
+| V4 ✅ | Do Not Disturb settings: silence notifications during focus sessions and chosen blocks | DigitalZen |
+| V4 ✅ | Pomodoro long breaks, auto-start toggle, sounds; no-stop-button mode; saved sessions | DigitalZen |
+| V4 ✅ | On-screen countdowns (Pomodoro phase, timed blocks, blocks starting soon) in the readout | DigitalZen |
 | V5 | Usage statistics (time per site and app, charts, export, retention) | Cold Turkey |
 | V6 | YouTube channel allowlist; hide YouTube comments / chat / sidebar; Reddit NSFW blocking | DigitalZen, Cold Turkey |
 | V6 | AI image blur on or off per block (e.g. only with the adult block) | — |

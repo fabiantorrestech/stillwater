@@ -116,7 +116,7 @@ pub struct Daemon {
     /// Items already warned about an upcoming block.
     warned: BTreeSet<ItemId>,
     /// Last status of Pomodoro items, to announce phase changes.
-    cycle_status: BTreeMap<ItemId, bool>,
+    cycle_status: BTreeMap<ItemId, u8>,
     /// Downloaded blocklists.
     lists: crate::lists::Lists,
     /// Where presets are loaded from, lowest priority first. Empty: never
@@ -450,6 +450,31 @@ impl Daemon {
                 minutes,
                 intent,
             } => self.start_session(id, minutes, &intent, now),
+            Request::StartRound { id } => {
+                let item = self.state.item_mut(id).ok_or_else(|| not_found(id))?;
+                let stillwater_core::Schedule::Cycle(c) = &mut item.schedule else {
+                    return Err(bad("this block is not a Pomodoro"));
+                };
+                if !c.start_round(now) {
+                    return Err(bad("no round is waiting to start"));
+                }
+                // The whole cycle moved later; so does its end.
+                // The whole cycle moved later; so does its end (and an
+                // until-the-end lock).
+                let end = c.end();
+                if let Some(e) = item.ends_at {
+                    if let Some(l) = &mut item.lock
+                        && let LockKind::Until { at } = &mut l.kind
+                        && *at == e
+                    {
+                        *at = end;
+                    }
+                    item.ends_at = Some(end);
+                }
+                info!(%id, "pomodoro round started");
+                self.persist()?;
+                Ok(Reply::Done)
+            }
             Request::DismissAppPrompt { id } => {
                 self.close_held(id, now);
                 Ok(Reply::Done)
@@ -488,6 +513,25 @@ impl Daemon {
                 .get(&item.id)
                 .filter(|s| s.until > now)
                 .cloned(),
+            cycle: match &item.schedule {
+                stillwater_core::Schedule::Cycle(c) if item.enabled && !item.is_finished(now) => {
+                    c.phase_at(now).map(|p| {
+                        use stillwater_core::schedule::CyclePhase as P;
+                        let (round, phase, left_secs) = match p {
+                            P::Work { round, left } => (round, "work", left),
+                            P::Break { round, left } => (round, "break", left),
+                            P::Waiting { round } => (round, "waiting", 0),
+                        };
+                        stillwater_proto::CycleView {
+                            round,
+                            rounds: c.rounds,
+                            phase: phase.into(),
+                            left_secs,
+                        }
+                    })
+                }
+                _ => None,
+            },
         }
     }
 
@@ -989,6 +1033,44 @@ impl Daemon {
         }
     }
 
+    /// A Pomodoro waiting for Start must not end (or unlock) meanwhile:
+    /// keep its end, and an until-the-end lock, a few minutes past where
+    /// they would be if the round started now.
+    fn extend_waiting_cycles(&mut self, now: Timestamp) {
+        let mut changed = false;
+        for item in &mut self.state.items {
+            let stillwater_core::Schedule::Cycle(c) = &item.schedule else {
+                continue;
+            };
+            if !item.enabled {
+                continue;
+            }
+            let mut moved = *c;
+            if !moved.start_round(now) {
+                continue;
+            }
+            let Some(old) = item.ends_at else {
+                continue;
+            };
+            let due = moved.end();
+            if old > due.checked_add(SignedDuration::from_mins(1)).unwrap_or(due) {
+                continue;
+            }
+            let new = due.checked_add(SignedDuration::from_mins(5)).unwrap_or(due);
+            if let Some(l) = &mut item.lock
+                && let LockKind::Until { at } = &mut l.kind
+                && *at == old
+            {
+                *at = new;
+            }
+            item.ends_at = Some(new);
+            changed = true;
+        }
+        if changed && let Err(e) = self.persist() {
+            warn!(error = ?e, "could not save a waiting Pomodoro");
+        }
+    }
+
     /// Restart locks learn the current boot, and open after a reboot.
     fn note_boot(&mut self) {
         let Some(boot) = self.boot_id.clone() else {
@@ -1304,6 +1386,7 @@ impl Daemon {
         let now = self.now();
         self.note_boot();
         self.autostart(now);
+        self.extend_waiting_cycles(now);
         let zoned = self.zoned(now);
         let eval = engine::evaluate(&self.state, &self.runtime.usage, &zoned);
 
@@ -1561,11 +1644,27 @@ impl Daemon {
             let status = eval.status.get(&item.id);
             let soon = matches!(status, Some(stillwater_core::ItemStatus::Scheduled { starts_in_minutes: Some(m) }) if *m > 0 && *m <= lead);
             if let stillwater_core::Schedule::Cycle(c) = &item.schedule {
+                use stillwater_core::schedule::CyclePhase as P;
                 let blocking = status.is_some_and(stillwater_core::ItemStatus::is_blocking);
-                let before = self.cycle_status.insert(item.id, blocking);
-                if before.is_some_and(|b| b != blocking) {
+                let phase = c.phase_at(now).filter(|_| item.enabled);
+                let kind = match phase {
+                    Some(P::Work { .. }) => 1,
+                    Some(P::Break { .. }) => 2,
+                    Some(P::Waiting { .. }) => 3,
+                    None => 0,
+                };
+                let before = self.cycle_status.insert(item.id, kind);
+                if before.is_some_and(|b| b != kind) {
                     let (round, _, left) = c.phase(now).unwrap_or((0, false, 0));
-                    msgs.push(if blocking {
+                    msgs.push(if let Some(P::Waiting { round }) = phase {
+                        (
+                            "Break over".to_owned(),
+                            format!(
+                                "Ready for round {round} of {}? Press Start on “{}” in Stillwater.",
+                                c.rounds, item.name
+                            ),
+                        )
+                    } else if blocking {
                         (
                             format!("Focus: round {round} of {}", c.rounds),
                             format!(
@@ -2286,6 +2385,10 @@ mod tests {
             work_minutes: 10,
             break_minutes: 10,
             rounds: 1,
+            long_break_minutes: 0,
+            long_every: 0,
+            auto_start: true,
+            started_rounds: 0,
         });
         let mut lock =
             Lock::new(LockKind::Code { length: 8 }).unwrap_or_else(|e| unreachable!("{e}"));
@@ -2304,6 +2407,42 @@ mod tests {
             r.ok(R::RequestUnlock { target: t }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
+    }
+
+    #[test]
+    fn pomodoro_waits_for_start() {
+        let mut r = Rig::new();
+        let start = r.d.now();
+        let mut i = item("pomo", &["x.com"]);
+        let c = stillwater_core::schedule::Cycle {
+            start,
+            work_minutes: 10,
+            break_minutes: 5,
+            rounds: 2,
+            long_break_minutes: 0,
+            long_every: 0,
+            auto_start: false,
+            started_rounds: 1,
+        };
+        let end = c.end();
+        i.schedule = stillwater_core::Schedule::Cycle(c);
+        i.ends_at = Some(end);
+        i.lock =
+            Some(Lock::new(LockKind::Until { at: end }).unwrap_or_else(|e| unreachable!("{e}")));
+        let id = r.create(i);
+        r.advance(1);
+        assert!(r.get(id).status.is_blocking());
+        r.advance(16 * 60);
+        assert!(!r.get(id).status.is_blocking());
+        assert_eq!(r.get(id).cycle.map(|c| c.phase), Some("waiting".into()));
+        // Waiting a long time does not end the session.
+        r.advance(30 * 60);
+        assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        r.ok(R::StartRound { id });
+        r.advance(1);
+        assert!(r.get(id).status.is_blocking());
+        r.advance(10 * 60);
+        assert!(matches!(r.get(id).status, ItemStatus::Finished));
     }
 
     #[test]

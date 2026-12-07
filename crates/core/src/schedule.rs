@@ -185,11 +185,69 @@ pub struct Cycle {
     pub work_minutes: u32,
     pub break_minutes: u32,
     pub rounds: u32,
+    /// Every `long_every` rounds the break is `long_break_minutes` instead
+    /// (0 = never).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub long_break_minutes: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub long_every: u32,
+    /// Start each work round by itself after a break. When off, the break
+    /// lasts until you press Start.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub auto_start: bool,
+    /// Without auto start: work rounds started so far (the first starts
+    /// with the session).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub started_rounds: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Where `t` falls in a cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CyclePhase {
+    /// Round (from 1), working, seconds left in the work phase.
+    Work { round: u32, left: i64 },
+    /// Round (from 1) whose break this is, seconds left in it.
+    Break { round: u32, left: i64 },
+    /// Break over; round `round` starts when you press Start.
+    Waiting { round: u32 },
 }
 
 impl Cycle {
-    fn period_secs(&self) -> i64 {
-        i64::from(self.work_minutes + self.break_minutes) * 60
+    fn break_secs(&self, round: u32) -> i64 {
+        let long = self.long_every > 0
+            && self.long_break_minutes > 0
+            && (round + 1) % self.long_every == 0;
+        i64::from(if long {
+            self.long_break_minutes
+        } else {
+            self.break_minutes
+        }) * 60
+    }
+
+    /// (round from 0, work start, work end, round end) offsets from `start`.
+    fn rounds_iter(&self) -> impl Iterator<Item = (u32, i64, i64, i64)> + '_ {
+        let work = i64::from(self.work_minutes) * 60;
+        let mut at = 0i64;
+        (0..self.rounds.min(1000)).map(move |r| {
+            let ws = at;
+            let we = ws + work;
+            at = we + self.break_secs(r);
+            (r, ws, we, at)
+        })
     }
 
     /// Seconds from `start` to `t` (negative before the start).
@@ -197,19 +255,44 @@ impl Cycle {
         t.as_second() - self.start.as_second()
     }
 
-    pub fn is_active_at(&self, t: jiff::Timestamp) -> bool {
-        let off = self.offset(t);
-        let period = self.period_secs();
-        if off < 0 || period == 0 || self.work_minutes == 0 {
-            return false;
-        }
-        let round = off / period;
-        round < i64::from(self.rounds) && off % period < i64::from(self.work_minutes) * 60
+    /// The round (from 0) whose start is still to be confirmed by the user.
+    fn needs_start(&self, round: u32) -> bool {
+        !self.auto_start && round + 1 > self.started_rounds.max(1)
     }
 
-    /// When the last work phase ends.
+    pub fn phase_at(&self, t: jiff::Timestamp) -> Option<CyclePhase> {
+        let off = self.offset(t);
+        if off < 0 || self.work_minutes == 0 {
+            return None;
+        }
+        for (r, ws, we, end) in self.rounds_iter() {
+            if self.needs_start(r) && off >= ws {
+                return Some(CyclePhase::Waiting { round: r + 1 });
+            }
+            if off < we {
+                return Some(CyclePhase::Work {
+                    round: r + 1,
+                    left: we - off,
+                });
+            }
+            // The last round has no break.
+            if off < end && r + 1 < self.rounds {
+                return Some(CyclePhase::Break {
+                    round: r + 1,
+                    left: end - off,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn is_active_at(&self, t: jiff::Timestamp) -> bool {
+        matches!(self.phase_at(t), Some(CyclePhase::Work { .. }))
+    }
+
+    /// When the last work phase ends (if every round starts on time).
     pub fn end(&self) -> jiff::Timestamp {
-        let secs = self.period_secs() * i64::from(self.rounds) - i64::from(self.break_minutes) * 60;
+        let secs = self.rounds_iter().last().map_or(0, |(_, _, we, _)| we);
         self.start
             .checked_add(jiff::SignedDuration::from_secs(secs.max(0)))
             .unwrap_or(self.start)
@@ -217,38 +300,41 @@ impl Cycle {
 
     /// Minutes until the next work phase, `Some(0)` during one.
     pub fn minutes_until_active(&self, t: jiff::Timestamp) -> Option<usize> {
-        if self.is_active_at(t) {
-            return Some(0);
-        }
         let off = self.offset(t);
-        let period = self.period_secs();
-        let next_round = if off < 0 { 0 } else { off / period + 1 };
-        if period == 0 || next_round >= i64::from(self.rounds) {
-            return None;
+        if off < 0 {
+            return usize::try_from((-off + 59) / 60).ok();
         }
-        let secs = next_round * period - off;
-        usize::try_from((secs + 59) / 60).ok()
+        match self.phase_at(t)? {
+            CyclePhase::Work { .. } => Some(0),
+            CyclePhase::Waiting { .. } => None,
+            CyclePhase::Break { left, .. } => usize::try_from((left + 59) / 60).ok(),
+        }
     }
 
     /// (round number from 1, is work phase, seconds left in phase).
     pub fn phase(&self, t: jiff::Timestamp) -> Option<(u32, bool, i64)> {
-        let off = self.offset(t);
-        let period = self.period_secs();
-        if off < 0 || period == 0 {
-            return None;
+        match self.phase_at(t)? {
+            CyclePhase::Work { round, left } => Some((round, true, left)),
+            CyclePhase::Break { round, left } => Some((round, false, left)),
+            CyclePhase::Waiting { round } => Some((round, false, 0)),
         }
-        let round = off / period;
-        if round >= i64::from(self.rounds) {
-            return None;
-        }
-        let into = off % period;
-        let work = i64::from(self.work_minutes) * 60;
-        let r = u32::try_from(round + 1).ok()?;
-        Some(if into < work {
-            (r, true, work - into)
-        } else {
-            (r, false, period - into)
-        })
+    }
+
+    /// Start the waiting round now: the rest of the cycle shifts later.
+    pub fn start_round(&mut self, now: jiff::Timestamp) -> bool {
+        let Some(CyclePhase::Waiting { round }) = self.phase_at(now) else {
+            return false;
+        };
+        let Some((_, ws, _, _)) = self.rounds_iter().nth((round - 1) as usize) else {
+            return false;
+        };
+        let late = self.offset(now) - ws;
+        self.start = self
+            .start
+            .checked_add(jiff::SignedDuration::from_secs(late.max(0)))
+            .unwrap_or(self.start);
+        self.started_rounds = round;
+        true
     }
 }
 
@@ -327,6 +413,10 @@ mod tests {
             work_minutes: 25,
             break_minutes: 5,
             rounds: 2,
+            long_break_minutes: 0,
+            long_every: 0,
+            auto_start: true,
+            started_rounds: 0,
         };
         assert!(!c.is_active_at(at(-1)));
         assert!(c.is_active_at(at(0)) && c.is_active_at(at(24)));
@@ -341,6 +431,39 @@ mod tests {
         assert!(Schedule::Always.is_superset_of(&s));
         assert!(s.is_superset_of(&s));
         assert!(!s.is_superset_of(&Schedule::Always));
+        // Long break after every 2nd round, manual start.
+        let mut m = Cycle {
+            start: t0,
+            work_minutes: 25,
+            break_minutes: 5,
+            rounds: 4,
+            long_break_minutes: 20,
+            long_every: 2,
+            auto_start: false,
+            started_rounds: 1,
+        };
+        assert_eq!(
+            m.phase_at(at(26)),
+            Some(CyclePhase::Break {
+                round: 1,
+                left: 4 * 60
+            })
+        );
+        assert_eq!(m.phase_at(at(31)), Some(CyclePhase::Waiting { round: 2 }));
+        assert!(!m.is_active_at(at(40)));
+        assert!(m.start_round(at(40)));
+        assert!(m.is_active_at(at(40)) && m.is_active_at(at(64)));
+        // Round 2's break is the long one: 65..85.
+        assert_eq!(
+            m.phase_at(at(70)),
+            Some(CyclePhase::Break {
+                round: 2,
+                left: 15 * 60
+            })
+        );
+        let mut a = m;
+        a.auto_start = true;
+        assert!(a.is_active_at(at(85)));
     }
 
     #[test]

@@ -29,6 +29,10 @@ The enforcement runs as a root service. While a block is locked, the account you
 - **Autostart:** a block can turn itself on at sign-in or every chosen weekday at a set time, for a set length (`--autostart signin/30m --autostart mon-fri@09:00/2h`). If the computer was off at the start time, it still turns on for what is left.
 - **Pause limits:** Settings → Pauses caps pauses per day and can make a pause start only after a delay.
 - **Focus sessions:** block for N minutes, Pomodoro (blocked while you work, open during breaks), and a stopwatch. You get a warning before a scheduled block starts.
+  - Pomodoro long breaks (`--pomodoro 25/5x8/15@4`), and rounds you start yourself (`+manual`; the break lasts until you press Start).
+  - A sound at each change, and Do Not Disturb while you focus (`--dnd`, or per block in the editor).
+  - Save the Focus page's settings as named sessions and load them again.
+  - The on-screen readout shows countdowns: the Pomodoro phase, time left on timed blocks, and blocks about to start.
 - **Locks:**
 
   | Lock | How it opens |

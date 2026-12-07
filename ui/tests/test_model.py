@@ -76,6 +76,27 @@ class Display(unittest.TestCase):
         self.assertEqual(model.exceptions_text({"web": {"allow": ["a.com", "b.com"]}}), "a.com\nb.com")
         self.assertEqual(model.exceptions_text({"kind": "focus", "web": {"allow": ["a.com"]}}), "")
 
+    def test_pomodoro_and_countdowns(self):
+        from datetime import datetime, timezone
+        t0 = datetime(2027, 1, 15, 8, 0, tzinfo=timezone.utc)
+        item = model.pomodoro("p", model.split_targets("x.com"), 25, 5, 4, t0, long_break=15, long_every=2, auto_start=False)
+        # 25+5+25+15+25+5+25 = 125 minutes
+        self.assertEqual(model.parse_time(item["ends_at"]), t0.replace(hour=10, minute=5))
+        self.assertEqual(item["schedule"]["started_rounds"], 1)
+        c = {"round": 2, "rounds": 4, "phase": "waiting", "left_secs": 0}
+        self.assertIn("press Start", model.cycle_text(c))
+        views = [
+            {"item": {"name": "P"}, "status": {"type": "scheduled"}, "cycle": {"round": 1, "rounds": 4, "phase": "work", "left_secs": 61}},
+            {"item": {"name": "Soon"}, "status": {"type": "scheduled", "starts_in_minutes": 5}},
+            {"item": {"name": "Later"}, "status": {"type": "scheduled", "starts_in_minutes": 50}},
+        ]
+        rows = model.countdown_rows(views, t0, 15)
+        self.assertEqual(rows, ["P: focus 1:01 (round 1/4)", "Soon starts in 5m"])
+        from stillwater_ui.helper import wants_dnd
+
+        self.assertTrue(wants_dnd([{"item": {"dnd": True}, "status": {"type": "blocking"}}]))
+        self.assertFalse(wants_dnd([{"item": {"dnd": True}, "status": {}, "cycle": {"phase": "break"}}]))
+
     def test_week_intervals_autostart(self):
         from datetime import datetime
         start = datetime(2026, 12, 7).astimezone()  # a Monday, local

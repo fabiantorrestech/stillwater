@@ -125,6 +125,9 @@ class Client:
     def end_session(self, item_id: int) -> None:
         self.call({"op": "end_session", "id": item_id})
 
+    def start_round(self, item_id: int) -> None:
+        self.call({"op": "start_round", "id": item_id})
+
     def lists(self) -> list[dict[str, Any]]:
         return self.call({"op": "lists"})["lists"]
 

@@ -232,12 +232,33 @@ def quick_block(name: str, targets: Targets, minutes: int, now: datetime, *, foc
     return item
 
 
-def pomodoro(name: str, targets: Targets, work: int, brk: int, rounds: int, now: datetime, *, locked: bool = True) -> dict[str, Any]:
-    if not (1 <= work <= 600 and 0 <= brk <= 600 and 1 <= rounds <= 48):
+def pomodoro(
+    name: str,
+    targets: Targets,
+    work: int,
+    brk: int,
+    rounds: int,
+    now: datetime,
+    *,
+    locked: bool = True,
+    long_break: int = 0,
+    long_every: int = 0,
+    auto_start: bool = True,
+) -> dict[str, Any]:
+    if not (1 <= work <= 600 and 0 <= brk <= 600 and 1 <= rounds <= 48 and 0 <= long_break <= 600):
         raise ValueError("work 1–600 min, break 0–600 min, 1–48 rounds")
     item = new_item(name, targets)
-    end = now + timedelta(minutes=(work + brk) * rounds - brk)
+    total = 0
+    for r in range(rounds):
+        total += work
+        if r + 1 < rounds:
+            total += long_break if long_every and long_break and (r + 1) % long_every == 0 else brk
+    end = now + timedelta(minutes=total)
     item["schedule"] = {"type": "cycle", "start": iso(now), "work_minutes": work, "break_minutes": brk, "rounds": rounds}
+    if long_every and long_break:
+        item["schedule"] |= {"long_break_minutes": long_break, "long_every": long_every}
+    if not auto_start:
+        item["schedule"] |= {"auto_start": False, "started_rounds": 1}
     item["ends_at"] = iso(end)
     if locked:
         item["lock"] = lock_kind("until", until=end)
@@ -403,6 +424,17 @@ def lock_text(lock: dict[str, Any] | None) -> str:
     return text + (", never while in force" if lock.get("hold_while_active") else "")
 
 
+def cycle_text(cycle: dict[str, Any] | None) -> str | None:
+    """'Round 2 of 4 — focus, 12m left' from the daemon's cycle view."""
+    if not cycle:
+        return None
+    r, n, left = cycle["round"], cycle["rounds"], int(cycle["left_secs"])
+    if cycle["phase"] == "waiting":
+        return f"Break over — round {r} of {n} starts when you press Start"
+    what = "focus" if cycle["phase"] == "work" else "break"
+    return f"Round {r} of {n} — {what}, {fmt_minutes((left + 59) // 60)} left"
+
+
 def cycle_phase(item: dict[str, Any], now: datetime) -> str | None:
     """'Round 2 of 4 — work, 12m left' for Pomodoro items."""
     s = item.get("schedule", {})
@@ -500,6 +532,60 @@ def hud_rows(view: dict[str, Any], now: datetime) -> list[str]:
         left = max(0, limit - used)
         lines.append(f"{item['name']}: {fmt_minutes(used)} used · {fmt_minutes(left)} left this {a.get('period', 'day')}")
     return lines
+
+
+def countdown_rows(views: list[dict[str, Any]], now: datetime, lead_minutes: int = 15) -> list[str]:
+    """Countdowns for the readout: Pomodoro phases, timed blocks, and
+    blocks starting within `lead_minutes`."""
+    lines: list[str] = []
+    for v in views:
+        item, st = v["item"], v["status"]
+        c = v.get("cycle")
+        if c:
+            left = int(c["left_secs"])
+            if c["phase"] == "waiting":
+                lines.append(f"{item['name']}: break over — press Start")
+            else:
+                what = "focus" if c["phase"] == "work" else "break"
+                lines.append(f"{item['name']}: {what} {left // 60}:{left % 60:02d} (round {c['round']}/{c['rounds']})")
+        elif st.get("type") == "blocking" and st.get("until"):
+            left = max(0, int((parse_time(st["until"]) - now).total_seconds()))
+            lines.append(f"{item['name']}: {left // 3600}:{left % 3600 // 60:02d}:{left % 60:02d} to go")
+        elif st.get("type") == "scheduled" and st.get("starts_in_minutes") is not None and 0 < int(st["starts_in_minutes"]) <= lead_minutes:
+            lines.append(f"{item['name']} starts in {fmt_minutes(int(st['starts_in_minutes']))}")
+    return lines
+
+
+# Your own preferences (user-side; ~/.config/stillwater/prefs.json).
+PREFS_DEFAULTS: dict[str, Any] = {
+    "sounds": True,  # a sound at each Pomodoro change
+    "countdowns": True,  # countdowns in the on-screen readout
+    "saved_sessions": [],
+    "dnd_saved": None,  # the notification setting to restore after Do Not Disturb
+}
+
+
+def prefs_path() -> Path:
+    return hud_config_path().with_name("prefs.json")
+
+
+def load_prefs() -> dict[str, Any]:
+    p = dict(PREFS_DEFAULTS)
+    try:
+        saved = json.loads(prefs_path().read_text())
+        if isinstance(saved, dict):
+            p.update({k: v for k, v in saved.items() if k in PREFS_DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return p
+
+
+def save_prefs(**changes: Any) -> None:
+    p = load_prefs()
+    p.update(changes)
+    path = prefs_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(p, indent=1))
 
 
 # On-screen readout appearance (user-side; ~/.config/stillwater/hud.json).

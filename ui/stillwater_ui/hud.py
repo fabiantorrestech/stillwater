@@ -193,6 +193,9 @@ class Hud(Gtk.Window):
         if settings.get("usage_hud", True):
             for v in st.get("items", []):
                 rows += model.hud_rows(v, now)
+            if model.load_prefs().get("countdowns", True):
+                lead = int(settings.get("warn_before_block_minutes", 5) or 5)
+                rows += model.countdown_rows(st.get("items", []), now, lead)
         if not rows:
             self.hide()
             return True

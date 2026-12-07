@@ -81,8 +81,8 @@ enum Cmd {
         /// "Monk mode": block every website except the targets.
         #[arg(long)]
         focus: bool,
-        /// Pomodoro: WORK/BREAK minutes x ROUNDS, e.g. 25/5x4. Blocked
-        /// while working, free during breaks.
+        /// Pomodoro: WORK/BREAK minutes x ROUNDS, e.g. 25/5x4. Add /LONG@EVERY for long breaks (25/5x8/15@4) and +manual to start each round yourself (`start-round ID`).
+        /// Blocked while working, free during breaks.
         #[arg(long, conflicts_with_all = ["schedule", "duration", "daily", "rotate"])]
         pomodoro: Option<String>,
         /// Cover blocked pages instead of replacing them with the block page.
@@ -95,6 +95,9 @@ enum Cmd {
         /// `mon-fri@09:00/2h`. Repeat for several.
         #[arg(long)]
         autostart: Vec<String>,
+        /// Do Not Disturb (no desktop notifications) while it is in force.
+        #[arg(long)]
+        dnd: bool,
     },
     /// Website lists downloaded from the web: the complete adult list and
     /// your own (use them as `preset:NAME`).
@@ -143,6 +146,10 @@ enum Cmd {
     /// Gentle-prompt sessions: let yourself in through a block's prompt.
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Pomodoro started with +manual: begin the next focus round now.
+    StartRound {
+        id: u64,
+    },
     Delete {
         id: u64,
     },
@@ -419,7 +426,25 @@ fn apply_targets(
 }
 
 fn parse_pomodoro(s: &str) -> Result<stillwater_core::schedule::Cycle> {
-    let bad = || anyhow!("--pomodoro wants WORK/BREAK or WORK/BREAKxROUNDS minutes, e.g. 25/5x4");
+    let bad = || {
+        anyhow!(
+            "--pomodoro wants WORK/BREAK[xROUNDS][/LONG@EVERY][+manual] minutes, e.g. 25/5x4 or 25/5x8/15@4+manual"
+        )
+    };
+    let (s, manual) = s.strip_suffix("+manual").map_or((s, false), |s| (s, true));
+    let (s, long) = match s.rsplit_once('@') {
+        Some((head, every)) => {
+            let (head, long) = head.rsplit_once('/').ok_or_else(bad)?;
+            (
+                head,
+                Some((
+                    long.trim().parse::<u32>().map_err(|_| bad())?,
+                    every.trim().parse::<u32>().map_err(|_| bad())?,
+                )),
+            )
+        }
+        None => (s, None),
+    };
     let (wb, rounds) = s.split_once('x').map_or((s, "4"), |(a, b)| (a, b));
     let (w, b) = wb.split_once('/').ok_or_else(bad)?;
     let c = stillwater_core::schedule::Cycle {
@@ -427,6 +452,10 @@ fn parse_pomodoro(s: &str) -> Result<stillwater_core::schedule::Cycle> {
         work_minutes: w.trim().parse().map_err(|_| bad())?,
         break_minutes: b.trim().parse().map_err(|_| bad())?,
         rounds: rounds.trim().parse().map_err(|_| bad())?,
+        long_break_minutes: long.map_or(0, |l| l.0),
+        long_every: long.map_or(0, |l| l.1),
+        auto_start: !manual,
+        started_rounds: u32::from(manual),
     };
     if c.work_minutes == 0
         || c.rounds == 0
@@ -518,9 +547,9 @@ fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
 
 fn parse_autostart(s: &str) -> Result<stillwater_core::item::Autostart> {
     use stillwater_core::item::Autostart;
-    let (when, len) = s
-        .rsplit_once('/')
-        .ok_or_else(|| anyhow!("--autostart wants WHEN/LENGTH, e.g. signin/30m or mon-fri@09:00/2h"))?;
+    let (when, len) = s.rsplit_once('/').ok_or_else(|| {
+        anyhow!("--autostart wants WHEN/LENGTH, e.g. signin/30m or mon-fri@09:00/2h")
+    })?;
     let minutes = u32::try_from(parse_duration(len)?.as_mins()).unwrap_or(0);
     if when == "signin" {
         return Ok(Autostart::SignIn { minutes });
@@ -697,28 +726,25 @@ fn lock_text(l: Option<&Lock>) -> String {
     }
 }
 
-fn print_view(v: &ItemView) {
+fn print_cycle_and_autostart(v: &ItemView) {
     let i = &v.item;
-    println!(
-        "[{}] {}{} — {}\n    {}\n    lock: {}{}",
-        i.id,
-        i.name,
-        if i.kind == ItemKind::Focus {
-            " (focus)"
-        } else {
-            ""
-        },
-        fmt_status(&v.status),
-        summary(i),
-        lock_text(i.lock.as_ref()),
-        if v.locked {
-            " (closed)"
-        } else if i.lock.is_some() {
-            " (open)"
-        } else {
-            ""
-        },
-    );
+    if let Some(c) = &v.cycle {
+        let left = c.left_secs.max(0);
+        match c.phase.as_str() {
+            "waiting" => println!(
+                "    pomodoro: break over, round {} of {} waits for `stillwaterctl start-round {}`",
+                c.round, c.rounds, i.id
+            ),
+            p => println!(
+                "    pomodoro: round {} of {}, {} {}:{:02} left",
+                c.round,
+                c.rounds,
+                if p == "work" { "focus" } else { "break" },
+                left / 60,
+                left % 60
+            ),
+        }
+    }
     for a in &i.autostart {
         use stillwater_core::item::Autostart;
         let len = fmt_minutes(a.minutes() as usize);
@@ -742,6 +768,31 @@ fn print_view(v: &ItemView) {
             }
         }
     }
+}
+
+fn print_view(v: &ItemView) {
+    let i = &v.item;
+    println!(
+        "[{}] {}{} — {}\n    {}\n    lock: {}{}",
+        i.id,
+        i.name,
+        if i.kind == ItemKind::Focus {
+            " (focus)"
+        } else {
+            ""
+        },
+        fmt_status(&v.status),
+        summary(i),
+        lock_text(i.lock.as_ref()),
+        if v.locked {
+            " (closed)"
+        } else if i.lock.is_some() {
+            " (open)"
+        } else {
+            ""
+        },
+    );
+    print_cycle_and_autostart(v);
     let mut how = Vec::new();
     if i.web_action == stillwater_core::item::WebAction::Overlay {
         how.push("pages covered by an overlay");
@@ -1021,6 +1072,7 @@ fn run() -> Result<()> {
             overlay,
             apps,
             autostart,
+            dnd,
         } => {
             let mut item = BlockItem::new(ItemId(0), name.unwrap_or_else(|| targets.join(", ")));
             if overlay {
@@ -1053,6 +1105,7 @@ fn run() -> Result<()> {
             if let Some(p) = prompt {
                 item.prompt = Some(parse_prompt(&p, !no_intent)?);
             }
+            item.dnd = dnd;
             for a in &autostart {
                 item.autostart.push(parse_autostart(a)?);
             }
@@ -1148,6 +1201,10 @@ fn run() -> Result<()> {
             if !cli.json {
                 println!("Session open.");
             }
+        }
+        Cmd::StartRound { id } => {
+            c.call(&Request::StartRound { id: ItemId(id) })?;
+            println!("Round started.");
         }
         Cmd::Session(SessionCmd::End { id }) => {
             c.call(&Request::EndSession { id: ItemId(id) })?;

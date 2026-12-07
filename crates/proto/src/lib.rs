@@ -162,6 +162,10 @@ pub enum Request {
     EndSession {
         id: ItemId,
     },
+    /// Pomodoro without auto start: begin the next work round now.
+    StartRound {
+        id: ItemId,
+    },
     /// "Never mind": close the apps held behind an item's prompt.
     DismissAppPrompt {
         id: ItemId,
@@ -183,6 +187,18 @@ pub struct ItemView {
     /// Open gentle-prompt session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<stillwater_core::allowance::Session>,
+    /// Pomodoro items: where the cycle is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<CycleView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CycleView {
+    pub round: u32,
+    pub rounds: u32,
+    /// work | break | waiting
+    pub phase: String,
+    pub left_secs: i64,
 }
 
 /// An app paused behind a gentle prompt: the UI asks, then the daemon
