@@ -435,6 +435,8 @@ def status_text(status: dict[str, Any], now: datetime) -> str:
         m = status.get("starts_in_minutes")
         return f"Starts in {fmt_minutes(m)}" if m is not None else "Not scheduled"
     if kind == "allowed":
+        if status.get("remaining_secs") is None:
+            return "Allowed"
         return f"Allowed — {fmt_minutes(int(status['remaining_secs']) // 60)} left"
     if kind == "gated":
         bits = ["Behind a prompt"]

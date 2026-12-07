@@ -339,3 +339,26 @@ def test_monk_mode_editing_keeps_apps_and_extras():
 
 def test_unlimited_allowance_text():
     assert "allowed" in model.schedule_text({"allowance": {"type": "unlimited"}})
+
+
+def test_writer_session_ends_when_its_block_finishes():
+    from stillwater_ui.writer import session_alive
+
+    class C:
+        def __init__(self, items):
+            self.items = items
+
+        def status(self):
+            return {"items": self.items}
+
+    future = model.iso(datetime.now(timezone.utc) + timedelta(minutes=5))
+    past = model.iso(datetime.now(timezone.utc) - timedelta(minutes=5))
+    live = {"item": {"id": 7, "writer": True, "ends_at": future}, "status": {"type": "blocking"}}
+    assert session_alive(C([live]), 7) is True
+    assert session_alive(C([dict(live, status={"type": "finished"})]), 7) is False
+    assert session_alive(C([{"item": {"id": 7, "writer": True, "ends_at": past}, "status": {"type": "blocking"}}]), 7) is False
+    assert session_alive(C([]), 7) is False
+
+
+def test_allowed_status_without_a_budget():
+    assert model.status_text({"type": "allowed"}, datetime.now(timezone.utc)) == "Allowed"

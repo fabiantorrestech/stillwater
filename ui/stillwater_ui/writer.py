@@ -300,12 +300,27 @@ def GLib_escape(s: str) -> str:  # noqa: N802
 
 
 def session_alive(client: Any, item_id: int) -> bool | None:
-    """Whether the session's block still exists; None if Stillwater did not answer."""
+    """Whether the session's block is still holding you; None if
+    Stillwater did not answer. A block whose time limit has run out is
+    kept for a while as "finished": that session is over."""
     try:
         st = client.status()
     except Exception:  # noqa: BLE001
         return None
-    return any(v["item"]["id"] == item_id and v["item"].get("writer") for v in st.get("items", []))
+    for v in st.get("items", []):
+        item = v["item"]
+        if item["id"] != item_id or not item.get("writer"):
+            continue
+        if (v.get("status") or {}).get("type") in ("finished", "disabled"):
+            return False
+        ends = item.get("ends_at")
+        if ends:
+            from .model import parse_time
+
+            if parse_time(ends) <= datetime.now().astimezone():
+                return False
+        return True
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
