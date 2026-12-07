@@ -138,6 +138,8 @@ pub struct Daemon {
     protect_warned: BTreeSet<String>,
     /// Apps with a web engine seen lately, for the UI.
     web_apps_seen: BTreeSet<String>,
+    /// The previous tick's time: a long gap means the computer slept.
+    last_tick: Option<Timestamp>,
     /// When a shutdown device block powers the computer off (not kept:
     /// after a boot the grace period starts again).
     poweroff_at: Option<Timestamp>,
@@ -280,6 +282,7 @@ impl Daemon {
             protect_warned: BTreeSet::new(),
             web_apps_seen: BTreeSet::new(),
             poweroff_at: None,
+            last_tick: None,
             boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .ok()
                 .map(|s| s.trim().to_owned()),
@@ -1286,6 +1289,15 @@ impl Daemon {
             Some(format!("{}@{secs}", d.xauthority.display()))
         });
         let new_signin = signin.is_some() && signin != self.runtime.signin_key;
+        // The daemon is frozen while the computer sleeps: a gap of more
+        // than half a minute between ticks is a wake-up.
+        let woke = self
+            .last_tick
+            .is_some_and(|t| now.duration_since(t) > SignedDuration::from_secs(30));
+        self.last_tick = Some(now);
+        if woke {
+            info!("woke from sleep");
+        }
         let mut fire: Vec<(ItemId, Timestamp, &'static str)> = Vec::new();
         for item in &self.state.items {
             let last = self.runtime.autostarted.get(&item.id).copied();
@@ -1298,6 +1310,13 @@ impl Daemon {
                         })
                         .flatten()
                         .map(|end| (end, "at sign-in")),
+                    stillwater_core::item::Autostart::Wake { minutes } => woke
+                        .then(|| {
+                            now.checked_add(SignedDuration::from_mins(i64::from(*minutes)))
+                                .ok()
+                        })
+                        .flatten()
+                        .map(|end| (end, "after sleep")),
                     other => other.due(&zoned, last).map(|(_, end)| (end, "on schedule")),
                 };
                 if let Some((end, why)) = due {
@@ -2884,6 +2903,27 @@ mod tests {
             r.ok(R::RequestUnlock { target: t }),
             Reply::Unlock(UnlockInfo::Code { .. })
         ));
+    }
+
+    #[test]
+    fn wake_autostart() {
+        let mut r = Rig::new();
+        let mut i = item("after sleep", &["x.com"]);
+        i.enabled = false;
+        i.autostart = vec![stillwater_core::item::Autostart::Wake { minutes: 30 }];
+        let id = r.create(i);
+        r.advance(1);
+        r.advance(1);
+        assert!(
+            r.d.state.item(id).is_some_and(|i| !i.enabled),
+            "no sleep yet"
+        );
+        r.advance(3600); // the daemon did not run for an hour: asleep
+        assert!(
+            r.d.state
+                .item(id)
+                .is_some_and(|i| i.enabled && i.ends_at.is_some())
+        );
     }
 
     #[test]

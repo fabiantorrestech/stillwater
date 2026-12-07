@@ -14,7 +14,7 @@ Features considered for Stillwater after v0.1, drawn from Cold Turkey
 | V1.5 | Adult lists in two strengths (everyday `preset:adult`, complete `preset:adult-mega` from StevenBlack/hosts, refreshed weekly) and your own web blocklists (`preset:custom-NAME`) | Cold Turkey, DigitalZen |
 | V2 ✅ | Locks: restart lock, schedule lock, your own password, "never unlock while in force" | Cold Turkey, DigitalZen |
 | V2 ✅ | Pause friction: daily pause limit and a delay before a pause starts | DigitalZen |
-| V2 ✅ | Autostart: at sign-in, daily at a time on chosen days, once (CLI); wake still to do | Cold Turkey 4.6 |
+| V2 ✅ | Autostart: at sign-in, after sleep, daily at a time on chosen days, once (CLI) | Cold Turkey 4.6 |
 | V3 ✅ | Gentle prompts for apps: the app is paused and the prompt pops up over it | Curbox |
 | V3 ✅ | Allowances in minutes or hours per day, week or month | Cold Turkey 4.6 |
 | V3 ✅ | Gentle prompts in front of an allowance: wait (seconds to days), state your intent (40 characters by default), visit length, visits per day, wait between visits; a full block wins over a prompt | Curbox |

@@ -184,6 +184,8 @@ pub struct BreakRule {
 pub enum Autostart {
     /// When you sign in.
     SignIn { minutes: u32 },
+    /// When the computer wakes from sleep.
+    Wake { minutes: u32 },
     /// At a time of day (minutes after midnight) on some weekdays
     /// (0 = Monday). If the computer was off then, it still starts later
     /// within the window.
@@ -202,9 +204,10 @@ pub const MAX_AUTOSTART_MINUTES: u32 = 24 * 60;
 impl Autostart {
     pub fn minutes(&self) -> u32 {
         match self {
-            Self::SignIn { minutes } | Self::Daily { minutes, .. } | Self::Once { minutes, .. } => {
-                *minutes
-            }
+            Self::SignIn { minutes }
+            | Self::Wake { minutes }
+            | Self::Daily { minutes, .. }
+            | Self::Once { minutes, .. } => *minutes,
         }
     }
 
@@ -238,7 +241,7 @@ impl Autostart {
             (start <= ts && ts < end && last.is_none_or(|l| l < start)).then_some((start, end))
         };
         match self {
-            Self::SignIn { .. } => None,
+            Self::SignIn { .. } | Self::Wake { .. } => None,
             Self::Once { at, .. } => fits(*at),
             Self::Daily { time, days, .. } => {
                 // Today's and yesterday's start (a window can cross midnight).

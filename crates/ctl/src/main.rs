@@ -625,11 +625,14 @@ fn parse_lock(spec: &str, ends_at: Option<Timestamp>) -> Result<Option<Lock>> {
 fn parse_autostart(s: &str) -> Result<stillwater_core::item::Autostart> {
     use stillwater_core::item::Autostart;
     let (when, len) = s.rsplit_once('/').ok_or_else(|| {
-        anyhow!("--autostart wants WHEN/LENGTH, e.g. signin/30m or mon-fri@09:00/2h")
+        anyhow!("--autostart wants WHEN/LENGTH, e.g. signin/30m, wake/30m or mon-fri@09:00/2h")
     })?;
     let minutes = u32::try_from(parse_duration(len)?.as_mins()).unwrap_or(0);
     if when == "signin" {
         return Ok(Autostart::SignIn { minutes });
+    }
+    if when == "wake" {
+        return Ok(Autostart::Wake { minutes });
     }
     let (days, time) = when
         .split_once('@')
@@ -829,6 +832,7 @@ fn print_cycle_and_autostart(v: &ItemView) {
         let len = fmt_minutes(a.minutes() as usize);
         match a {
             Autostart::SignIn { .. } => println!("    autostart: at sign-in, for {len}"),
+            Autostart::Wake { .. } => println!("    autostart: after sleep, for {len}"),
             Autostart::Daily { time, days, .. } => {
                 const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
                 let d: Vec<&str> = days

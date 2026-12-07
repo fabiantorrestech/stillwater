@@ -825,8 +825,9 @@ class ItemEditor(Gtk.Dialog):
         # Autostart
         rules = list((item or {}).get("autostart", []))
         signin = next((r for r in rules if r["type"] == "sign_in"), None)
+        wake = next((r for r in rules if r["type"] == "wake"), None)
         daily = next((r for r in rules if r["type"] == "daily"), None)
-        self._other_autostart = [r for r in rules if r is not signin and r is not daily]
+        self._other_autostart = [r for r in rules if r is not signin and r is not daily and r is not wake]
         abox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         r1 = Gtk.Box(spacing=6)
         self.as_signin = Gtk.CheckButton(label="When I sign in, for", active=signin is not None)
@@ -835,6 +836,13 @@ class ItemEditor(Gtk.Dialog):
         for w in (self.as_signin, self.as_signin_min, Gtk.Label(label="minutes")):
             r1.add(w)
         abox.add(r1)
+        rw = Gtk.Box(spacing=6)
+        self.as_wake = Gtk.CheckButton(label="When the computer wakes from sleep, for", active=wake is not None)
+        self.as_wake_min = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.as_wake_min.set_value(wake["minutes"] if wake else 60)
+        for w in (self.as_wake, self.as_wake_min, Gtk.Label(label="minutes")):
+            rw.add(w)
+        abox.add(rw)
         r2 = Gtk.Box(spacing=6)
         self.as_daily = Gtk.CheckButton(label="Every", active=daily is not None)
         r2.add(self.as_daily)
@@ -1095,6 +1103,8 @@ class ItemEditor(Gtk.Dialog):
         rules = list(self._other_autostart)
         if self.as_signin.get_active():
             rules.append({"type": "sign_in", "minutes": int(self.as_signin_min.get_value())})
+        if self.as_wake.get_active():
+            rules.append({"type": "wake", "minutes": int(self.as_wake_min.get_value())})
         if self.as_daily.get_active():
             days = [n for n, b in enumerate(self.as_days) if b.get_active()]
             hm = model.parse_hhmm(self.as_time.get_text())

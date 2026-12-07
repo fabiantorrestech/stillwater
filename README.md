@@ -37,7 +37,7 @@ The enforcement runs as a root service. While a block is locked, the account you
 - **When a block applies:** always; on a weekly schedule; with a daily allowance ("30 minutes a day, then block"); or rotating ("10 minutes on, 50 off").
   - Allowance is only counted while you are actually using the site or app.
   - It is not counted while you are idle, unless audio is playing.
-- **Autostart:** a block can turn itself on at sign-in or every chosen weekday at a set time, for a set length (`--autostart signin/30m --autostart mon-fri@09:00/2h`). If the computer was off at the start time, it still turns on for what is left.
+- **Autostart:** a block can turn itself on at sign-in, when the computer wakes from sleep, or every chosen weekday at a set time, for a set length (`--autostart signin/30m --autostart wake/30m --autostart mon-fri@09:00/2h`). If the computer was off at the start time, it still turns on for what is left.
 - **Statistics:** time per site and app, per day (Stats page, or `stillwaterctl stats --days 30`). Counted only while it is in front and you are not idle; private windows only if you allow it. Kept on this computer for 90 days by default (Settings → Statistics; 0 turns it off). Export to JSON or delete it all.
 - **Pause limits:** Settings → Pauses caps pauses per day and can make a pause start only after a delay.
 - **Focus sessions:** block for N minutes, Pomodoro (blocked while you work, open during breaks), and a stopwatch. You get a warning before a scheduled block starts.
