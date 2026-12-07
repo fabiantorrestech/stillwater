@@ -442,6 +442,19 @@ const MONK_ALWAYS: &[&str] = &[
     "xfdesktop",
     "plank",
     "polkit-gnome-authentication-agent-1",
+    "polkit-mate-authentication-agent-1",
+    "lxpolkit",
+    "gcr-prompter",
+    "nm-applet",
+    "nm-connection-editor",
+    "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-gnome",
+    "xfce4-panel",
+    "xfce4-notifyd",
+    "mate-panel",
+    "plasmashell",
+    "conky",
+    "onboard",
 ];
 
 /// Monk mode for apps: the in-force focus item that wants this window out

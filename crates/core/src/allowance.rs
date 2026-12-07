@@ -87,8 +87,8 @@ impl Allowance {
         match (self, other) {
             (Self::None, _) => true,
             (_, Self::None) => false,
-            // A longer period with no more minutes allows no more use in
-            // any stretch of time (60/week ≤ 60/day), never the reverse.
+            // A different period restarts the count (used time is kept per
+            // period), so only fewer minutes in the same period is stricter.
             (
                 Self::Daily {
                     minutes: a,
@@ -98,7 +98,7 @@ impl Allowance {
                     minutes: b,
                     period: pb,
                 },
-            ) => a <= b && pa >= pb,
+            ) => a <= b && pa == pb,
             (
                 Self::Daily { minutes: a, .. },
                 Self::Rotate {
@@ -106,11 +106,8 @@ impl Allowance {
                 },
             ) => a <= b,
             (Self::Rotate { .. }, Self::Daily { .. }) => false,
-            // In any calendar period no longer than the window, a rolling
-            // allowance gives at most its minutes.
-            (Self::Rolling { minutes: a, hours }, Self::Daily { minutes: b, period }) => {
-                a <= b && *period == Period::Day && *hours >= 24
-            }
+            // Switching between rolling and calendar counting starts the
+            // count afresh, so it never counts as stricter.
             (
                 Self::Rolling {
                     minutes: a,
@@ -476,7 +473,7 @@ mod tests {
         assert!(Allowance::None.is_at_most(&d(5, Period::Day)));
         assert!(!d(5, Period::Day).is_at_most(&Allowance::None));
         assert!(d(5, Period::Day).is_at_most(&d(6, Period::Day)));
-        assert!(d(60, Period::Week).is_at_most(&d(60, Period::Day)));
+        assert!(!d(60, Period::Week).is_at_most(&d(60, Period::Day)));
         assert!(!d(10, Period::Day).is_at_most(&d(60, Period::Week)));
         // Old documents without a period are per day.
         let old: Allowance =
@@ -559,7 +556,7 @@ mod tests {
             hours: 3
         }));
         assert!(
-            Allowance::Rolling {
+            !Allowance::Rolling {
                 minutes: 10,
                 hours: 24
             }

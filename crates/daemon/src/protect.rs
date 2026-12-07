@@ -78,21 +78,34 @@ const ENGINE_SAFE: &[&str] = &[
 pub fn engine_safe(p: &ProcInfo) -> bool {
     let exe = p.exe.as_deref().unwrap_or("");
     exe.starts_with("/usr/libexec/") || exe.starts_with("/usr/lib/") || {
-        let name = app_name(p);
+        let name = app_name(p, &[]);
         ENGINE_SAFE
             .iter()
             .any(|s| name == *s || name.starts_with(&format!("{s}-")))
     }
 }
 
-/// A short name for the app (executable base name).
-pub fn app_name(p: &ProcInfo) -> String {
-    p.exe
+const INTERPRETERS: &[&str] = &["python", "python3", "perl", "ruby", "node", "gjs", "java"];
+
+/// A short name for the app: the executable, or for interpreters
+/// (`python3 /usr/bin/foo`) the script.
+pub fn app_name(p: &ProcInfo, args: &[String]) -> String {
+    let exe = p
+        .exe
         .as_deref()
         .map(base)
         .filter(|b| !b.is_empty())
-        .unwrap_or(&p.comm)
-        .to_owned()
+        .unwrap_or(&p.comm);
+    let interp = INTERPRETERS.iter().any(|i| {
+        exe == *i
+            || exe.strip_prefix(i).is_some_and(|r| {
+                r.starts_with('.') || r.chars().all(|c| c.is_ascii_digit() || c == '.')
+            })
+    });
+    if interp && let Some(script) = args.iter().skip(1).find(|a| !a.starts_with('-')) {
+        return base(script).to_owned();
+    }
+    exe.to_owned()
 }
 
 #[cfg(test)]
@@ -164,5 +177,14 @@ mod tests {
             "/usr/libexec/evolution-data-server/evolution-alarm-notify"
         )));
         assert!(!engine_safe(&proc_("whatsie", "/app/bin/whatsie")));
+        let py = proc_("foo", "/usr/bin/python3.12");
+        let args: Vec<String> = ["python3", "-s", "/usr/bin/foo-viewer"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(app_name(&py, &args), "foo-viewer");
+        assert_eq!(
+            app_name(&proc_("whatsie", "/app/bin/whatsie"), &[]),
+            "whatsie"
+        );
     }
 }

@@ -102,7 +102,9 @@ pub struct Daemon {
     /// Breaks asked for from block pages, for the tray to pick up.
     break_asks: BTreeMap<ItemId, Timestamp>,
     /// Password locks: no new guess before this time after a wrong one.
-    password_wait: BTreeMap<LockTarget, Timestamp>,
+    password_wait: Option<Timestamp>,
+    /// Wrong lock passwords in a row (any lock): each doubles the wait.
+    password_failures: u32,
     /// Codes handed out for breaks, by item.
     break_codes: BTreeMap<ItemId, PendingCode>,
     /// pid → when to escalate to SIGKILL.
@@ -207,6 +209,42 @@ fn locked(what: &str) -> (ErrorCode, String) {
 /// Notification key shared by the "allow in private windows" notes.
 const INCOGNITO_NOTE: &str = "incognito";
 const DEVICE_NOTE: &str = "device";
+/// A locked Writer session can't be ended earlier than this.
+const WRITER_MIN_MINUTES: i64 = 5;
+/// Shown instead of a password lock's hash.
+const HIDDEN_PHC: &str = "hidden";
+
+fn hide_phc(lock: &mut Option<Lock>) {
+    if let Some(Lock {
+        kind: LockKind::Password { phc, .. },
+        ..
+    }) = lock
+    {
+        HIDDEN_PHC.clone_into(phc);
+    }
+}
+
+/// A client echoes the hidden marker back: put the real hash back.
+fn restore_phc(new: &mut Option<Lock>, old: Option<&Lock>) {
+    if let (
+        Some(Lock {
+            kind:
+                LockKind::Password {
+                    phc,
+                    new_password: None,
+                },
+            ..
+        }),
+        Some(Lock {
+            kind: LockKind::Password { phc: old_phc, .. },
+            ..
+        }),
+    ) = (new.as_mut(), old)
+        && phc == HIDDEN_PHC
+    {
+        phc.clone_from(old_phc);
+    }
+}
 
 fn from_secret(e: &SecretError) -> (ErrorCode, String) {
     match e {
@@ -265,7 +303,8 @@ impl Daemon {
             backends,
             pending_codes: BTreeMap::new(),
             break_codes: BTreeMap::new(),
-            password_wait: BTreeMap::new(),
+            password_wait: None,
+            password_failures: 0,
             break_asks: BTreeMap::new(),
             terminating: BTreeMap::new(),
             hosts_entries: 0,
@@ -386,6 +425,15 @@ impl Daemon {
                 if !item.writer {
                     return Err(bad("not a Writer session"));
                 }
+                // The daemon can't count words; it at least holds a locked
+                // session for its first minutes.
+                if item.is_locked(now, &self.tz)
+                    && item.created_at.is_some_and(|c| {
+                        now.duration_since(c) < SignedDuration::from_mins(WRITER_MIN_MINUTES)
+                    })
+                {
+                    return Err(locked("the Writer session (it runs at least 5 minutes)"));
+                }
                 self.state.items.retain(|i| i.id != id);
                 self.runtime.usage.retain(|i| i != id);
                 info!(%id, "writer goal met; session ended");
@@ -402,9 +450,11 @@ impl Daemon {
                 self.persist()?;
                 Ok(Reply::Done)
             }
-            Request::GetSettings => Ok(Reply::Settings {
-                settings: self.state.settings.clone(),
-            }),
+            Request::GetSettings => {
+                let mut settings = self.state.settings.clone();
+                hide_phc(&mut settings.protection_lock);
+                Ok(Reply::Settings { settings })
+            }
             Request::UpdateSettings { settings } => self.update_settings(settings, now),
             Request::EmergencyStop { proof } => self.emergency_stop(proof.as_ref(), now),
             Request::SetFriendPassword { password, current } => {
@@ -453,6 +503,7 @@ impl Daemon {
                 if self.runtime.device.take().is_none() {
                     return Err(bad("no device block is running"));
                 }
+                self.runtime.device_trial_done = true;
                 self.poweroff_at = None;
                 self.save_runtime(now);
                 warn!("device block released with the friend password");
@@ -578,8 +629,10 @@ impl Daemon {
 
     fn view(&self, item: &BlockItem, eval: &Evaluation, now: Timestamp) -> ItemView {
         let usage = &self.runtime.usage;
+        let mut shown = item.clone();
+        hide_phc(&mut shown.lock);
         ItemView {
-            item: item.clone(),
+            item: shown,
             status: eval
                 .status
                 .get(&item.id)
@@ -703,6 +756,7 @@ impl Daemon {
         };
         let mut settings = self.state.settings.clone();
         strip(&mut settings.protection_lock);
+        hide_phc(&mut settings.protection_lock);
         let items = self
             .state
             .items
@@ -711,6 +765,7 @@ impl Daemon {
             .cloned()
             .map(|mut i| {
                 strip(&mut i.lock);
+                hide_phc(&mut i.lock);
                 i.paused_until = None;
                 i.pause_from = None;
                 i.created_at = None;
@@ -868,6 +923,11 @@ impl Daemon {
             return Err(bad("not available in this mode"));
         }
         let trial = !self.runtime.device_trial_done;
+        if !trial && !self.friend.is_set() {
+            return Err(bad(
+                "set a friend password first: it is the only way to end a device block early",
+            ));
+        }
         let current = self.runtime.device.clone().filter(|d| d.active(now));
         if trial && current.is_some() {
             return Err(bad("the device-block trial is running; wait for it to end"));
@@ -1083,7 +1143,7 @@ impl Daemon {
                 }
                 *phc =
                     crate::secrets::FriendSecret::hash(&pw).map_err(|e| internal(e.to_string()))?;
-            } else if phc.is_empty() {
+            } else if phc.is_empty() || phc == HIDDEN_PHC {
                 return Err(bad("a password lock needs a password"));
             }
         }
@@ -1148,6 +1208,7 @@ impl Daemon {
             .ok_or_else(|| not_found(new.id))?
             .clone();
         new.created_at = old.created_at;
+        restore_phc(&mut new.lock, old.lock.as_ref());
         // Lock state is daemon-owned: carry it over when the lock is unchanged.
         match (&old.lock, &mut new.lock) {
             (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
@@ -1613,15 +1674,22 @@ impl Daemon {
                 let LockKind::Password { phc, .. } = &lock.kind else {
                     return Err(bad("this lock does not take a password"));
                 };
-                if self.password_wait.get(&target).is_some_and(|t| *t > now) {
-                    return Err(bad("wait a few seconds before trying again"));
+                if let Some(t) = self.password_wait.filter(|t| *t > now) {
+                    return Err(bad(format!(
+                        "wait {} s before trying again",
+                        (t - now).get_seconds().max(1)
+                    )));
                 }
                 if !crate::secrets::FriendSecret::matches(phc, password) {
-                    let wait = now.checked_add(SignedDuration::from_secs(5)).unwrap_or(now);
-                    self.password_wait.insert(target, wait);
+                    self.password_failures = self.password_failures.saturating_add(1);
+                    let secs = 5_i64 << self.password_failures.min(10).saturating_sub(1);
+                    self.password_wait = now
+                        .checked_add(SignedDuration::from_secs(secs.min(3600)))
+                        .ok();
                     return Err((ErrorCode::WrongProof, "wrong password".into()));
                 }
-                self.password_wait.remove(&target);
+                self.password_failures = 0;
+                self.password_wait = None;
             }
             Proof::Friend { password } => {
                 if !self.friend_opens(&lock) {
@@ -1642,6 +1710,7 @@ impl Daemon {
 
     fn update_settings(&mut self, mut new: Settings, now: Timestamp) -> Res {
         let old = self.state.settings.clone();
+        restore_phc(&mut new.protection_lock, old.protection_lock.as_ref());
         match (&old.protection_lock, &mut new.protection_lock) {
             (Some(o), Some(n)) if o.kind == n.kind => n.state = o.state.clone(),
             (_, Some(n)) => {
@@ -1999,7 +2068,7 @@ impl Daemon {
                         .procs
                         .libraries(p.pid)
                         .and_then(|l| crate::protect::web_engine(&l))
-                        .map(|e| (crate::protect::app_name(p), e));
+                        .map(|e| (crate::protect::app_name(p, &args), e));
                     self.web_engines.insert(p.pid, v.clone());
                     v
                 };
@@ -3026,6 +3095,25 @@ mod tests {
                 .contains("hunter22")
         );
         assert_eq!(r.err(R::DeleteItem { id }), ErrorCode::Locked);
+        // Clients see a marker, never the hash; echoing it back keeps the lock.
+        let Reply::Status(st) = r.ok(R::Status) else {
+            unreachable!()
+        };
+        let shown = st
+            .items
+            .iter()
+            .find(|v| v.item.id == id)
+            .map(|v| v.item.clone());
+        let Some(mut shown) = shown else {
+            unreachable!()
+        };
+        assert!(
+            !serde_json::to_string(&shown)
+                .unwrap_or_default()
+                .contains("argon2")
+        );
+        shown.reminders.push("breathe".into());
+        r.ok(R::UpdateItem { item: shown });
         let target = LockTarget::Item(id);
         assert_eq!(
             r.err(R::Unlock {
@@ -3131,6 +3219,12 @@ mod tests {
         let w = r.create(i);
         assert_eq!(r.err(R::DeleteItem { id: w }), ErrorCode::Locked);
         assert_eq!(r.err(R::WriterDone { id: normal }), ErrorCode::BadRequest);
+        assert_eq!(
+            r.err(R::WriterDone { id: w }),
+            ErrorCode::Locked,
+            "too soon"
+        );
+        r.advance(301);
         r.ok(R::WriterDone { id: w });
         assert!(r.d.state.item(w).is_none());
         assert!(r.d.state.item(normal).is_some());

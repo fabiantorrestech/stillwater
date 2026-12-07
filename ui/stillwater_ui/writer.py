@@ -153,6 +153,7 @@ class WriterWindow:
         self.s = session
         self.client = client
         self.done = False
+        self.goal_reached = False
         self.dirty = False
         self.ticks = 0
         self.win = Gtk.Window(title="Stillwater Writer")
@@ -244,23 +245,34 @@ class WriterWindow:
 
     def _tick(self) -> bool:
         frac, label = progress(self.s.goal_kind, self.s.goal, self.text(), time.time() - self.s.started)
-        if frac >= 1.0 and not self.done:
-            self._goal_met()
-        self.prog.set_fraction(frac)
-        self.label.set_markup(("<b>Goal met.</b> " if self.done else "") + GLib_escape(label))
         self.ticks += 1
-        if not self.done and self.ticks % 15 == 0 and not session_alive(self.client, self.s.item_id):
+        just_reached = frac >= 1.0 and not self.goal_reached
+        if just_reached:
+            self.goal_reached = True
+            self._autosave()
+        if self.goal_reached and not self.done and (just_reached or self.ticks % 5 == 0):
+            self._try_end()
+        if not self.done and self.ticks % 15 == 0 and session_alive(self.client, self.s.item_id) is False:
             # The time limit ran out (or the block was removed): free to go.
-            self._goal_met()
+            self._ended()
+        self.prog.set_fraction(frac)
+        prefix = "<b>Goal met.</b> " if self.done else ("<b>Goal met</b> — ending the session… " if self.goal_reached else "")
+        self.label.set_markup(prefix + GLib_escape(label))
         return True
 
-    def _goal_met(self) -> None:
-        self.done = True
-        self._autosave()
+    def _try_end(self) -> None:
+        """Ask Stillwater to end the session; it holds it for its first minutes."""
         try:
             self.client.call({"op": "writer_done", "id": self.s.item_id})
-        except Exception as e:  # noqa: BLE001 - the session ends by its time limit anyway
-            print(f"writer: could not end the session item: {e}", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001 - tried again in a few seconds
+            if session_alive(self.client, self.s.item_id) is not False:
+                print(f"writer: session not ended yet: {e}", file=sys.stderr)
+                return
+        self._ended()
+
+    def _ended(self) -> None:
+        self.done = True
+        self._autosave()
         Session.clear()
         self.win.set_keep_above(False)
         self.finish.set_sensitive(True)
@@ -285,11 +297,12 @@ def GLib_escape(s: str) -> str:  # noqa: N802
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def session_alive(client: Any, item_id: int) -> bool:
+def session_alive(client: Any, item_id: int) -> bool | None:
+    """Whether the session's block still exists; None if Stillwater did not answer."""
     try:
         st = client.status()
     except Exception:  # noqa: BLE001
-        return False
+        return None
     return any(v["item"]["id"] == item_id and v["item"].get("writer") for v in st.get("items", []))
 
 
@@ -301,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
 
     client = Client()
     s = Session.load()
-    if s and not session_alive(client, s.item_id):
+    if s and session_alive(client, s.item_id) is False:
         Session.clear()
         s = None
     if s is None:
