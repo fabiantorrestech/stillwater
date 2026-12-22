@@ -244,6 +244,11 @@ class MainWindow(Gtk.ApplicationWindow):
         stack.add_titled(self._writer_page(), "writer", "Writer")
         stack.add_titled(self._blocks_page(), "blocks", "Rules")
         stack.add_titled(self._focus_page(), "focus", "Focus")
+        from .noisepage import NoisePage
+
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(NoisePage(app.noise))
+        stack.add_titled(scroll, "noise", "Noise")
         from .stats import StatsPage
 
         self.stats_page = StatsPage(self, self.client)
@@ -292,6 +297,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 ("writer", "accessories-text-editor-symbolic", "Writer"),
                 ("blocks", "action-unavailable-symbolic", "Rules"),
                 ("focus", "alarm-symbolic", "Focus"),
+                ("noise", "audio-volume-high-symbolic", "Noise"),
                 ("stats", "utilities-system-monitor-symbolic", "Stats"),
                 ("browsers", "web-browser-symbolic", "Browsers"),
             )
@@ -310,6 +316,10 @@ class MainWindow(Gtk.ApplicationWindow):
         side.pack_start(brand, False, False, 0)
         side.pack_start(top, True, True, 0)
         side.pack_end(bottom, False, False, 0)
+        side.pack_end(Gtk.Separator(), False, False, 0)
+        from .noisepage import MiniPlayer
+
+        side.pack_end(MiniPlayer(self.get_application().noise), False, False, 0)
         side.pack_end(Gtk.Separator(), False, False, 0)
         # Writer's row is shown or hidden from Settings.
         self.nav_rows["writer"][1].set_no_show_all(True)
@@ -1843,12 +1853,16 @@ class StillwaterApp(Gtk.Application):
         self.tray = None
         self.hold_for_tray = False
         self.hud: Any = None
+        self.noise: Any = None
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        from .noise import Noise
+
+        self.noise = Noise(raise_window=self._show_noise)
         if XApp is not None:
             self.tray = XApp.StatusIcon()
             self.tray.set_icon_name("stillwater")
@@ -1859,6 +1873,10 @@ class StillwaterApp(Gtk.Application):
                 mi = Gtk.MenuItem(label=label)
                 mi.connect("activate", cb)
                 menu.append(mi)
+            self.noise_item = Gtk.MenuItem(label="Play noise")
+            self.noise_item.connect("activate", lambda *_a: self.noise.toggle())
+            menu.insert(self.noise_item, 1)
+            self.noise.listeners.append(lambda: self.noise_item.set_label("Pause noise" if self.noise.playing else "Play noise"))
             menu.show_all()
             self.tray.set_secondary_menu(menu)
             self.hold()
@@ -1877,7 +1895,7 @@ class StillwaterApp(Gtk.Application):
 
     def do_command_line(self, cmd: Gio.ApplicationCommandLine) -> int:
         args = cmd.get_arguments()[1:]
-        busy = self.asking or any(w.is_visible() for w in self.get_windows())
+        busy = self._busy()
         if "--tray" not in args and code_updated() and not busy and _new_code_imports():
             # Opened after an update: start the new version and show it.
             GLib.idle_add(self.restart, True)
@@ -1892,9 +1910,22 @@ class StillwaterApp(Gtk.Application):
             self.window.hide()
         return 0
 
+    def do_shutdown(self) -> None:
+        if self.noise is not None:
+            self.noise.close()
+        Gtk.Application.do_shutdown(self)
+
+    def _busy(self) -> bool:
+        """Whether a restart now would interrupt something."""
+        return bool(self.asking) or self.noise.playing or any(w.is_visible() for w in self.get_windows())
+
+    def _show_noise(self) -> None:
+        self.show_window()
+        self.window.show_page("noise")  # type: ignore[union-attr]
+
     def _check_update(self) -> bool:
-        # Restart into a newly installed version while nothing is open.
-        busy = self.asking or any(w.is_visible() for w in self.get_windows())
+        # Restart into a newly installed version while nothing is open or playing.
+        busy = self._busy()
         if code_updated() and not busy and _new_code_imports():
             self.restart(False)
         return True
@@ -1903,6 +1934,7 @@ class StillwaterApp(Gtk.Application):
         """Replace this process with the installed version."""
         argv = [sys.executable, sys.argv[0], "--tray"] + (["--show"] if show else [])
         print("stillwater-ui: a new version was installed; restarting", file=sys.stderr)
+        self.noise.close()
         os.execv(sys.executable, argv)
         return False
 

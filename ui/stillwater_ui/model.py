@@ -1034,6 +1034,7 @@ PREFS_DEFAULTS: dict[str, Any] = {
     "dnd_saved": None,  # the notification setting to restore after Do Not Disturb
     "writer_in_sidebar": True,  # Writer as its own page in the sidebar
     "week_start": 0,  # first day of the week: 0 = Monday … 6 = Sunday
+    "noise": {},  # the focus noise player (see noise.DEFAULTS)
 }
 
 

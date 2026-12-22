@@ -47,6 +47,7 @@ You set up **rules**: what to block, when, where and how strictly. The enforceme
   - A sound at each change, and Do Not Disturb while you focus (`--dnd`, or per rule in the editor).
   - Save the Focus page's settings as named sessions and load them again.
   - The on-screen readout shows countdowns: the Pomodoro phase, time left on timed rules, and rules about to start.
+- **Focus noise** (Noise in the sidebar, or the panel icon's menu): loops a sound from a folder of yours (`Music/Noise` by default) without a gap, at its own volume; with no files there it generates white, pink or brown noise. It has its own shortcuts for play/pause, volume up and volume down that work in any window (5% a press, changeable), and small controls at the bottom of the sidebar on every page. Optionally the system's play/pause and other media keys, headset buttons and the sound applet control it too; whatever started playing last gets the keys, as on Windows. Off by default, so they stay with your music.
 - **Locks:**
 
   | Lock | How it opens |
@@ -92,7 +93,7 @@ You set up **rules**: what to block, when, where and how strictly. The enforceme
 You need Rust (`curl https://sh.rustup.rs -sSf | sh`) and these packages:
 
 ```sh
-sudo apt install git python3-pytest pamtester
+sudo apt install git python3-pytest pamtester python3-xlib gir1.2-gstreamer-1.0 gstreamer1.0-plugins-good
 cargo build --release        # as your normal user
 sudo ./install.sh            # installs, starts the services, packs the extension
 ```
