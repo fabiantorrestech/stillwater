@@ -4,8 +4,8 @@ import pytest
 
 pytest.importorskip("gi")
 
-from stillwater_ui import noise
-from stillwater_ui.noise import GENERATED, check_key, following, parse_percent, step_volume, tracks_in
+from stillwater_ui import noise, noiseinfo
+from stillwater_ui.noise import GENERATED, check_key, following, neighbour, parse_percent, step_volume, tracks_in
 
 
 def test_tracks_are_the_folders_sounds_in_name_order_or_generated(tmp_path):
@@ -33,6 +33,25 @@ def test_what_follows_a_file(tmp_path):
     assert following(t, 0, False) == 1
     assert following(t, 1, False) is None
     assert following(t, 0, True) == 0  # loops the one you chose
+    assert following(t, 0, False, {"b.mp3"}) is None
+
+
+def test_next_and_previous_go_round_the_ticked_sounds():
+    t = GENERATED  # white, pink, brown
+    assert [neighbour(t, i, +1, []) for i in range(3)] == [1, 2, 0]
+    assert [neighbour(t, i, -1, []) for i in range(3)] == [2, 0, 1]
+    assert neighbour(t, 0, +1, ["gen:pink-noise"]) == 2
+    assert neighbour(t, 1, -1, ["gen:pink-noise"]) == 0  # from an unticked one
+    assert neighbour(t, 0, +1, ["gen:pink-noise", "gen:red-noise"]) == 0
+    assert neighbour(t, 0, +1, [x.id for x in t]) == 0
+
+
+def test_tips_go_by_the_colour_in_the_name():
+    names = ["Brown noise", "Gray noise", "Grey Noise", "green noise", "White noise", "Pink noise"]
+    assert all(noiseinfo.info(n) for n in names)
+    assert "432" not in noiseinfo.info("Pink noise")
+    assert "432 Hz" in noiseinfo.info("Pink Noise (Soft, 432hz boost)")
+    assert noiseinfo.info("Rain, recorded in Whitehall") is None
 
 
 def test_shortcuts_need_a_real_modifier():
@@ -54,11 +73,15 @@ def test_settings_survive_a_restart(tmp_path, monkeypatch):
     n.step(+1)
     n.select(1)
     n.set_media_keys(True)
+    n.set_ticked("gen:red-noise", False)
     n.set_key("volume_up_key", "<Primary><Alt>Up")
     assert n.media is None  # nothing played yet: the keys stay with your music
     n.close()
     again = noise.Noise()
     assert (again.cfg["volume"], again.cfg["step"], again.track.name, again.cfg["media_keys"]) == (50, 10, "Pink noise", True)
+    assert again.cfg["skip"] == ["gen:red-noise"]
+    again.next()
+    assert again.track.name == "White noise"
     assert again.cfg["volume_up_key"] == "<Primary><Alt>Up"
     again.close()
 

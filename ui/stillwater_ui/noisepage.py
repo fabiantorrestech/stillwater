@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -9,15 +10,37 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gdk, Gtk, Pango  # noqa: E402
 
+from . import noiseinfo  # noqa: E402
 from .noise import KEYS, Noise, check_key, key_label, parse_percent  # noqa: E402
+
+
+# How the sidebar's edge goes round the play button.
+CURVE_RADIUS = 35  # the button's own 26 and a ring of 9
+CURVE_FILLET = 16  # rounding where the straight line meets the circle
 
 
 def icon_button(icon: str, tip: str, cb: Callable[[], None]) -> Gtk.Button:
     b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
     b.set_tooltip_text(tip)
     b.connect("clicked", lambda _b: cb())
+    return b
+
+
+def info_button(name: str) -> Gtk.Widget | None:
+    """An "i" that says what this noise is best for: hover, or click it."""
+    text = noiseinfo.info(name)
+    if text is None:
+        return None
+    b = Gtk.MenuButton(relief=Gtk.ReliefStyle.NONE, image=Gtk.Image.new_from_icon_name("dialog-information-symbolic", Gtk.IconSize.MENU))
+    b.set_tooltip_text(text)
+    b.get_accessible().set_name(f"What {name} is best for")
+    pop = Gtk.Popover()
+    lab = Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=46, margin=12)
+    lab.show()
+    pop.add(lab)
+    b.set_popover(pop)
     return b
 
 
@@ -80,25 +103,108 @@ class VolumeEntry(Gtk.Entry):
 
 
 class MiniPlayer(Gtk.Box):
-    """Volume down, play/pause, volume up and the volume, on every page."""
+    """The sound's name, which swaps to the next one when clicked, above
+    volume down, volume up and the volume, on every page. The round play/pause button sits on the sidebar's edge, over the divider, so the
+    window lays it out: see :meth:`float_play`."""
+
+    PLAY_SIZE = 52
 
     def __init__(self, noise: Noise) -> None:
-        super().__init__(spacing=2, margin_start=8, margin_end=8, margin_top=6, margin_bottom=6, halign=Gtk.Align.CENTER)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=8)
         self.noise = noise
+        self.name = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, width_chars=8, max_width_chars=8, hexpand=True)
+        inside = Gtk.Box(spacing=6)
+        inside.add(self.name)
+        inside.add(Gtk.Image.new_from_icon_name("media-skip-forward-symbolic", Gtk.IconSize.MENU))
+        self.swap = Gtk.Button(relief=Gtk.ReliefStyle.NONE, margin_start=6, margin_end=10)
+        self.swap.add(inside)
+        self.swap.connect("clicked", lambda _b: noise.next())
+        self.add(self.swap)
+        self.row = Gtk.Box(spacing=2, margin_start=8, margin_end=self.PLAY_SIZE // 2 + 8, halign=Gtk.Align.CENTER)
+        self.add(self.row)
         self.down = icon_button("list-remove-symbolic", "Noise volume down", lambda: noise.step(-1))
         self.play = icon_button("media-playback-start-symbolic", "", noise.toggle)
         self.up = icon_button("list-add-symbolic", "Noise volume up", lambda: noise.step(+1))
-        for b in (self.down, self.play, self.up):
+        for b in (self.down, self.up):
             b.set_relief(Gtk.ReliefStyle.NONE)
-            self.add(b)
+            self.row.add(b)
+        for c in ("circular", "sw-noise-play"):
+            self.play.get_style_context().add_class(c)
         self.volume = VolumeEntry(noise)
-        self.add(self.volume)
+        self.row.add(self.volume)
         noise.listeners.append(self.show_state)
         self.connect("destroy", lambda _w: noise.listeners.remove(self.show_state))
         self.show_state()
 
+    def float_play(self, over: Gtk.Overlay, side: Gtk.Widget) -> None:
+        """Put the play button on `over`, centred on the right edge of
+        `side` and level with the volume row, and draw that edge: one line from top
+        to bottom that swells out round the button."""
+        edge_line = Gtk.Box()
+        edge_line.connect("draw", self._draw_edge, side)
+
+        def place(_o: Gtk.Overlay, child: Gtk.Widget, rect: Gdk.Rectangle) -> bool:
+            edge = side.translate_coordinates(over, side.get_allocated_width(), 0)
+            row = self.row.translate_coordinates(over, 0, self.row.get_allocated_height() // 2)
+            if not edge or not row:
+                return False
+            if child is edge_line:
+                rect.x, rect.y = edge
+                rect.width, rect.height = CURVE_RADIUS + 2, side.get_allocated_height()
+                return True
+            size = max(self.PLAY_SIZE, child.get_preferred_width()[1], child.get_preferred_height()[1])
+            rect.x, rect.y = edge[0] - size // 2, row[1] - size // 2
+            rect.width = rect.height = size
+            return True
+
+        over.connect("get-child-position", place)
+        over.add_overlay(edge_line)
+        over.set_overlay_pass_through(edge_line, True)
+        over.add_overlay(self.play)
+
+    def _draw_edge(self, w: Gtk.Widget, cr: Any, side: Gtk.Widget) -> bool:
+        width, height = w.get_allocated_width(), w.get_allocated_height()
+        row = self.row.translate_coordinates(side, 0, self.row.get_allocated_height() // 2)
+        if not row:
+            return False
+        x, cy, r, f = 0.5, row[1], CURVE_RADIUS, CURVE_FILLET
+        h = math.sqrt((r + f) ** 2 - f**2)  # from the centre to where the line is straight
+
+        def outline() -> None:
+            cr.new_path()
+            cr.move_to(x, 0)
+            cr.arc_negative(x + f, cy - h, f, math.pi, math.atan2(h, -f))
+            cr.arc(x, cy, r, math.atan2(-h, f), math.atan2(h, f))
+            cr.arc_negative(x + f, cy + h, f, math.atan2(-h, -f), -math.pi)
+            cr.line_to(x, height)
+
+        cr.save()
+        outline()
+        cr.line_to(0, height)
+        cr.line_to(0, 0)
+        cr.close_path()
+        cr.clip()
+        # The sidebar's own background, drawn well past the shape so that no
+        # border or rounded corner of it shows.
+        Gtk.render_background(side.get_style_context(), cr, -50, -50, width + 100, height + 100)
+        cr.restore()
+        found, line = side.get_style_context().lookup_color("borders")
+        if not found:
+            line = side.get_style_context().get_color(Gtk.StateFlags.NORMAL)
+            line.alpha = 0.2
+        Gdk.cairo_set_source_rgba(cr, line)
+        cr.set_line_width(1)
+        outline()
+        cr.stroke()
+        return False
+
     def show_state(self) -> None:
-        show_playing(self.play, self.noise.playing)
+        n = self.noise
+        show_playing(self.play, n.playing)
+        self.name.set_text(n.track.name)
+        self.swap.set_sensitive(n.can_swap)
+        # Kept short: the tip opens over the volume and play buttons below.
+        self.swap.set_tooltip_text(f"{n.track.name}: click for the next one" if n.can_swap else "Tick more sounds on the Noise page to swap here")
 
 
 class HotkeyBox(Gtk.Entry):
@@ -168,9 +274,9 @@ class NoisePage(Gtk.Box):
         self.add(self.combo)
 
         row = Gtk.Box(spacing=8)
-        self.prev = icon_button("media-skip-backward-symbolic", "Back to the start, or the previous sound", noise.previous)
+        self.prev = icon_button("media-skip-backward-symbolic", "Previous ticked sound", noise.previous)
         self.play = icon_button("media-playback-start-symbolic", "Play", noise.toggle)
-        self.next = icon_button("media-skip-forward-symbolic", "Next sound", noise.next)
+        self.next = icon_button("media-skip-forward-symbolic", "Next ticked sound", noise.next)
         for b in (self.prev, self.play, self.next):
             row.add(b)
         row.add(Gtk.Image.new_from_icon_name("audio-volume-high-symbolic", Gtk.IconSize.BUTTON))
@@ -184,7 +290,7 @@ class NoisePage(Gtk.Box):
         row.add(self.percent)
         self.add(row)
         self.repeat = Gtk.CheckButton(label="Repeat this sound forever")
-        self.repeat.set_tooltip_text("Loops without a gap. Off: goes on to the next sound in the folder, and stops after the last.")
+        self.repeat.set_tooltip_text("Loops without a gap. Off: goes on to the next ticked sound, and stops after the last.")
         self.repeat.connect("toggled", lambda w: self._showing or noise.set_repeat(w.get_active()))
         self.add(self.repeat)
         self.notice = Gtk.Label(xalign=0, wrap=True, max_width_chars=70)
@@ -193,6 +299,12 @@ class NoisePage(Gtk.Box):
         self.add(section("Your sounds"))
         self.folder = dim("")
         self.add(self.folder)
+        self.add(dim(
+            "Next, previous and the swap button in the sidebar go through the ticked sounds. Point at an i to see what a noise is best for."
+        ))
+        self.ticks = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(self.ticks)
+        self.tick: dict[str, Gtk.CheckButton] = {}
         row = Gtk.Box(spacing=8)
         for label, cb in (("Choose folder…", self._choose), ("Use Music/Noise", lambda: noise.set_folder(None)), ("Look for new files", noise.rescan)):
             b = Gtk.Button(label=label)
@@ -248,6 +360,9 @@ class NoisePage(Gtk.Box):
             self.combo.remove_all()
             for t in n.tracks:
                 self.combo.append_text(t.name)
+            self._list_ticks()
+        for track_id, cb in self.tick.items():
+            cb.set_active(track_id not in n.cfg["skip"])
         self.combo.set_active(n.index)
         show_playing(self.play, n.playing)
         self.volume.set_value(n.cfg["volume"])
@@ -262,6 +377,22 @@ class NoisePage(Gtk.Box):
         )
         self._key_problem("\n".join(n.key_problems))
         self._showing = False
+
+    def _list_ticks(self) -> None:
+        for w in self.ticks.get_children():
+            w.destroy()
+        self.tick = {}
+        for t in self.noise.tracks:
+            row = Gtk.Box(spacing=4)
+            cb = Gtk.CheckButton(label=t.name)
+            cb.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+            cb.connect("toggled", lambda w, i=t.id: self._showing or self.noise.set_ticked(i, w.get_active()))
+            self.tick[t.id] = cb
+            row.add(cb)
+            if (tip := info_button(t.name)) is not None:
+                row.add(tip)
+            self.ticks.add(row)
+        self.ticks.show_all()
 
     def _key_problem(self, text: str | None) -> None:
         self.key_notice.set_text(text or "")

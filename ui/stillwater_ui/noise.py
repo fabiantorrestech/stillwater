@@ -5,7 +5,8 @@ The player lives in the panel-icon process, so it goes on with the window
 closed. It has its own volume, never starts by itself, and is only created
 on the first Play. Two ways to control it from the keyboard:
 
-* its own shortcuts (play/pause, volume up, volume down), which work anywhere;
+* its own shortcuts (play/pause, volume, next and previous sound), which work
+  anywhere;
 * optionally the system's play/pause and other media keys, plus the sound
   applet and headset buttons (:mod:`.mediakeys`). Off by default, so those
   keys keep going to your music or video.
@@ -15,7 +16,7 @@ from __future__ import annotations
 
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -28,7 +29,6 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 from . import model  # noqa: E402
 
 EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wma"}
-RESTART_AFTER_SECS = 3  # Previous later than this goes back to the start
 
 DEFAULTS: dict[str, Any] = {
     "folder": None,  # None = the Noise folder in your Music folder
@@ -36,12 +36,21 @@ DEFAULTS: dict[str, Any] = {
     "step": 5,  # percent per press of a volume shortcut or − / + button
     "repeat": True,  # loop the chosen sound; off = go on through the folder
     "last": None,  # the sound last chosen
+    "skip": [],  # ids of the sounds not ticked: next and previous pass over them
     "media_keys": False,  # system play/pause also controls the noise
     "play_pause_key": "",  # GTK accelerators, e.g. "<Primary><Alt>p"; "" = none
     "volume_up_key": "",
     "volume_down_key": "",
+    "next_key": "",
+    "previous_key": "",
 }
-KEYS = {"play_pause_key": "Play / pause", "volume_up_key": "Volume up", "volume_down_key": "Volume down"}
+KEYS = {
+    "play_pause_key": "Play / pause",
+    "volume_up_key": "Volume up",
+    "volume_down_key": "Volume down",
+    "next_key": "Next sound",
+    "previous_key": "Previous sound",
+}
 
 
 class Track(NamedTuple):
@@ -90,12 +99,19 @@ def parse_percent(text: str) -> int | None:
         return None
 
 
-def following(tracks: list[Track], index: int, repeat: bool) -> int | None:
+def following(tracks: list[Track], index: int, repeat: bool, skip: Collection[str] = ()) -> int | None:
     """What plays when a file ends: itself with repeat, otherwise the next
-    file. None = stop. (Generated noise never ends.)"""
+    ticked file. None = stop. (Generated noise never ends.)"""
     if repeat:
         return index
-    return index + 1 if index + 1 < len(tracks) else None
+    return next((i for i in range(index + 1, len(tracks)) if tracks[i].id not in skip), None)
+
+
+def neighbour(tracks: list[Track], index: int, direction: int, skip: Collection[str]) -> int:
+    """The next (+1) or previous (-1) ticked sound, going round at the ends;
+    the same one when no other is ticked."""
+    n = len(tracks)
+    return next((i for k in range(1, n) if tracks[i := (index + direction * k) % n].id not in skip), index)
 
 
 def check_key(accel: str) -> str | None:
@@ -131,6 +147,7 @@ class Player:
         self.tracks: list[Track] = []
         self.index = 0
         self.repeat = True
+        self.skip: Collection[str] = ()
         self.volume = 40
         self.playing = False
         self.error: str | None = None
@@ -217,7 +234,7 @@ class Player:
 
     def _about_to_finish(self, pipe: Any) -> None:
         # On a GStreamer thread: only queue the next file here.
-        nxt = following(self.tracks, self.index, self.repeat)
+        nxt = following(self.tracks, self.index, self.repeat, self.skip)
         if nxt is not None:
             self._queued = nxt
             pipe.set_property("uri", self.tracks[nxt].path.as_uri())  # type: ignore[union-attr]
@@ -348,6 +365,8 @@ class Noise:
                 self.cfg[key] = max(low, min(int(self.cfg[key]), high))
             except (TypeError, ValueError):
                 self.cfg[key] = DEFAULTS[key]
+        skip = self.cfg["skip"]
+        self.cfg["skip"] = [s for s in skip if isinstance(s, str)] if isinstance(skip, list) else []
         self.listeners: list[Callable[[], None]] = []
         self.notice: str | None = None
         self.key_problems: list[str] = []
@@ -357,7 +376,6 @@ class Noise:
         self._raise = raise_window
         self._sink = sink
         self._save_id = 0
-        self._toggled_at = 0.0
         self._was_playing = False
         self.tracks: list[Track] = []
         self._index = 0
@@ -427,6 +445,7 @@ class Noise:
                 return
             player.load(self.tracks, self._index)
             player.repeat = bool(self.cfg["repeat"])
+            player.skip = self.cfg["skip"]
             player.set_volume(self.cfg["volume"])
             self.player = player
         self.player.play()
@@ -438,11 +457,17 @@ class Noise:
     def toggle(self) -> None:
         self.pause() if self.playing else self.play()
 
-    def _toggle_key(self) -> None:
-        # Holding the shortcut repeats it; that must not flicker the noise.
-        last, self._toggled_at = self._toggled_at, time.monotonic()
-        if self._toggled_at - last > 0.3:
-            self.toggle()
+    def _once(self, action: Callable[[], None]) -> Callable[[], None]:
+        """Holding a shortcut repeats it: for these, only the press counts."""
+        last = 0.0
+
+        def run() -> None:
+            nonlocal last
+            before, last = last, time.monotonic()
+            if last - before > 0.3:
+                action()
+
+        return run
 
     def select(self, index: int) -> None:
         if index == self.index:
@@ -454,13 +479,22 @@ class Noise:
             self._changed()
 
     def next(self) -> None:
-        self.select((self.index + 1) % len(self.tracks))
+        self.select(neighbour(self.tracks, self.index, +1, self.cfg["skip"]))
 
     def previous(self) -> None:
-        if self.player is not None and self.track.path is not None and self.player.position() > RESTART_AFTER_SECS:
-            self.player.go(self.index)
-        else:
-            self.select((self.index - 1) % len(self.tracks))
+        self.select(neighbour(self.tracks, self.index, -1, self.cfg["skip"]))
+
+    @property
+    def can_swap(self) -> bool:
+        return neighbour(self.tracks, self.index, +1, self.cfg["skip"]) != self.index
+
+    def set_ticked(self, track_id: str, on: bool) -> None:
+        """Whether next and previous stop at this sound."""
+        skip = [s for s in self.cfg["skip"] if s != track_id] + ([] if on else [track_id])
+        self._save(skip=skip)
+        if self.player is not None:
+            self.player.skip = skip
+        self._changed()
 
     def set_volume(self, percent: int) -> None:
         percent = max(0, min(int(percent), 100))
@@ -503,9 +537,11 @@ class Noise:
 
     def bind_keys(self) -> None:
         self.key_problems = self.hotkeys.set({
-            KEYS["play_pause_key"]: (self.cfg["play_pause_key"], self._toggle_key),
+            KEYS["play_pause_key"]: (self.cfg["play_pause_key"], self._once(self.toggle)),
             KEYS["volume_up_key"]: (self.cfg["volume_up_key"], lambda: self.step(+1)),
             KEYS["volume_down_key"]: (self.cfg["volume_down_key"], lambda: self.step(-1)),
+            KEYS["next_key"]: (self.cfg["next_key"], self._once(self.next)),
+            KEYS["previous_key"]: (self.cfg["previous_key"], self._once(self.previous)),
         })
 
     def set_key(self, name: str, accel: str) -> None:

@@ -35,6 +35,11 @@ CSS = b"""
 .sw-title { font-weight: bold; font-size: 110%; }
 .sw-big { font-size: 140%; font-weight: bold; }
 .sw-nav, .sw-nav row { background: transparent; }
+.sw-side { border-right: none; border-left: none; } /* MiniPlayer draws the edge */
+.sw-noise-play { border-radius: 999px; min-width: 50px; min-height: 50px; padding: 0;
+  background: @theme_selected_bg_color; color: @theme_selected_fg_color; border-color: transparent; }
+.sw-noise-play:hover { background: shade(@theme_selected_bg_color, 1.12); }
+.sw-noise-play:active { background: shade(@theme_selected_bg_color, 0.88); }
 .sw-brand { font-size: 125%; font-weight: bold; }
 """
 
@@ -234,11 +239,15 @@ class MainWindow(Gtk.ApplicationWindow):
         side = self._sidebar()
         body = Gtk.Box()
         body.pack_start(side, False, False, 0)
-        body.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+        # Clear of the curve round the play button, which reaches this far in.
+        stack.set_margin_start(22)
         body.pack_start(stack, True, True, 0)
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.pack_start(self.banner, False, False, 0)
-        outer.pack_start(body, True, True, 0)
+        over = Gtk.Overlay()
+        over.add(body)
+        self.mini.float_play(over, side)
+        outer.pack_start(over, True, True, 0)
         self.add(outer)
 
         stack.add_titled(self._writer_page(), "writer", "Writer")
@@ -306,6 +315,7 @@ class MainWindow(Gtk.ApplicationWindow):
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         side.set_size_request(170, -1)
         side.get_style_context().add_class("sidebar")
+        side.get_style_context().add_class("sw-side")
         brand = Gtk.Box(spacing=10, margin_start=12, margin_end=12, margin_top=14, margin_bottom=12)
         logo = Gtk.Image.new_from_icon_name("stillwater", Gtk.IconSize.DIALOG)
         logo.set_pixel_size(36)
@@ -316,11 +326,10 @@ class MainWindow(Gtk.ApplicationWindow):
         side.pack_start(brand, False, False, 0)
         side.pack_start(top, True, True, 0)
         side.pack_end(bottom, False, False, 0)
-        side.pack_end(Gtk.Separator(), False, False, 0)
         from .noisepage import MiniPlayer
 
-        side.pack_end(MiniPlayer(self.get_application().noise), False, False, 0)
-        side.pack_end(Gtk.Separator(), False, False, 0)
+        self.mini = MiniPlayer(self.get_application().noise)
+        side.pack_end(self.mini, False, False, 0)
         # Writer's row is shown or hidden from Settings.
         self.nav_rows["writer"][1].set_no_show_all(True)
         return side
